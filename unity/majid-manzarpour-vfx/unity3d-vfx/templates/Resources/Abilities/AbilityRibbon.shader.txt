@@ -1,0 +1,232 @@
+// Lines of light and matter: lightning, beams, vines, helices, chains, rain. A strip's vertices only know how far
+// along they are (t), which edge they are on and which strip they belong to; the path is worked out here, and the
+// strip is turned to face the camera. Each strip is drawn as a soft halo with a hot core down its middle.
+// Line styles run from the anchor along the cast for the layer's length; the others stand on the anchor.
+// Numbers of the recipe line: width, kink, fan, freq, strike, crawl, taper, turns, radius, lift, core, arc.
+Shader "Game/Abilities/Ribbon"
+{
+	SubShader
+	{
+		Tags { "RenderPipeline" = "UniversalPipeline" "RenderType" = "Transparent" "Queue" = "Transparent+5" "IgnoreProjector" = "True" }
+
+		Pass
+		{
+			Name "Ribbon"
+			Tags { "LightMode" = "UniversalForward" }
+			Blend One OneMinusSrcAlpha
+			ZWrite Off
+			ZTest LEqual
+			Cull Off
+
+			HLSLPROGRAM
+			#pragma vertex vert
+			#pragma fragment frag
+			#pragma target 3.5
+			#include "AbilityCommon.hlsl"
+
+			struct Attributes
+			{
+				float4 positionOS : POSITION;
+				float2 uv : TEXCOORD0;              // t along the strip, side -1..1
+				float4 extra : TEXCOORD1;           // strip number, three randoms
+				UNITY_VERTEX_INPUT_INSTANCE_ID
+			};
+
+			struct Varyings
+			{
+				float4 positionCS : SV_POSITION;
+				float4 data : TEXCOORD0;            // t, side, brightness of this strip, how far it is drawn (0..1)
+				float4 more : TEXCOORD1;            // eye depth, strip random, metres along, strip number
+				UNITY_VERTEX_OUTPUT_STEREO
+			};
+
+			// A value that changes at every whole step of k and runs straight between: the kinks of a bolt.
+			float Kink(float k, float salt)
+			{
+				float i = floor(k);
+				return lerp(AbHash(i * 1.13 + salt), AbHash(i * 1.13 + 1.13 + salt), k - i) * 2.0 - 1.0;
+			}
+
+			// Where strip `strip` is at t. bright = how lit it is; width = how wide here, 0..1.
+			float3 Path(float t, float strip, float3 r, out float bright, out float width)
+			{
+				float style = AB_STYLE, seed = AB_SEED, time = AB_TIME;
+				float len = AB_LENGTH > 0.0 ? AB_LENGTH : _AbSize.z;
+				float high = _AbSize.y;
+				float kink = _AbP0.y, fan = _AbP0.z, freq = _AbP0.w;
+				float strike = _AbP1.x, crawl = _AbP1.y, taper = _AbP1.z, turns = _AbP1.w;
+				float radius = AbOr(_AbP2.x, _AbSize.x), lift = _AbP2.y, arch = _AbP2.w;
+				float count = max(AB_COUNT, 1.0);
+				float pin = sin(saturate(t) * 3.14159);
+				float salt = strip * 17.3 + seed;
+				bright = 1.0;
+				width = 1.0;
+				float3 p = float3(0.0, lift, t * len);
+
+				if (style < 0.5)                                    // bolt: filaments that fan apart, kink, and restrike
+				{
+					float id = floor(time * AbOr(strike, 12.0));
+					float s2 = salt + id * 3.7;
+					float k = t * len * AbOr(freq, 1.2) + crawl * time;
+					float amp = AbOr(kink, 0.35) * sqrt(pin);
+					float2 spread = float2(AbHash(salt) - 0.5, AbHash(salt + 5.1) - 0.5) * 2.0 * fan * pin;
+					p.xy += float2(Kink(k, s2), Kink(k, s2 + 31.0)) * amp + float2(Kink(k * 3.1, s2 + 7.0), Kink(k * 3.1, s2 + 47.0)) * amp * 0.3 + spread;
+					bright = 0.55 + 0.45 * AbHash(s2 + 2.0);
+					width = 0.6 + 0.4 * AbHash(salt + 9.0);
+				}
+				else if (style < 1.5) { }                           // beam: a straight line
+				else if (style < 2.5)                               // vine: a smooth wandering stem that thins to its tip
+				{
+					float root = smoothstep(0.0, 0.15, t);
+					float a = t * AbOr(turns, 2.0) * AB_TAU + r.x * AB_TAU;
+					p.x += (sin(a) + sin(a * 2.3 + r.y * 9.0) * 0.4) * AbOr(kink, 0.4) * root + (r.z - 0.5) * 2.0 * fan * root;
+					p.y += abs(sin(a * 0.7 + r.y * 5.0)) * AbOr(kink, 0.4) * 0.6 * root;
+					width = pow(saturate(1.0 - t), AbOr(taper, 0.6)) * (0.7 + 0.6 * r.y);
+				}
+				else if (style < 3.5)                               // helix: winds round the cast, or round the upright when there is no length
+				{
+					float a = (t * AbOr(turns, 3.0) + strip / count) * AB_TAU + crawl * time;
+					float rr = radius * (1.0 - taper * t);
+					if (AB_LENGTH > 0.0) p = float3(cos(a) * rr, lift + sin(a) * rr, t * len);
+					else p = float3(cos(a) * rr, lift + t * high, sin(a) * rr);
+				}
+				else if (style < 4.5)                               // arc: the discharge hops node to node, one span alight at a time
+				{
+					float span = len / count;
+					float2 from = float2(AbHash(strip + seed) - 0.5, AbHash(strip + seed + 0.5) - 0.5) * fan * step(0.5, strip);
+					float2 to = float2(AbHash(strip + 1.0 + seed) - 0.5, AbHash(strip + 1.5 + seed) - 0.5) * fan;
+					float id = floor(time * AbOr(strike, 14.0));
+					float k = t * span * AbOr(freq, 2.5);
+					p = float3(lerp(from, to, t) + float2(Kink(k, salt + id), Kink(k, salt + id + 9.0)) * AbOr(kink, 0.15) * sqrt(pin), (strip + t) * span);
+					p.y += lift + arch * 4.0 * t * (1.0 - t);
+					float reached = AB_TRAVEL * count - strip;
+					bright = saturate(reached * 4.0) * (0.25 + 0.75 * saturate(1.6 - reached));
+				}
+				else if (style < 5.5)                               // ring: a hoop lying flat; more strips stack upward by arc and widen by fan
+				{
+					float a = t * AB_TAU;
+					float rr = radius * (1.0 + strip * fan);
+					float n = AbNoise(float3(cos(a) * AbOr(freq, 2.0), sin(a) * AbOr(freq, 2.0), time * crawl + salt));
+					p = float3(cos(a) * rr, lift + strip * arch + n * kink, sin(a) * rr);
+				}
+				else if (style < 6.5)                               // tendril: threads climbing from a ring on the floor, curling as they go
+				{
+					float a = (strip / count + r.x * 0.5 / count) * AB_TAU + t * turns * AB_TAU;
+					float rr = radius * (1.0 - taper * t);
+					float sway = AbNoise(float3(t * AbOr(freq, 2.0), time * (0.6 + crawl), salt)) * AbOr(kink, 0.25) * t;
+					p = float3(cos(a) * rr + sway, lift + t * high * (0.7 + 0.3 * r.y), sin(a) * rr + sway * 0.7);
+					width = 1.0 - t * 0.7;
+				}
+				else if (style < 7.5)                               // whip: a lash whose loop runs out to the tip and cracks there
+				{
+					float run = saturate(AB_LIFE * 1.6);
+					float bump = exp(-pow((t - run) * 5.0, 2.0));
+					float a = t * AbOr(turns, 2.0) * AB_TAU - time * AbOr(crawl, 6.0);
+					float amp = AbOr(kink, 0.6) * (0.25 * t + bump * (0.4 + 0.6 * t));
+					p.x += sin(a) * amp;
+					p.y += abs(cos(a)) * amp * 0.7 + arch * 4.0 * t * (1.0 - t);
+					width = (1.0 - t * 0.75);
+					bright = 0.6 + 1.2 * bump;
+				}
+				else if (style < 8.5)                               // fall: short streaks dropping over a disc: rain, hail, falling stars
+				{
+					float a = r.y * AB_TAU;
+					float cycle = frac(time * AbOr(crawl, 1.5) * (0.7 + 0.6 * r.x) + r.z);
+					float top = AbOr(lift, 6.0);
+					p = float3(cos(a), 0.0, sin(a)) * sqrt(r.x) * radius;
+					p.y = top * (1.0 - cycle) + t * AbOr(kink, 0.6);
+					p.xz -= p.y * float2(fan, 0.0);                     // slanted, and still landing on its disc
+					bright = smoothstep(0.0, 0.1, cycle) * (1.0 - t * 0.6);
+				}
+				else if (style < 9.5)                               // chain: links that sag between the caster and the end
+				{
+					p.y -= arch * 4.0 * t * (1.0 - t);
+				}
+				else                                                // orbit: hoops round a ball, each tilted its own way, turning
+				{
+					float a = t * AB_TAU;
+					float tilt = (strip / count + r.x * 0.2) * 3.14159;
+					float3 c = float3(cos(a), 0.0, sin(a)) * radius;
+					c.xy = AbRotate(c.xy, tilt);
+					c.xz = AbRotate(c.xz, time * crawl + strip * 2.4);
+					p = c + float3(0.0, lift, 0.0);
+				}
+				return p;
+			}
+
+			Varyings vert(Attributes v)
+			{
+				Varyings o;
+				UNITY_SETUP_INSTANCE_ID(v);
+				UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
+				o.positionCS = float4(2.0, 2.0, 2.0, 1.0);
+				o.data = 0.0;
+				o.more = 0.0;
+				float strip = v.extra.x;
+				if (strip >= AB_COUNT) return o;
+
+				float t = v.uv.x;
+				float bright, width, b2, w2;
+				float3 p = Path(t, strip, v.extra.yzw, bright, width);
+				float3 ahead = Path(t + 0.012, strip, v.extra.yzw, b2, w2);
+				float3 tangent = normalize(ahead - p + float3(0.0, 0.0, 1e-5));
+				float3 toCamera = TransformWorldToObject(GetCameraPositionWS()) - p;
+				float3 across = normalize(cross(tangent, toCamera) + 1e-5);
+				p += across * (v.uv.y * AbOr(_AbP0.x, 0.08) * width);
+
+				// Threads that grow (vines without a front, tendrils, hoops) are drawn on over the first quarter of the layer.
+				float drawn = AB_STYLE > 4.5 && AB_STYLE < 6.5 || AB_STYLE > 9.5 ? saturate(AB_LIFE * 4.0) : 1.0;
+				float len = AB_LENGTH > 0.0 ? AB_LENGTH : _AbSize.z;
+				float3 positionWS = TransformObjectToWorld(p);
+				o.positionCS = TransformWorldToHClip(positionWS);
+				o.data = float4(t, v.uv.y, bright, drawn);
+				o.more = float4(-TransformWorldToView(positionWS).z, v.extra.y, t * len, strip);
+				return o;
+			}
+
+			float4 frag(Varyings i) : SV_Target
+			{
+				UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
+				float style = AB_STYLE, time = AB_TIME;
+				float t = i.data.x, side = abs(i.data.y);
+				float coreWidth = AbOr(_AbP2.z, 0.3);
+				float core = smoothstep(coreWidth, coreWidth * 0.3, side);
+				float halo = (1.0 - side) * (1.0 - side);
+				float ends = smoothstep(0.0, 0.03, t) * smoothstep(1.0, 0.97, t);
+				float alpha = halo * 0.55 + core;
+				float glow = core;
+
+				if (style < 0.5) ends = smoothstep(1.0, 0.96, t);                    // a bolt starts at the hand
+				else if (style > 0.5 && style < 1.5)
+				{
+					// A beam streams: streaks run down it, and the sheath breathes.
+					float streaks = AbNoise01(float3(i.more.z * 1.5 - time * AbOr(_AbP1.y, 6.0), side * 3.0, AB_SEED));
+					alpha = halo * (0.35 + 0.45 * streaks) + core;
+				}
+				else if (style > 7.5 && style < 8.5) ends = smoothstep(1.0, 0.0, t);  // a falling streak: bright head, fading tail
+				else if (style > 8.5 && style < 9.5)
+				{
+					// Links: every other one seen face on (an oval), the ones between seen edge on (a bar).
+					float along = i.more.z * AbOr(_AbP0.w, 4.0);
+					float linkId = floor(along);
+					float2 g = float2(frac(along) - 0.5, i.data.y * 0.5);
+					float oval = smoothstep(0.07, 0.0, abs(length(g * float2(1.0, 1.6)) - 0.42));
+					float bar = smoothstep(0.12, 0.04, abs(g.y)) * step(abs(g.x), 0.48);
+					float link = fmod(linkId, 2.0) < 0.5 ? oval : bar;
+					// taper > 0: the chain breaks link by link from the far end as the layer ages.
+					float broken = _AbP1.z > 0.0 ? step(1.0 - saturate((AB_LIFE - 0.5) * 2.0 * _AbP1.z), t) : 0.0;
+					alpha = link * (1.0 - broken) + halo * 0.12;
+					glow = link;
+				}
+
+				alpha *= ends * i.data.z * smoothstep(i.data.w, i.data.w - 0.04, t - 0.04) * AB_ENV * AbSoft(i.positionCS, i.more.x, 0.25);
+				float3 color = lerp(_AbColorA.rgb, _AbColorB.rgb, saturate(glow)) * (0.6 + 0.6 * i.data.z);
+				float4 result = AbOut(color, alpha, 1.0);
+				clip(result.r + result.g + result.b + result.a - 0.002);
+				return result;
+			}
+			ENDHLSL
+		}
+	}
+	Fallback Off
+}

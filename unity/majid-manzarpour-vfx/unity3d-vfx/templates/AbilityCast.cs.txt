@@ -1,0 +1,423 @@
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace Game.Abilities
+{
+	/// <summary>What the hooks of every live cast add up to in one frame: lights, camera shake, flash, grade, sun.</summary>
+	public sealed class AbilityFrame
+	{
+		public const int MaxLights = 6;
+		public readonly Vector3[] lightAt = new Vector3[MaxLights];
+		public readonly Color[] lightColor = new Color[MaxLights];
+		public readonly float[] lightRange = new float[MaxLights];
+		public int lights;
+		public float shake, shakeRate, flash, saturation, exposure, tint, sunYaw, sunPitch, sunGain;
+		public Color flashColor, tintColor;
+
+		public void Clear()
+		{
+			lights = 0;
+			shake = flash = saturation = exposure = tint = sunYaw = sunPitch = 0f;
+			sunGain = 1f;
+			shakeRate = 22f;
+			flashColor = tintColor = Color.white;
+		}
+
+		/// <summary>Keeps the six brightest lights of the frame.</summary>
+		public void AddLight(Vector3 at, Color color, float range)
+		{
+			var slot = lights;
+			if (lights < MaxLights) lights++;
+			else
+			{
+				slot = 0;
+				for (var i = 1; i < MaxLights; i++)
+					if (lightColor[i].maxColorComponent < lightColor[slot].maxColorComponent) slot = i;
+				if (lightColor[slot].maxColorComponent >= color.maxColorComponent) return;
+			}
+			lightAt[slot] = at;
+			lightColor[slot] = color;
+			lightRange[slot] = range;
+		}
+	}
+
+	/// <summary>One material per layer family, made from the shaders kept in a Resources/Abilities folder.</summary>
+	public static class AbilityMaterials
+	{
+		static readonly string[] Names = { "AbilityGround", "AbilityVolume", "AbilityRibbon", "AbilitySolid", "AbilityParticles", "AbilityDistort" };
+		static readonly Material[] Made = new Material[6];
+
+		[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+		public static void Reset()
+		{
+			for (var i = 0; i < Made.Length; i++)
+			{
+				if (Made[i] != null) { if (Application.isPlaying) Object.Destroy(Made[i]); else Object.DestroyImmediate(Made[i]); }
+				Made[i] = null;
+			}
+		}
+
+		public static Material Get(LayerFamily family)
+		{
+			var i = (int)family;
+			if (Made[i] != null) return Made[i];
+			var shader = Resources.Load<Shader>("Abilities/" + Names[i]);
+			if (shader == null) shader = Shader.Find("Game/Abilities/" + Names[i].Substring(7));
+			if (shader == null)
+			{
+				Debug.LogError("[Abilities] Shader " + Names[i] + " is missing. Keep the ability shaders in a folder named Resources/Abilities.");
+				shader = Shader.Find("Universal Render Pipeline/Unlit");
+			}
+			Made[i] = new Material(shader) { name = Names[i], hideFlags = HideFlags.HideAndDontSave, enableInstancing = false };
+			return Made[i];
+		}
+	}
+
+	/// <summary>
+	/// One cast of one ability. Everything it shows is a function of its clock, its seed and its recipe: Evaluate(t)
+	/// can be called with any t, in any order, in Play or Edit mode, and draws that instant. The runner only adds
+	/// frame time to the clock.
+	/// </summary>
+	public sealed class AbilityCast
+	{
+		struct State
+		{
+			public float start, length, fadeOut;
+			public Vector3 size, pos;
+			public Vector4 p0, p1, p2;
+			public MeshRenderer renderer;
+			public Transform transform;
+		}
+
+		static readonly int ClockId = Shader.PropertyToID("_AbClock"), CastId = Shader.PropertyToID("_AbCast"),
+			SizeId = Shader.PropertyToID("_AbSize"), ColorAId = Shader.PropertyToID("_AbColorA"),
+			ColorBId = Shader.PropertyToID("_AbColorB"), ColorCId = Shader.PropertyToID("_AbColorC"),
+			P0Id = Shader.PropertyToID("_AbP0"), P1Id = Shader.PropertyToID("_AbP1"), P2Id = Shader.PropertyToID("_AbP2"),
+			MiscId = Shader.PropertyToID("_AbMisc"), Misc2Id = Shader.PropertyToID("_AbMisc2"),
+			WindowId = Shader.PropertyToID("_AbWindow"), ExtraId = Shader.PropertyToID("_AbExtra");
+
+		public AbilityRecipe Recipe { get; private set; }
+		public Vector3 Origin { get; private set; }
+		/// <summary>Where the line ends, or the centre of the zone.</summary>
+		public Vector3 End { get; private set; }
+		public Vector3 Direction { get; private set; }
+		/// <summary>How far the front runs: the length of the line, or the radius of the zone.</summary>
+		public float Extent { get; private set; }
+		/// <summary>The distance from the caster to End.</summary>
+		public float Reach { get; private set; }
+		public int Seed { get; private set; }
+		public float Clock;
+		/// <summary>When the front arrives, when the fade starts, when the ability is over, and when its last mark is gone.</summary>
+		public float ImpactAt { get; private set; }
+		public float FadeAt { get; private set; }
+		public float DoneAt { get; private set; }
+		public float Total { get; private set; }
+		public bool Impacted;
+		public int stopsFired;
+		/// <summary>How many layers the last Evaluate left on screen.</summary>
+		public int Drawn { get; private set; }
+
+		readonly GameObject root;
+		readonly List<GameObject> objects = new List<GameObject>();
+		readonly MaterialPropertyBlock block = new MaterialPropertyBlock();
+		State[] states = new State[0];
+
+		public AbilityCast(Transform parent, bool hidden)
+		{
+			root = new GameObject("Ability Cast");
+			if (hidden) root.hideFlags = HideFlags.HideAndDontSave;
+			if (parent != null) root.transform.SetParent(parent, false);
+			root.SetActive(false);
+		}
+
+		public bool Live => root != null && root.activeSelf;
+
+		public void Begin(AbilityRecipe recipe, Vector3 origin, Vector3 target, int seed)
+		{
+			Recipe = recipe;
+			Seed = seed;
+			Clock = 0f;
+			Impacted = false;
+			stopsFired = 0;
+			var flat = new Vector3(target.x - origin.x, 0f, target.z - origin.z);
+			var distance = flat.magnitude;
+			Direction = distance > 0.001f ? flat / distance : Vector3.forward;
+			var zone = recipe.shape == CastShape.Zone;
+			Extent = recipe.Extent(distance);
+			Reach = zone ? Mathf.Min(distance, recipe.range) : Extent;
+			Origin = origin;
+			End = origin + Direction * Reach;
+			ImpactAt = recipe.windup + recipe.TravelTime(Extent);
+			FadeAt = ImpactAt + recipe.hold;
+			DoneAt = FadeAt + recipe.fade;
+			Total = DoneAt;
+
+			var layers = recipe.layers;
+			if (states.Length < layers.Length) states = new State[layers.Length];
+			var used = 0;
+			for (var i = 0; i < layers.Length; i++)
+			{
+				var layer = layers[i];
+				ref var s = ref states[i];
+				Window(layer, out s.start, out var end);
+				s.length = Mathf.Max(0.0001f, end - s.start);
+				s.fadeOut = layer.fadeOut >= 0f ? layer.fadeOut : Mathf.Min(0.15f, s.length * 0.25f);
+				Total = Mathf.Max(Total, end);
+				var radius = recipe.zoneRadius;
+				s.size = new Vector3(Zoned(layer, 0, layer.size.x, radius), Zoned(layer, 1, layer.size.y, radius), Zoned(layer, 2, layer.size.z, radius));
+				s.pos = new Vector3(Zoned(layer, 3, layer.pos.x, radius), Zoned(layer, 4, layer.pos.y, radius), Zoned(layer, 5, layer.pos.z, radius));
+				s.p0 = Four(layer, 0, radius);
+				s.p1 = Four(layer, 4, radius);
+				s.p2 = Four(layer, 8, radius);
+				s.renderer = null;
+				s.transform = null;
+				if (!AbilityVocab.Drawn(layer.family)) continue;
+
+				if (used == objects.Count)
+				{
+					var made = new GameObject("Layer", typeof(MeshFilter), typeof(MeshRenderer));
+					made.hideFlags = root.hideFlags;
+					made.transform.SetParent(root.transform, false);
+					objects.Add(made);
+				}
+				var go = objects[used++];
+				go.SetActive(true);
+				var renderer = go.GetComponent<MeshRenderer>();
+				go.GetComponent<MeshFilter>().sharedMesh = MeshFor(layer);
+				renderer.sharedMaterial = AbilityMaterials.Get(layer.family);
+				var solid = layer.family == LayerFamily.Solid;
+				renderer.shadowCastingMode = solid ? ShadowCastingMode.On : ShadowCastingMode.Off;
+				renderer.receiveShadows = false;
+				renderer.lightProbeUsage = LightProbeUsage.Off;
+				renderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
+				renderer.sortingOrder = (layer.family == LayerFamily.Ground ? -200 : 0) + i;
+				renderer.enabled = false;
+				s.renderer = renderer;
+				s.transform = go.transform;
+			}
+			for (var i = used; i < objects.Count; i++) objects[i].SetActive(false);
+			root.name = "Ability Cast: " + recipe.id;
+			root.SetActive(true);
+		}
+
+		/// <summary>How far the front has run at clock: metres down the line, or metres out from the zone's centre.</summary>
+		public float Front(float clock)
+		{
+			if (Recipe.speed > 0.001f) return Mathf.Clamp((clock - Recipe.windup) * Recipe.speed, 0f, Extent);
+			// No speed: a line lands all at once when the windup ends; a zone opens out to its rim during the windup.
+			if (Recipe.shape == CastShape.Zone && Recipe.windup > 0.001f) return Extent * Mathf.Clamp01(clock / Recipe.windup);
+			return clock >= Recipe.windup ? Extent : 0f;
+		}
+
+		/// <summary>Whether a point on the floor is inside what the ability covers: the lane, or the circle.</summary>
+		public bool Covers(Vector3 point)
+		{
+			var d = point - Origin;
+			d.y = 0f;
+			if (Recipe.shape == CastShape.Zone) return (point - End).sqrMagnitude <= Recipe.zoneRadius * Recipe.zoneRadius;
+			var along = Vector3.Dot(d, Direction);
+			return along >= 0f && along <= Extent && (d - Direction * along).sqrMagnitude <= Recipe.width * Recipe.width;
+		}
+
+		/// <summary>Draws the cast as it is at clock and adds its hooks to frame. False once nothing of it is left.</summary>
+		public bool Evaluate(float clock, AbilityFrame frame)
+		{
+			if (Recipe == null) return false;
+			var zone = Recipe.shape == CastShape.Zone;
+			var front = Front(clock);
+			var travel = Extent > 0.001f ? front / Extent : 1f;
+			var lead = zone ? (Recipe.windup > 0.001f ? Mathf.Clamp01(clock / Recipe.windup) : 1f) : travel;
+			var side = Vector3.Cross(Vector3.up, Direction);
+			var facing = Quaternion.LookRotation(Direction, Vector3.up);
+			var cast = new Vector4(front, Extent, travel, clock - ImpactAt);
+			var layers = Recipe.layers;
+			Drawn = 0;
+			for (var i = 0; i < layers.Length; i++)
+			{
+				var layer = layers[i];
+				ref var s = ref states[i];
+				var u = clock - s.start;
+				var live = u >= 0f && u <= s.length;
+				if (s.renderer != null) s.renderer.enabled = live;
+				if (!live) continue;
+				if (s.renderer != null) Drawn++;
+				var life = Mathf.Clamp01(u / s.length);
+				var env = (layer.fadeIn > 0f ? Mathf.SmoothStep(0f, 1f, u / layer.fadeIn) : 1f)
+					* (s.fadeOut > 0f ? Mathf.SmoothStep(0f, 1f, (s.length - u) / s.fadeOut) : 1f);
+
+				Vector3 at;
+				switch (layer.at)
+				{
+					case LayerAnchor.Caster:
+					case LayerAnchor.Line: at = Origin; break;
+					case LayerAnchor.Front: at = Origin + Direction * (Reach * lead) + Vector3.up * (layer.lob * 4f * lead * (1f - lead)); break;
+					case LayerAnchor.Mid: at = (Origin + End) * 0.5f; break;
+					default: at = End; break;
+				}
+				at += side * s.pos.x + Vector3.up * s.pos.y + Direction * s.pos.z;
+				if (layer.drift != Vector3.zero)
+				{
+					var radius = Recipe.zoneRadius;
+					at += (side * Zoned(layer, 18, layer.drift.x, radius) + Vector3.up * Zoned(layer, 19, layer.drift.y, radius)
+						+ Direction * Zoned(layer, 20, layer.drift.z, radius)) * u;
+				}
+
+				if (s.renderer == null)
+				{
+					if (frame != null) Hook(layer, in s, i, at, u, life, env, frame);
+					continue;
+				}
+
+				var size = s.size;
+				if (layer.grow != 1f)
+				{
+					var k = 1f - life;
+					size *= Mathf.LerpUnclamped(layer.grow, 1f, 1f - k * k * k * k * k);
+				}
+				var length = 0f;
+				if (layer.at == LayerAnchor.Line)
+				{
+					length = Mathf.Max(0.001f, layer.fit == 1 ? Reach * lead : Reach);
+					if (layer.family == LayerFamily.Volume || layer.family == LayerFamily.Distort)
+					{ if (layer.forward) size.y = length; else size.z = length; }
+				}
+				else if (layer.fit != 0)
+				{
+					var f = layer.fit == 1 ? front : Extent;
+					if (zone) { size.x = f; size.z = f; }
+					else if (layer.forward) size.y = f;
+					else size.z = f;
+				}
+				if (layer.family == LayerFamily.Ground) at.y += 0.02f + i * 0.003f;
+
+				// Turned to its heading, tipped, and only then spun: a tipped wheel spins about its own axle.
+				var turn = facing * Quaternion.AngleAxis(layer.yaw, Vector3.up);
+				if (layer.pitch != 0f || layer.roll != 0f) turn *= Quaternion.Euler(layer.pitch, 0f, layer.roll);
+				if (layer.spin != 0f) turn *= Quaternion.AngleAxis(layer.spin * u, Vector3.up);
+				if (layer.forward) turn *= Quaternion.Euler(90f, 0f, 0f);
+				s.transform.SetPositionAndRotation(at, turn);
+
+				block.SetVector(ClockId, new Vector4(u, life, env, clock));
+				block.SetVector(CastId, cast);
+				block.SetVector(SizeId, new Vector4(size.x, size.y, size.z, length));
+				block.SetVector(ColorAId, layer.c1);
+				block.SetVector(ColorBId, layer.c2);
+				block.SetVector(ColorCId, layer.c3);
+				block.SetVector(P0Id, s.p0);
+				block.SetVector(P1Id, s.p1);
+				block.SetVector(P2Id, s.p2);
+				block.SetVector(MiscId, new Vector4(layer.style, (Seed % 997) * 0.173f + i * 7.31f + layer.seed, layer.add, layer.alpha));
+				block.SetVector(Misc2Id, new Vector4(Mathf.Max(1, layer.count), layer.speed, layer.shape, Reach));
+				block.SetVector(ExtraId, new Vector4(layer.lob, 0f, 0f, 0f));
+				block.SetVector(WindowId, new Vector4(s.length, s.start, zone ? 0f : Recipe.windup, zone ? Recipe.windup : ImpactAt));
+				s.renderer.SetPropertyBlock(block);
+			}
+			return clock < Total;
+		}
+
+		void Hook(AbilityLayer layer, in State s, int index, Vector3 at, float u, float life, float env, AbilityFrame frame)
+		{
+			float a = s.p0.x, b = s.p0.y, c = s.p0.z, d = s.p0.w;
+			var fall = (1f - life) * (1f - life);
+			switch (layer.family)
+			{
+				case LayerFamily.Light:
+					// a = brightness, b = how much of it is a punch that dies away (0 a steady glow, 1 all punch).
+					var power = (a > 0f ? a : 4f) * env * Mathf.Lerp(1f, fall, Mathf.Clamp01(b));
+					if (power > 0.001f) frame.AddLight(at + Vector3.up * (s.pos.y == 0f ? 0.6f : 0f), layer.c1 * power, s.size.x > 1.001f ? s.size.x : 8f);
+					break;
+				case LayerFamily.Shake:
+					frame.shake += (a > 0f ? a : 0.12f) * fall * env;
+					if (b > 0f) frame.shakeRate = b;
+					break;
+				case LayerFamily.Flash:
+					var amount = (a > 0f ? a : 0.5f) * fall;
+					if (amount > frame.flash) { frame.flash = amount; frame.flashColor = layer.c1; }
+					break;
+				case LayerFamily.Grade:
+					// a = saturation change (−1 drains it), b = exposure in stops, c = how strongly c1 tints the picture.
+					frame.saturation += a * env;
+					frame.exposure += b * env;
+					if (c * env > frame.tint) { frame.tint = c * env; frame.tintColor = layer.c1; }
+					break;
+				case LayerFamily.Sun:
+					// a = degrees of yaw, b = degrees of pitch, c = change of brightness (−1 puts it out),
+					// d = strobes per second, e = 1 sweeps across the window instead of holding.
+					var w = s.p1.x > 0.5f ? life * env : env;
+					frame.sunYaw += a * w;
+					frame.sunPitch += b * w;
+					var gain = 1f + c * env;
+					if (d > 0f) gain *= Mathf.Repeat(Mathf.Sin(Mathf.Floor(u * d) * 91.7f + Seed) * 43758.5f, 1f) > 0.5f ? 1f : 0.15f;
+					frame.sunGain *= Mathf.Max(0f, gain);
+					break;
+			}
+		}
+
+		/// <summary>The next hit-stop the clock has reached, once each: how slow, and for how many real seconds.</summary>
+		public bool TakeStop(out float scale, out float seconds)
+		{
+			scale = 1f;
+			seconds = 0f;
+			var layers = Recipe.layers;
+			for (var i = 0; i < layers.Length && i < 31; i++)
+			{
+				if (layers[i].family != LayerFamily.Stop || (stopsFired & (1 << i)) != 0 || Clock < states[i].start) continue;
+				stopsFired |= 1 << i;
+				scale = states[i].p0.x > 0f ? states[i].p0.x : 0.05f;
+				seconds = layers[i].dur > 0f ? layers[i].dur : 0.07f;
+				return true;
+			}
+			return false;
+		}
+
+		public void Hide()
+		{
+			Drawn = 0;
+			if (root != null) root.SetActive(false);
+		}
+
+		public void Dispose()
+		{
+			if (root == null) return;
+			if (Application.isPlaying) Object.Destroy(root); else Object.DestroyImmediate(root);
+		}
+
+		void Window(AbilityLayer layer, out float start, out float end)
+		{
+			var w = Recipe.windup;
+			switch (layer.on)
+			{
+				case LayerWindow.Windup: start = 0f; end = w; break;
+				case LayerWindow.Travel: start = w; end = ImpactAt; break;
+				case LayerWindow.Impact: start = ImpactAt; end = FadeAt; break;
+				case LayerWindow.Fade: start = FadeAt; end = DoneAt; break;
+				case LayerWindow.After: start = ImpactAt; end = DoneAt; break;
+				case LayerWindow.Lead: start = 0f; end = FadeAt; break;
+				default: start = 0f; end = DoneAt; break;
+			}
+			start += layer.delay;
+			if (layer.dur > 0f) end = start + layer.dur;
+			else if (end < start) end = start;
+		}
+
+		static float Zoned(AbilityLayer layer, int bit, float value, float radius) =>
+			(layer.zoneMask & (1 << bit)) != 0 ? value * radius : value;
+
+		static Vector4 Four(AbilityLayer layer, int first, float radius) => new Vector4(
+			Zoned(layer, 6 + first, layer.p[first], radius), Zoned(layer, 7 + first, layer.p[first + 1], radius),
+			Zoned(layer, 8 + first, layer.p[first + 2], radius), Zoned(layer, 9 + first, layer.p[first + 3], radius));
+
+		static Mesh MeshFor(AbilityLayer layer)
+		{
+			switch (layer.family)
+			{
+				case LayerFamily.Ground: return AbilityMeshes.Quad();
+				case LayerFamily.Ribbon: return AbilityMeshes.Ribbons(AbilityMeshes.Fit(layer.count, 1, 64), 48);
+				case LayerFamily.Solid: return AbilityMeshes.Solids(layer.shape, AbilityMeshes.Fit(layer.count, 8, 512));
+				case LayerFamily.Particles: return AbilityMeshes.Particles(AbilityMeshes.Fit(layer.count, 32, 4096));
+				default: return AbilityMeshes.Volume(layer.shape);
+			}
+		}
+	}
+}

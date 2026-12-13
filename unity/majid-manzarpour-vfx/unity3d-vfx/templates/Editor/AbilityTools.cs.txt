@@ -1,0 +1,284 @@
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
+
+namespace Game.Abilities
+{
+	/// <summary>
+	/// Tools ▸ Game ▸ Abilities: a sandbox to cast in, a check of every recipe, and contact sheets — every ability
+	/// pictured at three moments without entering Play mode, which works because a cast is a function of its clock.
+	/// </summary>
+	public static class AbilityTools
+	{
+		const string Folder = "Assets/Game/Abilities/Sandbox";
+
+		static string EvidenceFolder => Path.Combine(Directory.GetParent(Application.dataPath).FullName, "QAEvidence", "Abilities");
+
+		[MenuItem("Tools/Game/Abilities/Build Sandbox")]
+		public static void BuildSandbox()
+		{
+			if (!(GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset))
+				Debug.LogWarning("[Abilities] This project does not use the Universal Render Pipeline: the ability shaders will not draw.");
+			if (GameObject.Find("Ability Sandbox") != null)
+			{
+				Debug.Log("[Abilities] The sandbox is already in this scene.");
+				return;
+			}
+			Directory.CreateDirectory(Folder);
+			var root = new GameObject("Ability Sandbox");
+
+			var floorMaterial = AssetDatabase.LoadAssetAtPath<Material>(Folder + "/Floor.mat");
+			if (floorMaterial == null)
+			{
+				// One tile is a metre with a faint line round it: it gives the eye a scale, and bending has something to bend.
+				const int tile = 128;
+				var grid = new Texture2D(tile, tile, TextureFormat.RGBA32, true) { name = "FloorGrid", wrapMode = TextureWrapMode.Repeat, anisoLevel = 8 };
+				var pixels = new Color32[tile * tile];
+				for (var y = 0; y < tile; y++)
+				for (var x = 0; x < tile; x++)
+				{
+					var line = x < 2 || y < 2;
+					var shade = (byte)(line ? 255 : 196 + ((x / 64 + y / 64) % 2) * 10);
+					pixels[y * tile + x] = new Color32(shade, shade, shade, 255);
+				}
+				grid.SetPixels32(pixels);
+				grid.Apply(true);
+				AssetDatabase.CreateAsset(grid, Folder + "/FloorGrid.asset");
+				floorMaterial = new Material(Shader.Find("Universal Render Pipeline/Lit"));
+				floorMaterial.SetColor("_BaseColor", new Color(0.36f, 0.37f, 0.41f));
+				floorMaterial.SetFloat("_Smoothness", 0.32f);
+				floorMaterial.SetTexture("_BaseMap", grid);
+				floorMaterial.SetTextureScale("_BaseMap", new Vector2(100f, 100f));
+				AssetDatabase.CreateAsset(floorMaterial, Folder + "/Floor.mat");
+			}
+			var figureMaterial = AssetDatabase.LoadAssetAtPath<Material>(Folder + "/Figure.mat");
+			if (figureMaterial == null)
+			{
+				figureMaterial = new Material(Shader.Find("Universal Render Pipeline/Lit"));
+				figureMaterial.SetColor("_BaseColor", new Color(0.46f, 0.47f, 0.52f));
+				figureMaterial.SetFloat("_Smoothness", 0.4f);
+				AssetDatabase.CreateAsset(figureMaterial, Folder + "/Figure.mat");
+			}
+			var floor = GameObject.CreatePrimitive(PrimitiveType.Plane);
+			floor.name = "Floor";
+			floor.transform.SetParent(root.transform);
+			floor.transform.localScale = new Vector3(10f, 1f, 10f);
+			floor.GetComponent<Renderer>().sharedMaterial = floorMaterial;
+
+			var caster = new GameObject("Caster");
+			caster.transform.SetParent(root.transform);
+			var body = GameObject.CreatePrimitive(PrimitiveType.Capsule);
+			body.name = "Body";
+			body.transform.SetParent(caster.transform);
+			body.transform.localPosition = Vector3.up;
+			body.GetComponent<Renderer>().sharedMaterial = figureMaterial;
+			caster.AddComponent<AbilityCaster>();
+
+			foreach (var at in new[] { new Vector3(0f, 0f, 11f), new Vector3(-4.5f, 0f, 8f), new Vector3(4.5f, 0f, 13f) })
+			{
+				var dummy = GameObject.CreatePrimitive(PrimitiveType.Capsule);
+				dummy.name = "Target Dummy";
+				dummy.transform.SetParent(root.transform);
+				dummy.transform.position = at + Vector3.up;
+				dummy.GetComponent<Renderer>().sharedMaterial = figureMaterial;
+			}
+
+			new GameObject("Ability Runner").AddComponent<AbilityRunner>().transform.SetParent(root.transform);
+
+			var sun = Resources.FindObjectsOfTypeAll<Light>()
+				.FirstOrDefault(l => l.type == LightType.Directional && l.isActiveAndEnabled && l.gameObject.scene.IsValid());
+			if (sun == null)
+			{
+				sun = new GameObject("Sun").AddComponent<Light>();
+				sun.type = LightType.Directional;
+				sun.transform.SetParent(root.transform);
+			}
+			sun.transform.rotation = Quaternion.Euler(48f, -32f, 0f);
+			sun.intensity = 1.3f;
+			sun.color = new Color(1f, 0.95f, 0.88f);
+			sun.shadows = LightShadows.Soft;
+			RenderSettings.sun = sun;
+			RenderSettings.ambientMode = AmbientMode.Flat;
+			RenderSettings.ambientLight = new Color(0.17f, 0.19f, 0.25f);
+
+			var view = Camera.main;
+			if (view == null)
+			{
+				view = new GameObject("Main Camera").AddComponent<Camera>();
+				view.tag = "MainCamera";
+				view.transform.SetParent(root.transform);
+			}
+			view.transform.SetPositionAndRotation(new Vector3(0f, 10.5f, -9.5f), Quaternion.Euler(42f, 0f, 0f));
+			view.fieldOfView = 48f;
+			view.allowHDR = true;
+			view.clearFlags = CameraClearFlags.SolidColor;
+			view.backgroundColor = new Color(0.035f, 0.04f, 0.055f);
+			AbilityStage.Prepare(view, true);
+
+			// The look the abilities are tuned against: only what is brighter than white blooms; filmic tone curve.
+			var profile = AssetDatabase.LoadAssetAtPath<VolumeProfile>(Folder + "/Look.asset");
+			if (profile == null)
+			{
+				profile = ScriptableObject.CreateInstance<VolumeProfile>();
+				AssetDatabase.CreateAsset(profile, Folder + "/Look.asset");
+				var bloom = Add<Bloom>(profile);
+				bloom.threshold.Override(1.0f);
+				bloom.intensity.Override(0.55f);
+				bloom.scatter.Override(0.62f);
+				Add<Tonemapping>(profile).mode.Override(TonemappingMode.ACES);
+				Add<Vignette>(profile).intensity.Override(0.22f);
+				EditorUtility.SetDirty(profile);
+				AssetDatabase.SaveAssets();
+			}
+			var volume = new GameObject("Look").AddComponent<Volume>();
+			volume.transform.SetParent(root.transform);
+			volume.isGlobal = true;
+			volume.sharedProfile = profile;
+
+			EditorSceneManager.MarkSceneDirty(root.scene);
+			Debug.Log("[Abilities] Sandbox built: a floor, a Caster with eight slots (Q E R F V X Z T), three dummies, a camera, a sun "
+				+ "and a bloom + ACES look. Press Play, hold a key to aim, let go to cast.");
+		}
+
+		static T Add<T>(VolumeProfile profile) where T : VolumeComponent
+		{
+			var component = profile.Add<T>(true);
+			component.hideFlags = HideFlags.HideInInspector | HideFlags.HideInHierarchy;
+			AssetDatabase.AddObjectToAsset(component, profile);
+			return component;
+		}
+
+		[MenuItem("Tools/Game/Abilities/Report Catalog")]
+		public static void ReportCatalog()
+		{
+			AbilityCatalog.Reset();
+			var all = AbilityCatalog.All;
+			var text = new StringBuilder();
+			text.AppendLine(all.Count + " abilities, " + AbilityCatalog.Errors.Count + " problem(s) in their recipes.");
+			foreach (var school in all.GroupBy(r => r.school))
+			{
+				text.AppendLine();
+				text.AppendLine(school.Key + " (" + school.Count() + ")");
+				foreach (var r in school)
+					text.AppendLine("  " + r.id.PadRight(16) + (r.shape == CastShape.Zone ? "ZONE " : "LINE ") + r.label.PadRight(20)
+						+ r.layers.Length + " layers, range " + r.range + " m, cooldown " + r.cooldown + " s — " + r.blurb
+						+ (r.note.Length > 0 ? "  [" + r.note + "]" : ""));
+			}
+			if (AbilityCatalog.Errors.Count > 0)
+			{
+				text.AppendLine();
+				foreach (var error in AbilityCatalog.Errors) text.AppendLine("PROBLEM " + error);
+			}
+			Directory.CreateDirectory(EvidenceFolder);
+			var path = Path.Combine(EvidenceFolder, "catalog.txt");
+			File.WriteAllText(path, text.ToString());
+			foreach (var error in AbilityCatalog.Errors) Debug.LogError("[Abilities] " + error);
+			Debug.Log("[Abilities] " + all.Count + " abilities, " + AbilityCatalog.Errors.Count + " problem(s). Written to " + path);
+		}
+
+		[MenuItem("Tools/Game/Abilities/Contact Sheets")]
+		public static void ContactSheets()
+		{
+			AbilityCatalog.Reset();
+			var written = RenderSheets(EvidenceFolder, AbilityCatalog.All, 384, false);
+			Debug.Log("[Abilities] " + written + " contact sheet(s) written to " + EvidenceFolder
+				+ ": one per school, a row per ability (travelling, just landed, standing). index.txt names the rows.");
+		}
+
+		/// <summary>
+		/// Pictures each ability at three moments, in the open scene, into one sheet per school (and one file per tile
+		/// when tiles is on). The cast runs from the object named "Caster" if there is one, else from the origin.
+		/// </summary>
+		public static int RenderSheets(string folder, IEnumerable<AbilityRecipe> recipes, int tileWidth, bool tiles)
+		{
+			Directory.CreateDirectory(folder);
+			var tileHeight = tileWidth * 9 / 16;
+			var caster = GameObject.Find("Caster");
+			var origin = caster != null ? caster.transform.position : Vector3.zero;
+			var forward = caster != null ? caster.transform.forward : Vector3.forward;
+			forward.y = 0f;
+			forward = forward.sqrMagnitude > 0.001f ? forward.normalized : Vector3.forward;
+
+			var cameraObject = new GameObject("Ability Sheet Camera") { hideFlags = HideFlags.HideAndDontSave };
+			var view = cameraObject.AddComponent<Camera>();
+			var main = Camera.main;
+			view.clearFlags = main != null ? main.clearFlags : CameraClearFlags.SolidColor;
+			view.backgroundColor = main != null ? main.backgroundColor : new Color(0.035f, 0.04f, 0.055f);
+			view.allowHDR = true;
+			view.fieldOfView = 42f;
+			AbilityStage.Prepare(view, true);
+			// An sRGB target: the pipeline still works in HDR and writes its tone-mapped picture here, ready to save.
+			var target = new RenderTexture(tileWidth, tileHeight, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+			var tile = new Texture2D(tileWidth, tileHeight, TextureFormat.RGB24, false);
+			view.targetTexture = target;
+			var cast = new AbilityCast(null, true);
+			var stage = new AbilityStage(null, true);
+			var frame = new AbilityFrame();
+			var index = new StringBuilder();
+			var sheets = 0;
+			try
+			{
+				// The first picture a camera takes comes out before the look has settled; take one nobody keeps.
+				view.Render();
+				foreach (var school in recipes.GroupBy(r => r.school))
+				{
+					var rows = school.ToList();
+					var sheet = new Texture2D(tileWidth * 3, tileHeight * rows.Count, TextureFormat.RGB24, false);
+					index.AppendLine("sheet-" + school.Key + ".png — columns: travelling, just landed, standing");
+					for (var row = 0; row < rows.Count; row++)
+					{
+						var recipe = rows[row];
+						var aim = recipe.shape == CastShape.Zone ? Mathf.Min(recipe.range, 9f) : recipe.range * 0.8f;
+						cast.Begin(recipe, origin, origin + forward * aim, 4242 + row);
+						// Framed from behind and to one side of the caster, on the middle of what the cast covers.
+						var focus = recipe.shape == CastShape.Zone ? cast.End : (cast.Origin + cast.End) * 0.5f;
+						var span = recipe.shape == CastShape.Zone ? recipe.zoneRadius * 2.4f + 3f : cast.Reach * 0.62f + 3f;
+						var side = Vector3.Cross(Vector3.up, forward);
+						view.transform.position = focus + (-forward * 0.8f + side * 0.6f).normalized * span * 1.25f + Vector3.up * span * 0.8f;
+						view.transform.LookAt(focus + Vector3.up * 1.0f);
+						var beats = new[]
+						{
+							Mathf.Lerp(0f, cast.ImpactAt, 0.6f),
+							cast.ImpactAt + Mathf.Min(0.18f, recipe.hold * 0.3f),
+							cast.ImpactAt + recipe.hold * 0.6f,
+						};
+						for (var b = 0; b < 3; b++)
+						{
+							frame.Clear();
+							cast.Evaluate(beats[b], frame);
+							stage.Apply(frame, null, 0f);
+							view.Render();
+							var previous = RenderTexture.active;
+							RenderTexture.active = target;
+							tile.ReadPixels(new Rect(0, 0, tileWidth, tileHeight), 0, 0);
+							RenderTexture.active = previous;
+							sheet.SetPixels(b * tileWidth, (rows.Count - 1 - row) * tileHeight, tileWidth, tileHeight, tile.GetPixels());
+							if (tiles) File.WriteAllBytes(Path.Combine(folder, recipe.id + "-" + b + ".png"), tile.EncodeToPNG());
+						}
+						index.AppendLine("  row " + (row + 1) + ": " + recipe.id + " (" + recipe.label + ")");
+					}
+					File.WriteAllBytes(Path.Combine(folder, "sheet-" + school.Key + ".png"), sheet.EncodeToPNG());
+					Object.DestroyImmediate(sheet);
+					sheets++;
+				}
+				File.WriteAllText(Path.Combine(folder, "index.txt"), index.ToString());
+			}
+			finally
+			{
+				cast.Dispose();
+				stage.Dispose();
+				view.targetTexture = null;
+				Object.DestroyImmediate(cameraObject);
+				Object.DestroyImmediate(target);
+				Object.DestroyImmediate(tile);
+			}
+			return sheets;
+		}
+	}
+}

@@ -1,0 +1,378 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using UnityEngine;
+
+namespace Game.Abilities
+{
+	public enum CastShape { Line, Zone }
+	public enum LayerFamily { Ground, Volume, Ribbon, Solid, Particles, Distort, Light, Shake, Flash, Grade, Sun, Stop }
+	public enum LayerWindow { Cast, Windup, Travel, Impact, Fade, After, Lead }
+	public enum LayerAnchor { Caster, Front, Target, Line, Mid }
+
+	/// <summary>The words a recipe may use. The order of every list is the number the shaders test, so add at the end.</summary>
+	public static class AbilityVocab
+	{
+		public static readonly string[][] Styles =
+		{
+			"scorch ripple crack shockwave dust foam frost arc pool sigil glow dark grid track lane arrow zone".Split(' '),
+			"fire water air dust frost storm energy glass dark mist flame liquid light film aurora".Split(' '),
+			"bolt beam vine helix arc ring tendril whip fall chain orbit".Split(' '),
+			"field ring scatter shatter orbit fall shot stack".Split(' '),
+			"soft smoke streak leaf chip ring".Split(' '),
+			"lens ripple heat slide".Split(' '),
+		};
+
+		/// <summary>The meshes a layer can ask for with shape=, per family (families without a list take none).</summary>
+		public static readonly string[][] Shapes =
+		{
+			null,
+			"sphere dome column cone disc wall torus".Split(' '),
+			null,
+			"crystal slab rock shard pane cube ball rib petal spear gear link".Split(' '),
+			"burst ring disc column line rain inward cone".Split(' '),
+			"sphere dome column cone disc wall torus".Split(' '),
+		};
+
+		/// <summary>Names of the twelve free numbers of a layer, per family. a…l always work too.</summary>
+		public static readonly string[][] Params =
+		{
+			"band grain flow warp heat rings kind fill x1 x2 x3 x4".Split(' '),
+			"fresnel displace turb flow bands erode twist swirl hollow soft x1 x2".Split(' '),
+			"width kink fan freq strike crawl taper turns radius lift core arc".Split(' '),
+			"wide near tall low lean twist rise stagger gloss glow rough tumble".Split(' '),
+			"push up grav drag life over big end turb stretch rad high".Split(' '),
+			"power band flow grain x1 x2 x3 x4 x5 x6 x7 x8".Split(' '),
+		};
+
+		public static int Find(string[] list, string word)
+		{
+			if (list == null) return -1;
+			for (var i = 0; i < list.Length; i++)
+				if (list[i] == word) return i;
+			return -1;
+		}
+
+		public static bool Drawn(LayerFamily family) => family <= LayerFamily.Distort;
+	}
+
+	/// <summary>One line of a recipe: a drawn layer, or a hook on the light, the camera or the clock.</summary>
+	public sealed class AbilityLayer
+	{
+		public LayerFamily family;
+		public int style;
+		public int shape;
+		public LayerWindow on = LayerWindow.Cast;
+		public float delay, dur, fadeIn, fadeOut = -1f;
+		public LayerAnchor at = LayerAnchor.Target;
+		public Vector3 pos;
+		public Vector3 drift;            // metres a second it moves while it lasts: right, up, along the cast
+		public float yaw, pitch, roll, spin;
+		public float lob;                // at=front: how high the front arcs between the caster and the end
+		public Vector3 size = Vector3.one;
+		public float grow = 1f;
+		public int fit;                  // 0 the size as written, 1 follows the front, 2 the whole extent
+		public bool forward;             // axis=fwd: the mesh's up axis lies along the cast
+		public Color c1, c2, c3;
+		public float alpha = 1f, add = -1f, speed = 1f, seed;
+		public int count;
+		public readonly float[] p = new float[12];
+		public int zoneMask;             // which of size (bits 0–2), pos (3–5), p (6–17) and drift (18–20) are in zone radii
+		public int line;
+	}
+
+	/// <summary>One ability: who it is, how the cast runs, and the layers that draw it.</summary>
+	public sealed class AbilityRecipe
+	{
+		public string id, label, school, blurb = "", note = "";
+		public Color accent = Color.white;
+		public CastShape shape;
+		public float range = 14f, minRange = 2f, speed = 24f, cooldown = 1f;
+		public float zoneRadius = 3f, windup, hold = 1.1f, fade = 1.2f;
+		/// <summary>Half the width of a line cast's lane, for the aim arrow and for Covers.</summary>
+		public float width = 1.2f;
+		public AbilityLayer[] layers = Array.Empty<AbilityLayer>();
+
+		/// <summary>How far the front runs: the aimed distance on a line, the radius on a zone.</summary>
+		public float Extent(float aimDistance) =>
+			shape == CastShape.Zone ? zoneRadius : Mathf.Clamp(aimDistance, minRange, range);
+
+		public float TravelTime(float extent) => speed > 0.001f ? extent / speed : 0f;
+	}
+
+	/// <summary>
+	/// Every ability the project knows, by id. Built-in ones come from AbilityLibrary; a project adds its own with
+	/// Register, or as TextAssets under any Resources/AbilityRecipes folder. Nothing here runs per frame.
+	/// </summary>
+	public static class AbilityCatalog
+	{
+		static readonly Dictionary<string, AbilityRecipe> ById = new Dictionary<string, AbilityRecipe>();
+		static readonly List<AbilityRecipe> Ordered = new List<AbilityRecipe>();
+		public static readonly List<string> Errors = new List<string>();
+		static bool loaded;
+
+		[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+		public static void Reset()
+		{
+			ById.Clear();
+			Ordered.Clear();
+			Errors.Clear();
+			loaded = false;
+		}
+
+		public static IReadOnlyList<AbilityRecipe> All { get { Load(); return Ordered; } }
+
+		public static AbilityRecipe Get(string id)
+		{
+			Load();
+			return id != null && ById.TryGetValue(id, out var recipe) ? recipe : null;
+		}
+
+		static void Load()
+		{
+			if (loaded) return;
+			loaded = true;
+			foreach (var part in AbilityLibrary.Parts) Register(part, "AbilityLibrary");
+			foreach (var asset in Resources.LoadAll<TextAsset>("AbilityRecipes")) Register(asset.text, asset.name);
+		}
+
+		/// <summary>Adds the abilities written in text (see references/recipe-format.md). A later id replaces an earlier one.</summary>
+		public static int Register(string text, string source = "runtime")
+		{
+			Load();
+			var added = 0;
+			AbilityRecipe recipe = null;
+			var layers = new List<AbilityLayer>();
+			var tone = new Color[3];
+			var lines = text.Split('\n');
+			for (var n = 0; n <= lines.Length; n++)
+			{
+				var raw = n < lines.Length ? lines[n].Trim() : "ability";
+				if (raw.Length == 0 || raw[0] == '#') continue;
+				var space = raw.IndexOf(' ');
+				var head = space < 0 ? raw : raw.Substring(0, space);
+				var rest = space < 0 ? "" : raw.Substring(space + 1).Trim();
+				if (head == "ability")
+				{
+					if (recipe != null)
+					{
+						recipe.layers = layers.ToArray();
+						if (!ById.ContainsKey(recipe.id)) Ordered.Add(recipe);
+						else Ordered[Ordered.FindIndex(r => r.id == recipe.id)] = recipe;
+						ById[recipe.id] = recipe;
+						added++;
+					}
+					layers.Clear();
+					recipe = n < lines.Length ? Header(rest, source, n + 1) : null;
+					if (recipe != null) Tone("", tone, recipe, null);
+					continue;
+				}
+				if (recipe == null) continue;
+				string where = source + " line " + (n + 1) + " (" + recipe.id + ")";
+				if (head == "blurb") recipe.blurb = rest;
+				else if (head == "note") recipe.note = rest;
+				else if (head == "cast") CastLine(recipe, rest, where);
+				else if (head == "tone") Tone(rest, tone, recipe, where);
+				else if (Enum.TryParse(head, true, out LayerFamily family) && !int.TryParse(head, out _))
+				{
+					var layer = LayerLine(recipe, family, rest, where, tone);
+					layer.line = n + 1;
+					layers.Add(layer);
+				}
+				else Errors.Add(where + ": '" + head + "' is not a layer family.");
+			}
+			return added;
+		}
+
+		static AbilityRecipe Header(string rest, string source, int line)
+		{
+			var parts = rest.Split('|');
+			var recipe = new AbilityRecipe { id = parts[0].Trim() };
+			if (parts.Length < 5 || recipe.id.Length == 0)
+			{
+				Errors.Add(source + " line " + line + ": write 'ability id | Label | school | hex colour | LINE or ZONE'.");
+				recipe.id = recipe.id.Length == 0 ? "unnamed" + line : recipe.id;
+				recipe.label = recipe.id;
+				recipe.school = "none";
+				return recipe;
+			}
+			recipe.label = parts[1].Trim();
+			recipe.school = parts[2].Trim();
+			recipe.accent = Hex(parts[3].Trim(), Color.white, source + " line " + line);
+			recipe.shape = parts[4].Trim().ToUpperInvariant() == "ZONE" ? CastShape.Zone : CastShape.Line;
+			if (recipe.shape == CastShape.Zone) { recipe.speed = 0f; recipe.windup = 0.35f; }
+			return recipe;
+		}
+
+		/// <summary>
+		/// tone a b c: the three colours the layers below it start from, until the next tone line. A bare "tone"
+		/// goes back to the ones made from the accent (the accent, a paler one, a dark one).
+		/// </summary>
+		static void Tone(string rest, Color[] tone, AbilityRecipe r, string where)
+		{
+			var parts = rest.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+			if (parts.Length == 0)
+			{
+				tone[0] = r.accent;
+				tone[1] = Color.Lerp(r.accent, Color.white, 0.6f);
+				tone[2] = r.accent * 0.25f;
+			}
+			if (parts.Length > 3) Errors.Add(where + ": tone takes up to three colours.");
+			for (var i = 0; i < parts.Length && i < 3; i++) tone[i] = Hex(parts[i], tone[i], where);
+		}
+
+		static void CastLine(AbilityRecipe r, string rest, string where)
+		{
+			foreach (var token in rest.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+			{
+				if (!Pair(token, out var key, out var value)) { Errors.Add(where + ": '" + token + "' is not key=value."); continue; }
+				var v = Number(value, where);
+				switch (key)
+				{
+					case "range": r.range = v; break;
+					case "min": r.minRange = v; break;
+					case "speed": r.speed = v; break;
+					case "cd": r.cooldown = v; break;
+					case "zone": r.zoneRadius = v; break;
+					case "windup": r.windup = v; break;
+					case "hold": r.hold = v; break;
+					case "fade": r.fade = v; break;
+					case "width": r.width = v; break;
+					default: Errors.Add(where + ": cast has no '" + key + "'."); break;
+				}
+			}
+		}
+
+		static AbilityLayer LayerLine(AbilityRecipe r, LayerFamily family, string rest, string where, Color[] tone)
+		{
+			var f = (int)family;
+			var drawn = AbilityVocab.Drawn(family);
+			var layer = new AbilityLayer { family = family };
+			// What a layer is unless the line says otherwise.
+			layer.c1 = tone[0];
+			layer.c2 = tone[1];
+			layer.c3 = tone[2];
+			layer.at = r.shape == CastShape.Zone ? LayerAnchor.Target : LayerAnchor.Line;
+			if (family == LayerFamily.Light || family == LayerFamily.Shake || family == LayerFamily.Flash || family == LayerFamily.Stop)
+			{ layer.on = LayerWindow.Impact; layer.at = LayerAnchor.Target; }
+			var first = true;
+			var placed = false;
+			foreach (var token in rest.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+			{
+				if (first && token.IndexOf('=') < 0)
+				{
+					first = false;
+					layer.style = drawn ? AbilityVocab.Find(AbilityVocab.Styles[f], token) : -1;
+					if (layer.style < 0) { layer.style = 0; Errors.Add(where + ": " + family + " has no style '" + token + "'."); }
+					continue;
+				}
+				first = false;
+				if (!Pair(token, out var key, out var value)) { Errors.Add(where + ": '" + token + "' is not key=value."); continue; }
+				switch (key)
+				{
+					case "on": if (!Enum.TryParse(value, true, out layer.on)) Errors.Add(where + ": on=" + value + "?"); break;
+					case "at": placed = true; if (!Enum.TryParse(value, true, out layer.at)) Errors.Add(where + ": at=" + value + "?"); break;
+					case "delay": layer.delay = Number(value, where); break;
+					case "dur": layer.dur = Number(value, where); break;
+					case "in": layer.fadeIn = Number(value, where); break;
+					case "out": layer.fadeOut = Number(value, where); break;
+					case "yaw": layer.yaw = Number(value, where); break;
+					case "pitch": layer.pitch = Number(value, where); break;
+					case "roll": layer.roll = Number(value, where); break;
+					case "spin": layer.spin = Number(value, where); break;
+					case "lob": layer.lob = Number(value, where); break;
+					case "grow": layer.grow = Number(value, where); break;
+					case "alpha": layer.alpha = Number(value, where); break;
+					case "add": layer.add = Number(value, where); break;
+					case "speed": layer.speed = Number(value, where); break;
+					case "seed": layer.seed = Number(value, where); break;
+					case "n": layer.count = Mathf.RoundToInt(Number(value, where)); break;
+					case "c1": layer.c1 = Hex(value, layer.c1, where); break;
+					case "c2": layer.c2 = Hex(value, layer.c2, where); break;
+					case "c3": layer.c3 = Hex(value, layer.c3, where); break;
+					case "fit": layer.fit = value == "front" ? 1 : value == "extent" ? 2 : 0; break;
+					case "axis": layer.forward = value == "fwd"; break;
+					case "size": Triple(value, ref layer.size, layer, 0, where); break;
+					case "pos": Triple(value, ref layer.pos, layer, 3, where); break;
+					case "drift": Triple(value, ref layer.drift, layer, 18, where); break;
+					case "r":
+						var radius = Scaled(value, layer, 0, where);
+						layer.zoneMask = (layer.zoneMask & 1) != 0 ? layer.zoneMask | 7 : layer.zoneMask & ~7;
+						layer.size = new Vector3(radius, radius, radius);
+						break;
+					case "shape":
+					case "emit":
+						layer.shape = drawn ? AbilityVocab.Find(AbilityVocab.Shapes[f], value) : -1;
+						if (layer.shape < 0) { layer.shape = 0; Errors.Add(where + ": " + family + " has no shape '" + value + "'."); }
+						break;
+					default:
+						var slot = key.Length == 1 && key[0] >= 'a' && key[0] <= 'l' ? key[0] - 'a'
+							: drawn ? AbilityVocab.Find(AbilityVocab.Params[f], key) : -1;
+						if (slot < 0) Errors.Add(where + ": " + family + " has no '" + key + "'.");
+						else layer.p[slot] = Scaled(value, layer, 6 + slot, where);
+						break;
+				}
+			}
+			// What happens once the front has arrived happens where it arrived, unless the line says where.
+			if (!placed && (layer.on == LayerWindow.Impact || layer.on == LayerWindow.After || layer.on == LayerWindow.Fade))
+				layer.at = LayerAnchor.Target;
+			if (layer.zoneMask != 0 && r.shape == CastShape.Line)
+				Errors.Add(where + ": a value in zone radii (…z) on a LINE cast, which has no zone.");
+			return layer;
+		}
+
+		static bool Pair(string token, out string key, out string value)
+		{
+			var eq = token.IndexOf('=');
+			key = eq > 0 ? token.Substring(0, eq) : "";
+			value = eq > 0 ? token.Substring(eq + 1) : "";
+			return eq > 0 && value.Length > 0;
+		}
+
+		static float Number(string value, string where)
+		{
+			if (float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var v)) return v;
+			Errors.Add(where + ": '" + value + "' is not a number.");
+			return 0f;
+		}
+
+		/// <summary>A number, or a number of zone radii when it ends in z (1.5z).</summary>
+		static float Scaled(string value, AbilityLayer layer, int bit, string where)
+		{
+			if (value.EndsWith("z", StringComparison.Ordinal))
+			{
+				layer.zoneMask |= 1 << bit;
+				value = value.Substring(0, value.Length - 1);
+			}
+			else layer.zoneMask &= ~(1 << bit);
+			return Number(value, where);
+		}
+
+		static void Triple(string value, ref Vector3 target, AbilityLayer layer, int firstBit, string where)
+		{
+			var parts = value.Split(',');
+			if (parts.Length != 3) { Errors.Add(where + ": '" + value + "' needs three numbers, x,y,z."); return; }
+			target = new Vector3(Scaled(parts[0], layer, firstBit, where), Scaled(parts[1], layer, firstBit + 1, where),
+				Scaled(parts[2], layer, firstBit + 2, where));
+		}
+
+		/// <summary>ffaa33, or ffaa33*2.5 for a colour brighter than white (it is what blooms).</summary>
+		static Color Hex(string value, Color fallback, string where)
+		{
+			var gain = 1f;
+			var star = value.IndexOf('*');
+			if (star > 0)
+			{
+				gain = Number(value.Substring(star + 1), where);
+				value = value.Substring(0, star);
+			}
+			if (value.Length == 6 && int.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var rgb))
+			{
+				var c = new Color(((rgb >> 16) & 255) / 255f, ((rgb >> 8) & 255) / 255f, (rgb & 255) / 255f, 1f).linear;
+				return new Color(c.r * gain, c.g * gain, c.b * gain, 1f);
+			}
+			Errors.Add(where + ": '" + value + "' is not a colour like 7fd0ff.");
+			return fallback;
+		}
+	}
+}

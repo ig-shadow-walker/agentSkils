@@ -1,0 +1,6 @@
+{
+  "name": "Unity 3D VFX",
+  "author": "Zetta 3D, after majidmanzarpour/threejs-vfx",
+  "description": "100 spell and ability effects in 15 schools (frost, storm, flame, arcane, tide, void and more) and the kit that draws them: cast one by id, aim it with an arrow or a circle, hook damage to its impact, or write a new one in a few lines of text. For \"add spells\", \"a fireball\", \"ability effects\".",
+  "version": "1.0.0"
+}

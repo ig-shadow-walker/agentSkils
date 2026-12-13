@@ -1,0 +1,159 @@
+// Shared by the six ability shaders. Keep it in the same folder as them.
+//
+// Every layer of every cast is drawn with one of six materials; what makes each layer different is this block, which
+// AbilityCast fills per renderer. A shader never keeps state between frames: what it draws is a function of the
+// clocks below, the seed and the numbers of the recipe line — which is why a cast can be paused, scrubbed and pictured.
+#ifndef ABILITY_COMMON_INCLUDED
+#define ABILITY_COMMON_INCLUDED
+
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
+
+CBUFFER_START(UnityPerMaterial)
+float4 _AbClock;    // x seconds since the layer began, y its life 0..1, z its fade envelope 0..1, w the cast's clock
+float4 _AbCast;     // x front in metres, y extent in metres, z travel 0..1, w seconds since the impact (negative before)
+float4 _AbSize;     // xyz metres, w the length along the cast this layer covers (line layers)
+float4 _AbColorA;
+float4 _AbColorB;
+float4 _AbColorC;
+float4 _AbP0;       // the recipe line's free numbers a b c d
+float4 _AbP1;       // e f g h
+float4 _AbP2;       // i j k l
+float4 _AbMisc;     // x style, y seed, z additive 0..1 (negative = the style's own), w opacity
+float4 _AbMisc2;    // x count, y speed, z shape, w metres from the caster to the end of the cast
+float4 _AbWindow;   // x the layer's length in seconds, y when it begins on the cast's clock,
+					// zw when the cast starts and finishes covering the line from the caster to its end
+float4 _AbExtra;    // x the height of the lob: how high the front arcs on its way
+CBUFFER_END
+
+float _AbilityHasDepth;     // 1 when the camera's depth texture is on (AbilityStage.Prepare)
+float _AbilityHasColor;     // 1 when its colour texture is
+
+#define AB_TIME   (_AbClock.x * _AbMisc2.y)
+#define AB_LIFE   _AbClock.y
+#define AB_ENV    _AbClock.z
+#define AB_FRONT  _AbCast.x
+#define AB_EXTENT _AbCast.y
+#define AB_TRAVEL _AbCast.z
+#define AB_IMPACT _AbCast.w
+#define AB_STYLE  _AbMisc.x
+#define AB_SEED   _AbMisc.y
+#define AB_COUNT  _AbMisc2.x
+#define AB_SHAPE  _AbMisc2.z
+#define AB_REACH  _AbMisc2.w
+#define AB_LENGTH _AbSize.w
+#define AB_CLOCK  _AbClock.w
+#define AB_TAU    6.2831853
+
+// A recipe number left at 0 means "the style's own value".
+float AbOr(float value, float fallback) { return value == 0.0 ? fallback : value; }
+
+float AbHash(float n) { return frac(sin(n * 127.1 + 0.37) * 43758.5453); }
+float AbHash2(float2 p) { return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
+float AbHash3(float3 p) { return frac(sin(dot(p, float3(127.1, 311.7, 74.7))) * 43758.5453); }
+float3 AbHash13(float n) { return frac(sin(float3(n * 127.1 + 1.3, n * 269.5 + 7.1, n * 419.2 + 3.9)) * 43758.5453); }
+
+// Value noise, -1..1.
+float AbNoise(float3 p)
+{
+	float3 i = floor(p);
+	float3 f = frac(p);
+	f = f * f * (3.0 - 2.0 * f);
+	float a = lerp(lerp(AbHash3(i), AbHash3(i + float3(1, 0, 0)), f.x),
+				   lerp(AbHash3(i + float3(0, 1, 0)), AbHash3(i + float3(1, 1, 0)), f.x), f.y);
+	float b = lerp(lerp(AbHash3(i + float3(0, 0, 1)), AbHash3(i + float3(1, 0, 1)), f.x),
+				   lerp(AbHash3(i + float3(0, 1, 1)), AbHash3(i + float3(1, 1, 1)), f.x), f.y);
+	return lerp(a, b, f.z) * 2.0 - 1.0;
+}
+
+float AbNoise01(float3 p) { return AbNoise(p) * 0.5 + 0.5; }
+
+// Three octaves, about -1..1.
+float AbFbm(float3 p)
+{
+	// Scaled up so it fills the range the styles are written against: summed value noise sits close to 0.
+	return clamp((AbNoise(p) * 0.55 + AbNoise(p * 2.03 + 11.7) * 0.28 + AbNoise(p * 4.01 + 23.1) * 0.17) * 1.8, -1.0, 1.0);
+}
+
+// Thin bright creases, 0..1: lightning, cracks, veins.
+float AbRidged(float3 p)
+{
+	// A crease runs wherever the noise crosses zero; the eighth power keeps it thin. Finer ones branch off near it.
+	float a = 1.0 - abs(AbNoise(p));
+	float b = 1.0 - abs(AbNoise(p * 2.13 + 7.7));
+	a *= a; a *= a; a *= a;
+	b *= b; b *= b; b *= b;
+	return saturate(a + b * 0.6 * (0.3 + a));
+}
+
+// x = distance to the nearest cell point (0 at the point), y = that cell's random number, z = distance to the cell's edge.
+float3 AbVoronoi(float2 p)
+{
+	float2 cell = floor(p);
+	float2 f = frac(p);
+	float best = 8.0, second = 8.0, id = 0.0;
+	for (int y = -1; y <= 1; y++)
+	for (int x = -1; x <= 1; x++)
+	{
+		float2 o = float2(x, y);
+		float2 r = o + float2(AbHash2(cell + o), AbHash2(cell + o + 37.3)) - f;
+		float d = dot(r, r);
+		if (d < best) { second = best; best = d; id = AbHash2(cell + o + 91.7); }
+		else if (d < second) second = d;
+	}
+	return float3(sqrt(best), id, sqrt(second) - sqrt(best));
+}
+
+float2 AbRotate(float2 p, float angle)
+{
+	float s = sin(angle), c = cos(angle);
+	return float2(p.x * c - p.y * s, p.x * s + p.y * c);
+}
+
+float AbFresnel(float3 viewWS, float3 normalWS, float power)
+{
+	float ndv = abs(dot(normalize(viewWS + 1e-5), normalize(normalWS + 1e-5)));
+	return pow(saturate(1.0 - ndv), max(power, 0.01));
+}
+
+// x = what is left once the threshold has eaten into the noise, y = a thin glowing edge just ahead of the hole.
+float2 AbDissolve(float noise, float threshold, float edge)
+{
+	float keep = smoothstep(threshold, threshold + edge, noise);
+	return float2(keep, keep * (1.0 - smoothstep(threshold + edge, threshold + edge * 1.7, noise)));
+}
+
+// Four stops, the last one nearly out: hot, mid, cold, embers.
+float3 AbBurn(float3 hot, float3 mid, float3 cold, float t)
+{
+	t = saturate(t) * 3.0;
+	return t < 1.0 ? lerp(hot, mid, t) : t < 2.0 ? lerp(mid, cold, t - 1.0) : lerp(cold, cold * 0.15, t - 2.0);
+}
+
+float3 AbGradient(float3 hot, float3 mid, float3 cold, float t)
+{
+	t = saturate(t);
+	return t < 0.5 ? lerp(hot, mid, t * 2.0) : lerp(mid, cold, t * 2.0 - 1.0);
+}
+
+float AbOutQuint(float t) { float k = 1.0 - saturate(t); return 1.0 - k * k * k * k * k; }
+
+// 0 where the surface touches what is behind it, 1 once it is "distance" metres in front. 1 without a depth texture.
+float AbSoft(float4 positionCS, float eyeDepth, float distance)
+{
+	if (_AbilityHasDepth < 0.5) return 1.0;
+	float2 uv = positionCS.xy / _ScaledScreenParams.xy;
+	float scene = LinearEyeDepth(SampleSceneDepth(uv), _ZBufferParams);
+	return saturate((scene - eyeDepth) / max(distance, 1e-3));
+}
+
+// Colour out, for Blend One OneMinusSrcAlpha: additive 1 adds light, 0 covers what is behind.
+float4 AbOut(float3 color, float alpha, float styleAdditive)
+{
+	float additive = _AbMisc.z < 0.0 ? styleAdditive : saturate(_AbMisc.z);
+	alpha = saturate(alpha) * saturate(_AbMisc.w);
+	color = max(color, 0.0);
+	return float4(color * alpha, alpha * (1.0 - additive));
+}
+
+#endif

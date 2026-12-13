@@ -1,0 +1,134 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Game.Abilities
+{
+	/// <summary>
+	/// Plays abilities. One in the scene (made on first use): AbilityRunner.Play("meteor", from, to). It keeps a pool
+	/// of casts, adds frame time to their clocks, and applies what their hooks ask of the lights, camera and sun.
+	/// Gameplay listens to Impacted to deal damage: cast.Covers(point) says who is inside the lane or the circle.
+	/// </summary>
+	[DefaultExecutionOrder(9000)]
+	[AddComponentMenu("Game/Abilities/Ability Runner")]
+	public sealed class AbilityRunner : MonoBehaviour
+	{
+		public static AbilityRunner Instance { get; private set; }
+		public static event Action<AbilityCast> Began, Impacted, Finished;
+
+		[Tooltip("Casts shown at once. One more retires the oldest.")]
+		public int maxCasts = 12;
+		[Tooltip("The camera that is shaken and prepared. Empty = Camera.main.")]
+		public Camera viewCamera;
+		[Tooltip("Turn on the camera's depth and colour textures (soft edges, refraction) and its post-processing.")]
+		public bool prepareCamera = true;
+		[Tooltip("Let abilities shake the camera, flash and grade the screen, move the sun and stop time. Lights are always on.")]
+		public bool screenHooks = true;
+
+		readonly List<AbilityCast> live = new List<AbilityCast>();
+		readonly Stack<AbilityCast> free = new Stack<AbilityCast>();
+		readonly AbilityFrame frame = new AbilityFrame();
+		readonly AbilityFrame quiet = new AbilityFrame();
+		AbilityStage stage;
+		int casts;
+
+		public int LiveCasts => live.Count;
+
+		[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+		static void ResetStatics()
+		{
+			Instance = null;
+			Began = Impacted = Finished = null;
+		}
+
+		public static AbilityRunner Ensure()
+		{
+			if (Instance == null) Instance = new GameObject("Ability Runner").AddComponent<AbilityRunner>();
+			return Instance;
+		}
+
+		/// <summary>Casts the ability with this id from a point on the floor toward another. Null if there is no such id.</summary>
+		public static AbilityCast Play(string id, Vector3 origin, Vector3 target) => Ensure().Cast(id, origin, target);
+
+		void Awake()
+		{
+			if (Instance != null && Instance != this) { Destroy(this); return; }
+			Instance = this;
+			stage = new AbilityStage(transform, false);
+		}
+
+		public AbilityCast Cast(string id, Vector3 origin, Vector3 target)
+		{
+			var recipe = AbilityCatalog.Get(id);
+			if (recipe != null) return Cast(recipe, origin, target);
+			Debug.LogWarning("[Abilities] No ability with the id '" + id + "'.");
+			return null;
+		}
+
+		public AbilityCast Cast(AbilityRecipe recipe, Vector3 origin, Vector3 target, int seed = -1)
+		{
+			if (live.Count >= Mathf.Max(1, maxCasts)) Retire(0);
+			var cast = free.Count > 0 ? free.Pop() : new AbilityCast(transform, false);
+			cast.Begin(recipe, origin, target, seed >= 0 ? seed : ++casts * 7919);
+			live.Add(cast);
+			Began?.Invoke(cast);
+			return cast;
+		}
+
+		/// <summary>Ends every cast now and puts the lights, camera, sun and clock back.</summary>
+		public void StopAll()
+		{
+			for (var i = live.Count - 1; i >= 0; i--) Retire(i);
+			stage?.Restore();
+		}
+
+		void LateUpdate()
+		{
+			var view = viewCamera != null ? viewCamera : Camera.main;
+			if (prepareCamera) AbilityStage.Prepare(view, true);
+			frame.Clear();
+			var dt = Time.deltaTime;
+			var now = Time.unscaledTime;
+			for (var i = live.Count - 1; i >= 0; i--)
+			{
+				var cast = live[i];
+				cast.Clock += dt;
+				if (!cast.Impacted && cast.Clock >= cast.ImpactAt)
+				{
+					cast.Impacted = true;
+					Impacted?.Invoke(cast);
+				}
+				while (screenHooks && cast.TakeStop(out var scale, out var seconds)) stage.HitStop(scale, seconds, now);
+				if (!cast.Evaluate(cast.Clock, frame)) Retire(i);
+			}
+			if (!screenHooks)
+			{
+				// Lights stay; everything that touches the camera, the picture, the sun or the clock is left out.
+				quiet.Clear();
+				for (var i = 0; i < frame.lights; i++) quiet.AddLight(frame.lightAt[i], frame.lightColor[i], frame.lightRange[i]);
+			}
+			stage.Apply(screenHooks ? frame : quiet, view, now);
+		}
+
+		void Retire(int index)
+		{
+			var cast = live[index];
+			live.RemoveAt(index);
+			cast.Hide();
+			free.Push(cast);
+			Finished?.Invoke(cast);
+		}
+
+		void OnDisable()
+		{
+			if (stage != null) StopAll();
+		}
+
+		void OnDestroy()
+		{
+			if (Instance == this) Instance = null;
+			foreach (var cast in free) cast.Dispose();
+			stage?.Dispose();
+		}
+	}
+}

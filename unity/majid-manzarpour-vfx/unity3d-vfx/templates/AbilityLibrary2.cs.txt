@@ -1,0 +1,383 @@
+namespace Game.Abilities
+{
+	public static partial class AbilityLibrary
+	{
+		// arcane, tide, forge, chrono
+		const string Part2 = @"
+ability beam | Nova Beam | arcane | 7ff0ff | LINE
+blurb A charged column of light is let out along the line, and holds there burning.
+cast range=18 speed=60 cd=1.5 windup=.45 hold=1.6 fade=.6 width=.9
+tone 7ff0ff*1.3 b8f8ff*2 3aa0ff
+volume energy on=windup at=caster r=.55 grow=.2 pos=0,1.2,.6 hollow=.4
+particles soft emit=inward on=windup at=caster n=70 rad=1.8 life=.4 big=.05 over=.8 pos=0,1.2,.6
+volume energy shape=column axis=fwd on=lead delay=.45 fit=front size=.8,0,.8 pos=0,1.2,0 bands=5 flow=3 hollow=.8 alpha=.3 c1=3aa0ff
+volume energy shape=column axis=fwd on=lead delay=.45 fit=front size=.36,0,.36 pos=0,1.2,0 bands=8 flow=5 alpha=.7
+ribbon beam on=lead delay=.45 fit=front width=.3 lift=1.2 core=.45 crawl=9 c2=ffffff*7
+ground lane on=lead delay=.45 fit=front r=1.3 add=1 alpha=.35 c1=3aa0ff c3=3aa0ff
+volume storm on=impact dur=1.6 r=1.7 pos=0,1.2,0 c1=3aa0ff c2=7ff0ff c3=ffffff*3
+ground scorch on=impact dur=6 r=1.6 c1=0a1014
+particles streak on=impact dur=1.6 over=1 n=160 push=8 up=2 grav=6 drag=2 life=.5 big=.05 pos=0,1.2,0
+light on=lead delay=.45 at=mid a=9 r=16
+light a=10 r=10 dur=1.6
+shake a=.05 dur=1.6
+
+ability astralgate | Astral Gate | arcane | 7d5cff | ZONE
+blurb A ring gate tears open in the air and obelisks of astral stone climb out through it.
+note The obelisks stand on the gate; its plane does not clip them.
+cast range=22 min=3 cd=1.8 zone=4.6 windup=.3 hold=3 fade=1.6
+tone 8f7dff*2 ffffff*3 2a1560
+ground glow on=after r=1.1z alpha=.4 in=.3 out=.8 c1=4b2a9c c2=8f7dff
+ground dark on=after r=1z heat=1 pos=0,1.55,0 c1=000000
+ribbon ring on=after n=2 radius=1z lift=1.55 width=.12 kink=.08 crawl=2
+solid scatter shape=crystal on=after delay=.55 n=34 size=.27,2.9,.27 wide=.8z low=1.5 lean=.05 rise=.42 stagger=.5 glow=.7 pos=0,1.55,0 c1=3a3f66 c2=b9a6ff*1.5
+particles soft emit=disc on=after n=130 rad=1z up=.9 life=2.3 big=.06 over=1 pos=0,1.55,0
+ground shockwave on=impact dur=.6 r=1.5z
+light on=after a=6 r=16 in=.2 out=.8
+shake a=.1 dur=.7
+
+ability spellbreak | Spellbreak | arcane | 6ee0c4 | ZONE
+blurb A bell of arcane glass closes over the zone and breaks, and so does anything standing inside it.
+note Colour drains from the whole picture, not only inside the bell.
+cast range=20 min=2.5 cd=1.4 zone=5 windup=.25 hold=1.3 fade=1.2
+tone 9fd8ff*1.6 ffffff*2.5 3c5f96
+volume glass shape=dome dur=.7 size=1z,.72z,1z erode=.85 bands=7 in=.25 out=.02 c1=2a3f6e
+grade dur=1.8 a=-.7 b=-.25 in=.3 out=.7
+solid shatter shape=pane on=impact delay=.45 dur=1.5 n=96 size=.21,.42,.21 wide=5.4 tall=3 tumble=7.5 gloss=1 glow=.6 pos=0,2.2,0
+ground shockwave on=impact delay=.45 dur=.7 r=1.6z
+particles streak on=impact delay=.45 dur=.9 n=130 push=6.5 up=2 grav=6 life=.62 big=.06 pos=0,2,0
+light delay=.45 a=10 b=1 r=14 dur=.9
+shake delay=.45 a=.12 dur=.5
+
+ability runeseal | Runic Seal | arcane | ff9d2e | ZONE
+blurb A seal writes itself on the floor, catches from the middle out, and goes off.
+note The seal is rings, a star and rune ticks, not a drawn alphabet.
+cast range=21 min=3 cd=1.7 zone=4.6 windup=1.7 hold=1.3 fade=1.5
+tone ffd27a*1.5 fff3d0*2.5 ff8a2a
+ground sigil r=1z speed=.55 rings=3 kind=7 heat=1.5
+ground glow on=windup delay=1.25 dur=.7 r=1z grow=.1 c1=ff8a2a*2
+volume energy shape=column on=impact dur=1.3 size=.9,9.5,.9 grow=.3 bands=6 flow=4 out=.5 c1=ff8a2a*1.5
+volume fire on=impact dur=.9 r=3.4 grow=.13 pos=0,.5,0
+ground shockwave on=impact dur=.8 r=11
+particles soft emit=disc on=impact dur=1.8 n=260 rad=1z up=3.4 push=1 life=1.1 big=.09 over=.5
+light a=16 b=.9 r=15 dur=1.2
+flash a=.34 dur=.3
+shake a=.25 dur=.6
+
+ability glyphstorm | Glyphstorm | arcane | e8b45c | LINE
+blurb A blizzard of burning marks storms downrange and settles into a lattice.
+note The marks are plain glowing cards without drawn symbols.
+cast range=26 min=3 speed=21 cd=1.1 hold=2.2 fade=1.3 width=1.6
+tone c08a3a ffb54a*2 2a1a0a
+solid shot shape=pane on=travel at=front n=90 size=.18,.36,.18 wide=1.6 low=.5 tall=1.8 near=7 tumble=5 glow=1
+tone fff4de*2 ffe8c0 c08a3a
+particles soft emit=line n=200 rad=1.4 high=1.8 up=.35 push=1.2 life=1.5 big=.06
+ground grid on=impact dur=4.5 r=5.2 kind=2 grain=.7 heat=1 c1=ffb54a c2=fff4de*2
+light on=travel at=front a=5 r=13 c1=ffbf72
+light a=8 b=.7 r=13 dur=1.5
+flash a=.2 dur=.25
+shake a=.08 dur=.55
+
+ability prismlance | Prism Lance | arcane | ff6bd6 | LINE
+blurb A white lance breaks on a floating prism and finishes as a fan of colour.
+note The fan is three coloured rays leaving the prism.
+cast range=22 min=4 speed=46 cd=.8 windup=.42 hold=.7 fade=.85 width=.8
+tone c8d4ff*1.5 ffffff*3 6070c8
+ribbon beam on=lead delay=.42 fit=front width=.22 lift=1.1 core=.42 crawl=9
+solid orbit shape=crystal on=lead delay=.42 at=target n=1 size=.5,.9,.5 wide=.001 low=.65 twist=.35 gloss=1 glow=1 c1=d7e4ff c2=ffd6ff*2
+ribbon beam on=impact yaw=-24 r=7 width=.32 lift=1.1 c1=ff4d5e*2 c2=ffe066*2
+ribbon beam on=impact r=7 width=.32 lift=1.1 c1=69e07a*2 c2=4fd6ff*2
+ribbon beam on=impact yaw=24 r=7 width=.32 lift=1.1 c1=7a7bff*2 c2=ff6be0*2
+ground shockwave on=impact dur=.5 r=6
+light on=lead delay=.42 at=mid a=7 r=15
+flash a=.25 dur=.25
+shake a=.1 dur=.5
+
+ability arcanevolley | Arcane Volley | arcane | b98cff | LINE
+blurb Seven bolts weave apart down the line and land on one point together.
+note The bolts are woven trails from hand to front, not seven flights.
+cast range=24 min=3 speed=34 cd=.75 windup=.5 hold=.35 fade=.55 width=1
+tone 8a5fd0*2 e0c0ff*3 2a1a4a
+ribbon bolt on=lead delay=.5 fit=front n=7 width=.12 kink=.9 fan=.5 freq=.2 strike=.01 crawl=1.5 lift=1.1 core=.36 out=.3
+volume energy on=travel at=front r=.35 pos=0,1.1,0
+volume storm on=impact dur=.6 r=3 grow=.15 pos=0,.85,0 c1=8a5fd0 c2=c9a4ff c3=ffffff*3
+ground shockwave on=impact dur=.5 r=5.5
+particles streak on=impact dur=.8 n=110 push=8.5 up=3 grav=10 life=.5 big=.06 pos=0,.85,0
+light on=travel at=front a=6 r=14
+light a=12 b=1 r=14 dur=.6
+shake a=.12 dur=.5
+
+ability starfall | Starfall | arcane | 8fa8ff | ZONE
+blurb Cold stars fall out of one point in the sky and open rings across the circle.
+note The stars fall on parallel slants; they do not fan out of a single point.
+cast range=22 min=3 cd=1.4 zone=5 hold=1.8 fade=1.2
+tone 7aa0f0*2 ffffff*3 12224a
+ground sigil r=1z rings=2 kind=8 alpha=.6 c1=6f86b4 c2=eaf2ff*2
+ribbon fall on=impact dur=2.3 yaw=-90 n=26 radius=.9z lift=12 crawl=1.3 kink=2.6 fan=.4 width=.12 out=.3
+ground ripple on=impact delay=.5 dur=.9 r=1.3 pos=1.8,0,1 rings=2
+ground ripple on=impact delay=1.1 dur=.9 r=1.3 pos=-2.2,0,-1.2 rings=2
+particles streak emit=disc on=impact delay=.4 dur=2 n=130 rad=.9z up=5 push=2 grav=10 life=.42 big=.06 over=1
+light on=after a=6 r=16 in=.2 out=.8
+shake a=.05 dur=.3
+
+ability chronofracture | Chronofracture | arcane | c8d4e0 | ZONE
+blurb Panes of stopped time hang over the circle, hold dead still, and break all at once.
+cast range=22 min=3 cd=1.4 zone=5 windup=.3 hold=2.6 fade=1.15
+tone d0e8ff*1.4 ffffff*2 6a8ab0
+ground sigil r=1.25z rings=3 alpha=.7 c1=8fc4ff
+solid scatter shape=pane on=impact dur=2.4 n=20 size=.78,1.9,.78 wide=.8z low=1.5 lean=.12 rise=.45 gloss=1 glow=.5 pos=0,1.15,0 c1=6a8ab0
+light dur=2.05 a=5 r=14
+solid shatter shape=shard on=impact delay=2.05 dur=1.1 n=64 r=.36 wide=7.5 tall=2 tumble=11 gloss=1 pos=0,1.9,0
+particles streak on=impact delay=2.05 dur=.8 n=90 push=6.5 up=2 grav=8 life=.45 big=.07
+ground shockwave on=impact delay=2.05 dur=.6 r=1.5z
+flash delay=2.05 a=.3 dur=.25
+shake delay=2.05 a=.12 dur=.5
+stop delay=2.05 a=.05 dur=.08
+
+ability geyser | Geyser | tide | 1fd6e8 | ZONE
+blurb A vent blows a column of water into the air, and the column comes back down as rain.
+cast range=21 min=4 cd=2.2 zone=6 hold=3.4 fade=2.6
+tone 2497a8 eafcfb 08303c
+ground pool dur=7 r=.9z
+volume water shape=dome on=impact dur=.8 r=2.4 grow=.15 c3=ffffff
+ground shockwave on=impact dur=.6 r=5.2
+light a=7 r=15 dur=2.2
+shake a=.1 dur=.5
+tone ffffff*1.5 b8eef8 3f9cb4
+volume liquid shape=column on=impact dur=2 size=1,7.6,1 grow=.25 out=.9 flow=2.2 twist=.9
+particles soft emit=column on=impact dur=2 n=200 rad=.7 high=7 push=2 up=3 grav=9 life=1.1 big=.08
+particles streak emit=rain on=impact delay=1.3 dur=2.2 n=140 rad=.8z high=7.5 up=-8 grav=8 life=.9 big=.1
+ground ripple on=impact delay=1.9 dur=1.4 r=.9z rings=3
+
+ability undertow | Undertow | tide | 3a7fd0 | ZONE
+blurb A whirlpool opens on the circle and winds everything loose down into it.
+note Debris runs straight in; the spiral is in the water, not the pieces.
+cast range=19 min=3 cd=1.3 zone=6.5 hold=2.8 fade=1.5
+tone 2b93a8 e6faff 04202c
+ground pool dur=6 r=1z flow=3 warp=.15
+ground glow on=after r=1.15z warp=1 alpha=.5 in=.4 out=.8 c1=175a72 c2=9fe8ff
+ground dark on=after r=.16z band=.4 in=.5 out=.5 c1=01080c
+volume water shape=dome on=impact dur=.9 r=3 grow=.15 c1=0c3a4c c2=4fb6d0 c3=e6fbff
+ground shockwave on=impact dur=.6 r=5
+particles chip emit=ring on=after n=170 rad=.95z push=-3.4 life=1.7 big=.22 over=1 pos=0,.1,0 c1=d8eef2 c2=6d9ca8
+light on=after a=6 r=11 in=.2 out=.8
+shake a=.1 dur=.7
+
+ability torrent | Torrent | tide | 0e7f8f | LINE
+blurb A cutting jet walks down the line and fans its spray out along the surface it hits.
+note The jet runs level; it does not slant down from the hand.
+cast range=15 min=2.5 speed=17 cd=1.1 windup=.12 hold=1.15 fade=.85
+tone 6fc8de e8fbff 1f6f8c
+ground lane dur=6 r=1.2 fit=front fill=.55 heat=.5 c1=4a5158 c2=cfeaf2 c3=171d22
+volume liquid shape=column axis=fwd on=lead fit=front size=.2,0,.2 pos=0,.7,0 flow=5
+ribbon beam on=lead fit=front width=.1 lift=.7 core=.3 crawl=16
+particles streak emit=cone on=lead at=front n=280 rad=.9 push=9.5 up=2.5 grav=9 life=.75 big=.05 over=1 pos=0,.15,0
+volume water shape=dome on=impact dur=.8 r=1.5 grow=.15 c3=ffffff
+light on=lead at=front a=5 r=12
+shake a=.06 dur=.45
+
+ability brinelock | Brinelock | tide | 00d2b4 | LINE
+blurb A lane of brine is thrown up in splash crowns and stopped mid-air as clear ice.
+note The crowns come up already frozen; the lock is a flash and a glaze.
+cast range=19 min=3 speed=27 cd=1.9 hold=2.6 fade=2.2 width=1.75
+tone c8f6ff f2ffff*1.5 7fe4e0
+ground lane dur=7 r=1.75 fit=front flow=.4 c1=1f8f9c c2=e8fbfa c3=062a33
+ground lane on=impact delay=.55 at=line dur=5 r=1.6 kind=1 fill=.45 in=.4
+solid field shape=shard n=90 size=.17,1.5,.17 wide=1.5 near=.9 low=.7 lean=.45 rise=.06 stagger=.05 gloss=1 glow=.7
+particles soft emit=line n=160 rad=1.4 up=3.4 push=1 grav=8 life=.85 big=.07
+ground shockwave on=impact dur=.5 r=3.4
+light on=travel at=front a=5 r=13
+flash delay=.55 a=.2 dur=.3
+shake a=.08 dur=.45
+
+ability bubblecage | Abyssal Cage | tide | a8ecf0 | ZONE
+blurb A cage of soap film closes on the circle, drains, and bursts one bubble at a time.
+note The film is a banded gradient; the bubbles are rings.
+cast range=18 min=3 cd=1.4 zone=4.2 windup=.3 hold=3.9 fade=1.6
+tone 0d3242 a9e8f2 04141c
+ground pool dur=7 r=1.05z
+volume water shape=dome on=impact dur=.8 size=1z,.3z,1z grow=.12 c3=ffffff
+tone bfe8ff*1.3 ffffff 57c0d8
+ground ripple on=impact dur=1.6 r=.8z rings=3
+volume film shape=dome on=after delay=.4 size=.86z,.6z,.86z erode=.9 bands=1.5 in=.3 out=.5
+particles ring emit=inward on=after delay=.4 n=44 rad=.86z push=.02 life=4 big=.62 over=.1 alpha=.55 c1=bfe8ff*.8 c2=e8f8ff*.8
+light on=after a=5 r=15 in=.2 out=.8
+shake a=.1 dur=.6
+
+ability tiderush | Tiderush | tide | 36c9d8 | LINE
+blurb A wave runs down the line and throws its own refracted light on the floor ahead of it.
+cast range=20 min=3 speed=12 cd=1.05 hold=.8 fade=2.2 width=3.7
+tone 2ea3b4 e8fbff 06222e
+ground lane dur=6 r=3.7 fit=front flow=.5 fill=.7
+ground glow on=travel at=front r=3.4 warp=1 pos=0,0,2.6 c1=1d5f78 c2=a8f0ff*1.5
+volume liquid shape=column axis=fwd yaw=90 on=travel at=front size=.65,7.4,.65 pos=-3.7,.4,0 swirl=.6 bands=3 in=.2
+particles soft emit=line n=220 rad=3.4 high=.9 up=3 push=1 grav=7 life=1.1 big=.07
+volume water shape=dome on=impact dur=1 r=3.2 grow=.15 c1=0f4256 c2=63c8e0 c3=eafcff
+light on=travel at=front a=5 r=12
+shake a=.1 dur=.6
+
+ability pistondrive | Piston Drive | forge | 9fb0bc | LINE
+blurb A battery of hydraulic rams bolts itself into the lane and slams down the line on a cam.
+note The rams rise once as the front passes; the cam stroke is not animated.
+cast range=22 min=3 speed=26 cd=1.3 hold=2.8 fade=.9 width=1
+tone 98a0a8 fff0da*1.3 363b41
+ground lane dur=9 r=.9 fit=front kind=1 grain=.6 heat=.4
+solid field shape=cube n=30 size=.34,1.6,.34 wide=.06 near=.06 low=1.5 twist=.01 rise=.1 stagger=.05 gloss=.9 glow=.3
+tone fffaf0*3 ffce8a*2 ff7a24
+particles streak emit=line n=140 rad=.5 up=5 push=4 grav=14 life=.42 big=.06
+ground shockwave on=impact dur=.5 r=3.5
+light on=travel at=front a=5 r=12 c1=ff9d4c
+shake on=travel a=.07
+shake a=.14 dur=.4
+
+ability shrapnel | Shrapnel Bloom | forge | e0913f | ZONE
+blurb A canister opens over the circle and throws machined steel that bounces off the floor.
+cast range=22 min=3.5 cd=2 zone=5 windup=.4 hold=2.4 fade=2.4
+tone 949aa1 fff2e0*1.3 383d43
+solid shot shape=cube on=windup at=front lob=3 n=1 size=.28,1.15,.28 tumble=5.5 gloss=.9
+solid shatter shape=shard on=impact dur=4.4 n=56 r=.19 wide=6.5 tall=4 tumble=13 gloss=.9 pos=0,.5,0
+particles smoke on=impact dur=2.6 n=70 push=4 up=.7 drag=2 life=2.4 big=.9 alpha=.45 c1=8a8176
+ground scorch on=impact dur=12 r=1z heat=1.5 c1=231f1b c2=d9702c*1.5
+tone fff0d2*2.5 ffb257*1.6 c9531d
+volume fire on=impact dur=.7 r=1.9 grow=.15 pos=0,.6,0
+particles streak on=impact dur=.9 n=120 push=8 up=4 grav=12 life=.5 big=.06
+ground shockwave on=impact dur=.5 r=1.2z
+light a=12 b=1 r=14 dur=.8
+shake a=.14 dur=.5
+
+ability sawline | Sawline | forge | ffae42 | LINE
+blurb A machined blade buries its rim in the floor and runs the line, throwing sparks off the contact.
+cast range=20 min=3 speed=11 cd=1.1 hold=.7 fade=.75 width=.6
+tone fffdf4*3 ffd99a*2 ff8a2c
+ground track dur=7 r=.18 fit=front band=.6 c1=15120f c2=ff8f38*2 c3=6b6259
+solid ring shape=gear on=lead at=front n=1 size=1,.07,1 wide=.001 roll=90 spin=-500 pos=0,.62,0 gloss=1 c1=9ba3ac c2=fff1dd c3=383d43
+particles streak emit=cone on=lead at=front yaw=180 n=420 rad=.3 push=12 up=4.5 grav=12 life=.52 big=.07 over=1 pos=0,.1,0
+volume fire on=impact delay=.5 dur=.6 r=1.3 grow=.2
+light on=lead at=front a=7 r=11 c1=ffa04a
+shake a=.1 dur=.5
+
+ability gearlock | Gearlock | forge | 69a2b6 | ZONE
+blurb A train of involute gears winds up out of the floor, meshes, runs, and seizes.
+note The gears turn as one planetary set; meshing and the seize are not modelled.
+cast range=22 min=3 cd=1.2 zone=5.2 windup=.3 hold=2.2 fade=1.6
+tone 96a0aa fff2e0*1.3 363c44
+ground grid dur=5.5 r=1z grain=1.3 alpha=.5 c1=5e6670 c2=ff9c46
+solid orbit shape=gear on=after n=1 size=1.55,.3,1.55 wide=.001 low=.1 twist=-1.6 gloss=.9
+solid orbit shape=gear on=after n=6 size=1.55,.3,1.55 wide=.6z low=.1 twist=.5 gloss=.9
+particles streak emit=ring on=after n=220 rad=.3z high=.4 push=3 up=4 grav=12 life=.5 big=.07 over=1 c1=fff6e2*3 c2=ffc44a*2 c3=ff7a22
+ground shockwave on=impact dur=.5 r=1.2z
+light on=after a=6 r=13 in=.2 out=.6 c1=ff9a4e
+shake a=.1 dur=.6
+
+ability quench | Quench | forge | db7b7a | ZONE
+blurb White-hot stock is plunged; the vapour blanket collapses and the steam is enormous.
+note The stock lands glowing and cools in a blink, on no physical curve.
+cast range=20 min=3 cd=1.4 zone=4.2 hold=3 fade=2.2
+tone 8f959c ffd07a*2.5 33383e
+ground pool dur=7 r=1z heat=1 c1=2c3a42 c2=9fc0cc c3=0c1216
+solid fall shape=spear on=after n=11 size=.34,2.4,.34 wide=.75z tall=5.5 rise=.3 stagger=.6 lean=.4 glow=.5
+particles streak on=impact dur=.9 n=90 push=3.6 up=4 grav=9 life=.65 big=.06 over=.5 c1=ffffff*3
+light a=12 b=.8 r=15 dur=2.2 c1=ff8c3a
+shake a=.14 dur=.7
+tone ffffff e8eef3 8e9aa4
+particles smoke emit=disc on=after n=190 rad=.8z up=2.2 push=.8 life=2.4 big=1.2 over=.6 alpha=.45
+
+ability anvilfall | Anvilfall | forge | b8b2a6 | ZONE
+blurb A machined anvil falls out of nowhere, dishes the floor under itself, and stays there.
+note The anvil is a plain machined block.
+cast range=20 min=3 cd=2.4 zone=3.4 hold=2.8 fade=2.2
+tone 8f8477 6d6459 2b2723
+solid fall shape=cube n=1 size=.6,1,.6 tall=9.5 rise=.35 gloss=.8 c1=8d949c c2=fff1de c3=33383e
+ground dark on=impact dur=14 r=1z fill=.6 band=.3 c1=241f1b c2=a1968a
+ground crack on=impact dur=14 r=1.3z band=.1 heat=.7 c1=241f1b c2=c0703a*1.5
+ground shockwave on=impact dur=.7 r=9.5 c1=c9b69c
+particles smoke emit=ring on=impact dur=3 n=120 rad=.7 push=5.5 up=.5 drag=2 life=2.8 big=1.15 alpha=.5
+particles chip on=impact dur=1.6 n=120 push=7.5 up=5 grav=13 life=1.5 big=.07
+light a=10 b=1 r=12 dur=.9 c1=c08a52
+shake a=.3 dur=.95
+stop a=.06 dur=.07
+
+ability entropy | Entropy Wave | chrono | a8794e | ZONE
+blurb A wave of decay crosses the floor - rust, dust, moss and pitting - and then takes it all back.
+note Stains are laid over the floor, not aged into it; the retreat is a fade.
+cast range=20 min=3 speed=4.4 cd=1.8 zone=5.5 hold=.85 fade=1.6
+tone 7a3b1c b85a26 241409
+ground scorch delay=.35 fit=front heat=.2
+ground pool delay=.7 r=.6z fill=.5 warp=.6 grain=2 c1=3d5a20 c2=5c7a34 c3=16220c
+ground grid delay=.35 r=1z kind=1 grain=.45 flow=.01 add=0 out=1.4 c1=14120f c2=26221d
+ground shockwave on=travel r=1z band=.06 c1=4a2513 c2=b8ab95
+distort ripple shape=disc on=travel r=1z pos=0,.4,0 power=.06 band=.1
+particles chip emit=disc delay=.6 n=110 rad=.9z up=1.2 life=1.9 over=.7 big=.05 pos=0,.2,0
+light on=after a=3 r=13 out=1
+
+ability rewind | Rewind | chrono | d99a2e | LINE
+blurb A gouge tears down the line, stops, and then unhappens - debris, dust and all.
+note Nothing runs backwards: the return is a fade with debris dropping back.
+cast range=22 speed=52 cd=1.8 hold=.3 fade=1 width=.8
+tone 8f877a 6b6259 3a352f
+ground track fit=front r=.72 heat=.3 warp=.5 c1=4c4741 c2=c8a878 c3=14120f
+particles chip emit=line n=130 rad=.6 up=4.6 push=2.6 grav=9 life=1.2 big=.1
+particles smoke on=impact n=30 push=1.6 up=.6 life=1 big=.8 alpha=.35 pos=0,.5,0
+ground shockwave on=impact dur=.5 r=5 c1=d9a95e c2=ffeecb*2
+particles chip emit=line on=fade at=line n=130 rad=.6 high=2.4 up=-2.4 life=1.3 big=.1
+light on=lead at=front a=5 r=15 c1=d9a95e
+flash a=.25 dur=.2
+shake a=.13 dur=.5
+
+ability afterimage | Afterimage | chrono | efe4c8 | LINE
+blurb The cast leaves frozen copies of itself down the line, and every one of them is still live.
+note The copies are blades left hanging in the lane, not the cast re-run.
+cast range=22 min=2.5 speed=17 cd=.8 hold=2.2 fade=1.2 width=1
+tone c9bf9c ffeec8*2 2b2519
+solid shot shape=spear on=travel at=front n=4 size=.2,2.4,.2 wide=.5 low=1 tall=.5 near=.4 twist=1 glow=1.4 c1=f6e3b4
+solid field shape=spear n=40 size=.2,2.4,.2 wide=.9 near=.2 low=1.2 lean=1.15 twist=.03 rise=.1 glow=.8 pos=0,1.2,0
+particles ring emit=line n=7 rad=.2 life=.7 big=.5 end=2 pos=0,1.2,0
+ground shockwave on=impact dur=.4 r=3
+light on=travel at=front a=4 r=13
+flash a=.2 dur=.2
+shake a=.07 dur=.45
+
+ability hourglass | Hourglass | chrono | e8c27a | ZONE
+blurb Sand drains into a heap, the zone goes weightless, and then it all falls up.
+note Gravity is shown by rising grains and a refilling bulb only.
+cast range=18 min=3 cd=1.6 zone=3.6 windup=.34 hold=2.2 fade=2.2
+tone e6d0a2 ffeccb 6d6252
+volume mist shape=cone size=2.2,-2.6,2.2 pos=0,2.6,0 grow=.25 alpha=1.7 out=1.5
+volume mist shape=cone on=impact size=2.1,2.5,2.1 pos=0,2.6,0 erode=.9 alpha=1.7 out=.4
+particles soft emit=column on=impact n=260 rad=.1 up=-1.8 grav=5 life=.75 big=.06 pos=0,2.6,0 c1=f2e0b8*1.5
+volume mist shape=cone on=fade size=2.1,2.5,2.1 pos=0,2.6,0 alpha=1.7 in=1 out=.6
+particles soft emit=disc on=fade n=320 rad=1.8 up=3.6 grav=-1.5 life=1.1 over=.5 big=.06 c1=f2e0b8*1.5
+ground shockwave on=fade dur=.6 r=8
+shake on=fade a=.2 dur=.65
+light on=after a=4 r=14 pos=0,1.5,0 out=1
+
+ability stasisfield | Stasis Field | chrono | 8fb6a8 | ZONE
+blurb A sphere of stopped time shuts over the circle and everything caught inside it holds.
+note Only this ability's own motes are held: everything else keeps moving.
+cast range=20 cd=2.2 zone=5 hold=2.4 fade=1
+tone ffffff*2 cfe6dc 8fb6a8
+volume energy on=windup at=front r=.3 pos=0,1.2,0
+distort lens shape=dome on=impact size=1z,.6z,1z power=.05 x1=.4 in=.15 out=.3
+volume energy shape=dome on=impact size=1z,.6z,1z hollow=1 bands=2 flow=.05 alpha=.5 in=.15 out=.3 c1=8fb6a8
+ground grid on=impact r=1.02z kind=1 grain=.9 flow=.3 out=.4 c1=5c6b66 c2=a8d4c4*1.5
+particles soft emit=disc on=impact n=280 rad=.95z high=2.6 life=3 big=.05
+grade on=impact a=-.4 in=.15 out=.3
+ground shockwave on=impact dur=.4 r=5.6
+flash a=.25 dur=.2
+light a=4 r=13 c1=9fc6b8
+shake a=.08 dur=.4
+
+ability echostep | Echo Step | chrono | c9a86a | LINE
+blurb Three copies of the caster run the line, each replaying what you just did, later and fainter.
+note The echoes are ghost shapes trailing the front, not replays of the caster.
+cast range=20 min=2.5 speed=15 cd=.9 hold=.85 fade=1.15 width=.6
+tone d5be8c f4e9cd*1.5 2f2a1e
+ground track fit=front r=.34 heat=.3 c1=4a4438 c2=e6c98e c3=181510
+volume energy on=lead at=front size=.34,.9,.34 pos=0,.9,0 bands=9 out=.4
+volume energy on=lead at=front size=.33,.86,.33 pos=0,.86,-1.7 bands=9 alpha=.45 out=.4
+volume energy on=lead at=front size=.31,.82,.31 pos=0,.82,-3.6 bands=9 alpha=.2 out=.4
+particles soft emit=line n=140 rad=.4 high=1.6 up=.35 life=2.2 big=.045 c1=fff3d8*2
+light on=lead at=front a=4 r=11
+flash a=.2 dur=.2
+";
+	}
+}

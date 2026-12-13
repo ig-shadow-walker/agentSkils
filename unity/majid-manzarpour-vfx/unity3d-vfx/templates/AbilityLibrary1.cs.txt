@@ -1,0 +1,333 @@
+namespace Game.Abilities
+{
+	/// <summary>
+	/// The built-in abilities, as recipe text (the format is in references/recipe-format.md). Edit a line and the
+	/// ability changes; nothing else needs rebuilding. Tools ▸ Game ▸ Abilities ▸ Report Catalog checks every line.
+	/// </summary>
+	public static partial class AbilityLibrary
+	{
+		public static readonly string[] Parts = { Part1, Part2, Part3, Part4 };
+
+		// frost, storm, flame
+		const string Part1 = @"
+ability ice | Frost Lance | frost | 5fd0ff | LINE
+blurb A fracture front races out and a field of crystal tears up behind it.
+cast range=15 min=2.5 speed=26 cd=.4 hold=3.6 width=2.5
+tone 8adaff f2feff*1.6 3e737a
+ground lane dur=9 r=2.5 fit=front grain=1.5 heat=.6 fill=.55 c1=dff6ff c3=7fb6cf
+ground frost on=impact dur=7 r=4.4 grain=1.2 c1=dff6ff
+solid field shape=crystal n=190 size=.41,3.1,.41 wide=2.5 near=.55 low=.5 lean=.42 rise=.17 stagger=.09 gloss=.9 glow=.85
+volume frost on=impact dur=.9 r=3.4 grow=.13 pos=0,.6,0 c1=dff6ff c3=f2feff
+ground shockwave on=impact dur=.7 r=6
+particles smoke emit=line dur=3 n=70 rad=2.2 high=.8 up=.9 push=.5 life=1.2 big=.5 alpha=.16 c1=f2feff c3=8adaff
+particles chip emit=line dur=2 n=140 rad=1.8 up=5 push=2.5 grav=12 life=.9 big=.07 c1=f2feff
+light on=travel at=front a=5 r=7
+light a=9 b=1 r=11 dur=.8
+shake a=.1 dur=.4
+
+ability glacier | Glacial Crown | frost | 8ee8ff | ZONE
+blurb A ring of blades closes around the footprint, stands, and breaks apart.
+cast range=14 cd=1.5 zone=3.2 windup=.3 hold=2.6 fade=1
+tone 8ee8ff f2feff*1.6 3e737a
+ground frost on=windup dur=8 r=1.5z grain=1.3 c1=dff6ff
+solid ring shape=crystal on=after n=22 size=.5,3.4,.5 wide=1z near=.5 tall=3.8 low=2.2 lean=.32 rise=.16 stagger=.35 gloss=.9 glow=.8
+solid ring shape=shard on=after delay=.1 n=40 size=.3,1.3,.3 wide=1.1z near=.9 tall=1.6 low=.6 lean=-.3 rise=.14 stagger=.35 gloss=.9 glow=.6 c1=bff3ff
+volume frost shape=dome on=impact dur=1 r=1.2z grow=.2 c1=dff6ff c3=f2feff
+ground shockwave on=impact dur=.6 r=2.2z
+particles smoke emit=ring on=after n=120 rad=1z high=.6 up=.7 push=.4 life=1.5 big=.7 over=1 alpha=.3 c1=f2feff c3=8ee8ff
+particles chip emit=ring on=fade n=120 rad=1z high=2.4 push=3 up=2 grav=11 life=.9 big=.08 c1=f2feff
+light on=after a=7 r=10 pos=0,1.5,0 in=.1 out=.6
+shake a=.09 dur=.35
+
+ability blackice | Black Ice | frost | 4c8f96 | ZONE
+blurb Meltwater floods the circle and freezes into a mirror that reflects the real room.
+note No true reflection: a dark glossy sheet that crazes over and glints.
+cast range=20 min=3 cd=1.6 zone=5 windup=.4 hold=2.6 fade=1.8
+tone 131b21 9fc4d6 05090c
+ground pool r=1.05z warp=.18 fill=.9
+ground dark on=after delay=.5 r=1z heat=.5 fill=.85 in=1.1 out=1.4 c1=0a1218 c2=dcefff
+ground grid on=after delay=.6 r=1z kind=1 grain=.9 band=.03 flow=.01 speed=.4 alpha=.4 out=1.2 c1=7ecbe0
+volume frost on=impact dur=.9 r=2.2 grow=.15 pos=0,.4,0 c1=dff0ff c3=2d4a5c
+particles smoke emit=disc on=after n=50 rad=1z up=.3 life=2.4 big=1.4 over=1 alpha=.2 c1=e6f2fb c3=7b93a8
+light on=after a=5 r=11 in=.3 out=1 c1=8fc0d8
+
+ability avalanche | Avalanche | frost | 9ab0c0 | LINE
+blurb Snow piles, slumps and finds its angle of repose, collapsing forward over itself.
+note No slumping heap: snow lobes and slabs erupt behind a powder front.
+cast range=19 min=3 speed=11 cd=1.4 hold=1.5 fade=1.9 width=1.8
+tone f4f8fd ffffff 54687e
+ground lane dur=8 r=1.9 fit=front grain=1.2 heat=.3 fill=.9 c3=c9d5e3
+solid field shape=ball n=70 size=1.9,1,1.9 wide=1.7 near=.6 low=.45 rise=.3 stagger=.2 rough=.35 gloss=.15
+solid field shape=slab n=54 size=.6,1.45,.6 wide=1.45 near=.45 low=.72 lean=.35 rise=.22 rough=.6 c1=dbe6f0 c3=5b7086
+particles smoke emit=line n=70 rad=1.8 high=.8 up=1.5 push=1 life=2 big=1.4 alpha=.3 c3=8496a8
+volume frost on=impact dur=1 r=2.6 grow=.15 pos=0,.5,0 c3=cfe0ef
+shake a=.12 dur=.75
+
+ability shatterlance | Shatterlance | frost | 3fa9e6 | LINE
+blurb A single lance assembles in the air, hangs, fires, and breaks apart on arrival.
+cast range=20 min=3 speed=62 cd=1.4 windup=1.15 hold=.5 fade=1.6 width=.7
+tone ffffff 8fe3ff*1.6 0d2f52
+solid orbit shape=shard on=windup at=caster dur=.8 n=60 size=.12,.5,.12 wide=.35 near=6 low=1.1 tall=.6 twist=6 tumble=6 glow=.8 pos=0,0,3.4
+solid shot shape=spear on=lead delay=.55 at=front size=.42,4.2,.42 twist=1 low=1.35 glow=1.2 pos=0,0,1.3
+ribbon beam on=travel fit=front width=.22 lift=1.35 c1=8fe3ff*1.5 c2=ffffff*3
+solid shatter shape=shard on=impact dur=1.8 n=140 size=.3,.8,.3 wide=7.5 tall=4 tumble=11 glow=.6
+ground pool on=impact dur=5 r=5.5 warp=.3 c1=a9d6ea c2=ffffff
+volume frost on=impact dur=.5 r=2.4 grow=.13 pos=0,1,0 c1=8fe3ff c2=d8f4ff c3=ffffff
+light a=14 b=1 r=15 dur=.7
+shake a=.16 dur=.6
+
+ability rime | Rimewalker | frost | 7ecbe0 | LINE
+blurb Sheet ice glazes the floor and peels up off it behind the front.
+note No curling: thin panes tilt up out of the glaze behind the front.
+cast range=16 speed=12 cd=1 hold=1.7 fade=1.6 width=1.7
+tone dff6ff ffffff*1.5 123b4a
+ground lane dur=7 r=1.7 fit=front kind=1 grain=1.1 fill=.7 heat=.5 c3=7ecbe0
+solid field shape=pane on=lead n=168 size=.8,1.05,.8 wide=1.7 near=.5 low=.85 lean=.95 rise=.14 stagger=.34 gloss=1 glow=.5
+ground pool on=impact dur=4.5 r=2.6 c1=9fd3e4 c2=eaf9ff
+particles soft emit=line dur=4 n=130 rad=1.6 high=.8 up=.5 life=1.5 big=.05 c1=ffffff*2.5
+volume frost on=impact dur=.8 r=2.2 grow=.15 pos=0,.4,0 c1=7ecbe0 c2=dff6ff c3=ffffff
+particles chip emit=disc on=fade n=90 rad=2 high=.6 push=2.4 up=2 grav=9 life=1.1 big=.06 c3=4d7f92
+
+ability hail | Hailwrath | frost | bfe4f2 | ZONE
+blurb Freezing air stands over the circle and then it comes down, pocking the floor white.
+cast range=26 min=3 cd=1.4 zone=5 windup=.5 hold=1.9 fade=2.8
+tone f2fbff dff4ff*1.5 2a5d75
+volume light shape=column on=lead size=1z,6,1z alpha=.5 in=.35 out=.7 c1=4d8fa8 c2=9fd8ee
+solid fall shape=rock on=after n=70 size=.34,.3,.34 wide=1z tall=16 rise=.4 stagger=1.5 lean=1 gloss=.8 glow=.4
+ribbon fall on=impact n=40 width=.06 radius=1z lift=14 crawl=2.2 kink=1.6 c1=9fd8ee*1.5 c2=ffffff*2.5
+ground frost on=impact dur=9 r=1.05z grain=2.5 speed=.7
+particles chip emit=disc on=impact n=140 rad=1z up=3.5 push=2 grav=11 life=.9 big=.06 over=1 c3=3d6c82
+light on=lead a=5 r=14 pos=0,2,0 in=.3 out=.6
+
+ability thunder | Storm Lance | storm | 7fb4ff | LINE
+blurb A bundle of lightning filaments snaps out, gutters, and blows out.
+cast range=16 speed=120 cd=.5 hold=.55 fade=.5
+tone 5f8cff*2 eaf2ff*5 3b5bdb
+ribbon bolt on=lead n=7 width=.16 kink=.42 fan=.5 freq=1.3 strike=16 lift=1.2 core=.22
+ribbon bolt on=lead n=2 width=.4 kink=.2 fan=.1 freq=.8 strike=16 lift=1.2 core=.2
+volume storm on=impact dur=.6 r=2.6 grow=.15 pos=0,1.1,0 c1=3b5bdb c2=7fb4ff c3=eaf2ff*3
+ground arc on=impact dur=2.4 r=3.2 grain=.5
+ground scorch on=impact dur=5 r=1.8 c1=0d0f18 c2=7fb4ff
+ground shockwave on=impact dur=.45 r=5
+particles streak on=impact dur=.8 n=90 push=11 up=3 grav=14 drag=2.5 life=.5 big=.05 pos=0,1,0 c1=ffffff*4
+light on=lead at=mid a=10 r=14 c1=7fb4ff
+light a=16 b=1 r=12 dur=.5 c1=eaf2ff
+flash a=.35 dur=.25
+shake a=.14 dur=.35
+
+ability snare | Voltaic Snare | storm | a98bff | ZONE
+blurb A trap of current snaps open on the circle and hauls the air up into a pillar.
+cast range=14 cd=1.5 zone=3 windup=.3 hold=2.2 fade=.7
+tone 7a5cff*2 efe8ff*4 5a3fd6
+ribbon bolt on=windup at=line fit=front n=2 width=.1 kink=.25 freq=1.5 strike=18 lift=.4
+ribbon ring on=after n=3 width=.16 radius=1z fan=-.12 arc=.05 lift=.08 kink=.06 freq=5 crawl=3
+ribbon tendril on=after n=14 width=.09 radius=1z size=1,5,1 turns=.6 taper=.85 kink=.5 freq=3 crawl=2
+volume energy shape=column on=after size=.5z,6,.5z bands=4 flow=2.5 twist=3 hollow=.6 alpha=.5 in=.3 out=.5 c1=5a3fd6 c2=a98bff*1.5
+ground arc on=impact dur=3.4 r=1.25z grain=.7
+ground glow on=after r=1.2z alpha=.6 in=.2 out=.6 c1=5a3fd6 c2=a98bff
+particles streak emit=disc on=after n=160 rad=1z up=5 life=.9 big=.05 over=1 c1=ffffff*3
+light on=after a=9 r=11 pos=0,2,0 in=.1 out=.6 c1=a98bff
+shake a=.08 dur=.3
+
+ability sheetlightning | Sheet Lightning | storm | d6b4ff | ZONE
+blurb A fracture buried in cloud strobes, and every real shadow on the stage snaps with it.
+cast range=30 min=5 cd=1.2 zone=9 windup=.45 hold=1.1 fade=.75
+tone 9db4ff*2 ffffff*4 2a3a9c
+sun c=-.4 on=windup in=.4
+sun c=2.4 d=13 on=impact dur=.8
+sun c=.5 on=impact delay=.8 dur=.7 out=.6
+volume mist shape=disc on=lead r=1z pos=0,5,0 bands=3 alpha=.5 in=.4 out=.6 c1=7e93c4 c2=cfe0ff c3=151b30
+ribbon bolt on=impact dur=.85 yaw=90 pos=-.8z,5,0 size=1,1,1.6z n=5 width=.14 kink=.9 fan=2.5 freq=.5 strike=13 core=.25
+particles soft emit=disc on=lead n=200 rad=1z high=5 up=.3 life=1.3 big=.05 over=1
+light a=7 b=.6 r=28 dur=.9 pos=0,5,0
+
+ability thunderclap | Thunderclap | storm | cfe4ff | ZONE
+blurb A white flash and a dome, a beat of nothing, and then the pressure front arrives.
+cast range=20 cd=1.2 zone=6 windup=.13 hold=1.15 fade=1.1
+tone 3f6fd0*1.5 ffffff*3 9fc4ff
+ground glow on=windup r=.5z
+volume energy shape=dome on=impact dur=.26 r=4.4 grow=.1 hollow=.6 out=.12
+flash a=.7 dur=.15 c1=ffffff
+light a=18 b=1 r=20 dur=.26 c1=cfe4ff
+ground ripple on=impact delay=.5 dur=.62 r=1.05z rings=3 band=.05
+distort ripple shape=disc on=impact delay=.5 dur=.62 r=1.05z pos=0,.05,0 power=.09 x1=.4
+distort ripple shape=dome on=impact delay=.5 dur=.62 r=1z power=.08
+particles smoke emit=disc on=impact delay=.52 dur=2.2 n=90 rad=.3z push=5.5 drag=2 up=.5 life=2.1 big=1.1 alpha=.3 c1=7e8896 c2=5b6470 c3=232a33
+shake delay=.5 a=.25 dur=.75
+
+ability stormwall | Tempest Wall | storm | 5f7f9a | LINE
+blurb A curtain of rain rises across your heading, restrikes from inside, and drains away.
+cast range=22 min=3 speed=34 cd=2.2 hold=4.4 fade=1.6 width=.6
+tone 5f7f9a c8dcea 101c2a
+ground lane dur=4 r=.5 fit=front fill=.6 c1=243646
+volume liquid shape=wall on=after size=4.75,5.4,1 flow=-1.2 bands=14 alpha=.8 in=.75 out=1.5
+ribbon bolt on=impact yaw=90 pos=-4.6,2.7,.2 size=1,1,9.2 n=2 width=.1 kink=1.1 fan=.8 freq=.7 strike=2.4 c1=7fb4ff*2 c2=ffffff*4
+ground pool on=after r=6 fill=.6 c1=243646
+particles soft emit=disc on=after n=150 rad=4.6 up=2.6 grav=9 life=.65 big=.05 over=1 c1=eaf4ff*2
+light on=after a=6 r=15 pos=0,2.5,0 in=.5 out=1 c1=7f9fbf
+shake a=.1 dur=.6
+
+ability railcoil | Railcoil | storm | 4fd8ff | LINE
+blurb Coils collapse along the barrel and the shot is simply already there, cooling as it dies.
+cast range=26 min=3 speed=900 cd=1.5 windup=.55 hold=.65 fade=.9 width=.5
+tone a8e0ff*2 ffffff*5 1a4fd0
+ribbon helix on=windup n=4 r=.16 grow=4 turns=10 crawl=3.4 width=.05 lift=1.24
+ribbon beam on=impact at=line dur=.4 width=.34 lift=1.24 core=.34 out=.3
+ribbon beam on=after at=line width=.2 lift=1.24 out=1.2 c1=1a4fd0*1.5 c2=7fc4ff*2
+ribbon bolt on=impact at=line dur=.75 n=3 width=.06 kink=.14 fan=.09 strike=20 lift=1.24 out=.3
+ground scorch on=impact dur=7.5 r=.9 c1=06080f c2=3f8ce8
+particles streak on=impact n=130 push=11 up=2 grav=10 drag=2 life=.55 big=.06 pos=0,1.1,0
+light on=impact at=mid a=7 b=.8 r=20 dur=.9 pos=0,1.5,0
+shake a=.12 dur=.55
+
+ability chainarc | Chain Arc | storm | 00b4ff | LINE
+blurb The discharge hops from node to node down the line, lighting one segment at a time.
+cast range=26 min=2.5 speed=62 cd=.6 hold=.5 fade=.55
+tone 5fb0ff*2 ffffff*5 0b2f7a
+ribbon arc on=lead n=7 width=.18 kink=.25 fan=2 freq=2.5 strike=16 lift=1 arc=.12 core=.25 out=.3
+particles streak emit=line n=150 rad=1 push=5 up=3 grav=12 life=.45 big=.06 pos=0,.9,0
+volume storm on=impact dur=.5 r=2.6 grow=.15 pos=0,.6,0 c1=2f7fff c2=c9ecff c3=ffffff*3
+ground arc on=impact dur=2.2 r=2.4 grain=.6 c1=9fdcff*1.5 c2=ffffff*3
+ground shockwave on=impact dur=.45 r=5.5
+light on=lead at=front a=5 r=16 pos=0,1,0 out=.3
+shake a=.1 dur=.5
+
+ability balllightning | Fulminant Orb | storm | 5f6fff | LINE
+blurb A caged orb of current walks downrange at walking pace, then opens.
+cast range=18 min=3 speed=6.5 cd=1.3 hold=.9 fade=.9
+tone 9fd0ff*2 ffffff*4 2f3fd0
+volume energy on=travel at=front r=.55 pos=0,1,0 hollow=.9 bands=10 flow=2 c1=2f3fd0*1.5 c2=9fd0ff*2
+ribbon orbit on=travel at=front n=9 width=.06 radius=1.45 lift=1 crawl=2.6
+ground arc on=travel at=front dur=4 r=1.3 grain=.8 spin=60
+volume storm on=impact dur=.9 r=4.2 grow=.13 pos=0,.85,0 c1=2f3fd0 c2=9fd0ff c3=ffffff*3
+ground arc on=impact dur=2.4 r=3.2
+ground shockwave on=impact dur=.5 r=6 c1=c9e4ff
+light on=lead at=front a=4 r=13 pos=0,1,0 out=.4
+shake a=.14 dur=.7
+
+ability meteor | Cinder Fall | flame | ff8a3c | LINE
+blurb A burning rock is lobbed downrange and tears the floor open where it lands.
+cast range=16 min=3 speed=17 cd=1.2 hold=1.4 fade=1.6 width=1.6
+tone ffe6a8*2.5 ff8a3c*1.6 5a1408
+solid shot shape=rock on=travel at=front lob=5.5 n=1 size=.7,1.4,.7 tumble=7 rough=.8 glow=1.6 c1=2a1a14 c2=ff7a2a*3 c3=ff4a12
+volume fire on=travel at=front lob=5.5 r=.95 pos=0,.7,0
+particles smoke emit=line dur=2.6 lob=5.5 n=120 rad=.3 high=.4 up=1.4 life=1.2 big=.6 alpha=.55 c1=3a2a24 c2=1c1614 c3=0d0b0a
+particles soft emit=line dur=2 lob=5.5 n=160 rad=.4 high=.6 up=.8 push=.8 life=.7 big=.12
+volume fire on=impact dur=1 r=4.2 grow=.13 pos=0,.5,0
+ground crack on=impact dur=7 r=5.2 band=.16 grain=1.3 c1=0c0807 c2=ff7a2a*2.5
+ground scorch on=impact dur=8 r=3.4 c1=0c0807
+ground shockwave on=impact dur=.55 r=7.5
+solid shatter shape=rock on=impact dur=2.4 n=26 size=.22,.3,.22 wide=6 tall=7.5 rough=.8 glow=.7 c1=2a1a14 c2=ff7a2a*2 c3=ff4a12
+particles streak on=impact dur=1.1 n=140 push=10 up=6 grav=13 drag=1.6 life=.8 big=.06 pos=0,.4,0
+particles smoke emit=disc on=impact dur=3 n=40 rad=2.4 up=1.6 push=1.2 life=2.2 big=1.4 alpha=.5 c1=2a2220 c2=1a1614 c3=0d0b0a
+light on=travel at=front lob=5.5 a=7 r=9 c1=ff8a3c
+light a=18 b=.9 r=15 dur=1.1 c1=ffb060
+flash a=.3 dur=.3
+shake a=.22 dur=.55
+stop a=.08 dur=.06
+
+ability firewalk | Firewalk | flame | ff9e6a | LINE
+blurb Footprints ignite in sequence down the line, each throwing a short pillar of flame.
+note No foot shapes: a burnt track with flame pillars lit in sequence.
+cast range=22 min=3 speed=11 cd=1.2 hold=1.5 fade=1.8 width=.6
+tone fff0c0*2.5 ff9a2a*2 d43c0a
+ground track dur=8 r=.42 fit=front speed=.5 heat=.3 c1=2b211c c2=ff5a12*2 c3=0b0706
+particles streak emit=line n=24 rad=.25 up=1.6 drag=1.2 life=1.7 big=.3 stretch=2
+volume flame shape=column on=travel at=front size=.3,1.5,.3 bands=3 flow=1.4
+particles soft emit=line n=150 rad=.4 up=1.7 push=.4 life=1.5 big=.06
+particles smoke emit=line n=40 rad=.4 up=.8 life=2.6 big=.8 alpha=.4 c1=4a4038 c2=3a322c c3=1a1614
+light on=lead at=front a=6 r=9 out=.8 c1=ff8434
+
+ability wildfire | Wildfire | flame | 8f4a12 | ZONE
+blurb Fire spreads across the circle cell by cell, jumping gaps and leaving unburnt islands.
+note A fixed cell pattern lit from the middle out, not a running simulation.
+cast range=20 min=4 cd=1.8 zone=6.5 windup=.3 hold=3.4 fade=2.6
+tone fff2c4*2.5 ff9424*2 c72e08
+ground grid on=after dur=11 r=1z kind=2 grain=.8 speed=.25 add=0 c1=120c0a c2=120c0a
+ground grid on=after r=1z kind=2 grain=.8 speed=.25 heat=.6 seed=-7.31 c1=ff6a16 c2=fff0cc*1.5
+ribbon beam on=windup at=line fit=front width=.14 lift=1.2
+volume fire on=impact dur=.8 r=2.2 grow=.15 pos=0,.4,0
+particles streak emit=disc on=after n=130 rad=.9z up=1.5 drag=1 life=.9 big=.13 stretch=1.2 over=1
+particles soft emit=disc on=after n=170 rad=.95z up=2 life=1.7 big=.065 over=1
+light on=after a=7 r=14 in=.2 out=1.5 c1=ff7a2e
+
+ability magma | Magma Fount | flame | c9401a | ZONE
+blurb A molten pool splits the floor open and throws blobs back into itself.
+note No flowing, crusting surface: a boiling pool mark and a fount of blobs.
+cast range=20 min=4 cd=2.4 zone=4.6 windup=.45 hold=3.1 fade=2.8
+tone ffe08a*2.5 ff5a12*2 5a1204
+ground crack on=windup dur=10 r=1.25z band=.2 c1=0d0806 c2=ff5a12*2.5
+ground pool on=after r=1z heat=1 grain=1.4 c1=7a1a04 c3=120806
+particles soft on=impact dur=3.1 n=70 push=2.6 up=8.5 grav=9.8 life=1.7 big=.3 end=.6 over=1
+particles streak on=impact dur=3.1 n=130 push=5.2 up=4 grav=12 life=1.1 big=.06 over=1
+distort heat shape=column on=after size=1z,3.4,1z power=.04 in=.4 out=1.1
+volume fire on=impact dur=.9 r=3.4 grow=.13 pos=0,.3,0
+light on=after a=9 r=16 in=.2 out=2 c1=ff7a2a
+shake a=.15 dur=.8
+
+ability dragonbreath | Wyrm's Breath | flame | ff3d14 | LINE
+blurb A sustained cone of flame, hollow down the middle, burning a track into the floor.
+cast range=17 min=3 speed=96 cd=1.6 hold=1.15 fade=.75
+tone ffc65a*1.8 ff5a14*1.6 5a1404
+volume flame shape=cone axis=fwd on=lead fit=front size=1.5,0,1.5 pos=0,1.1,0 hollow=.45 bands=7 flow=2 out=.4
+ribbon vine on=lead fit=front n=5 width=.08 kink=.35 fan=.9 turns=2 lift=1
+ground track dur=7 r=.72 fit=front speed=.5 heat=.5 c1=2c211a c2=ff7a1e*2 c3=0e0705
+particles streak emit=cone on=lead at=caster n=260 rad=.12 push=13 drag=.8 life=.85 big=.07 over=1 pos=0,1.2,.5
+volume fire on=impact dur=.6 r=2.6 grow=.2 pos=0,.6,0
+light on=lead at=mid a=10 r=20 pos=0,1.5,0 out=.4 c1=ff8a20
+
+ability sunspear | Sunspear | flame | ffefa0 | LINE
+blurb A white-fire javelin arcs downrange, bending the air behind it, and opens a sun on the floor.
+cast range=30 min=4 speed=34 cd=1.1 hold=.9 fade=2.6 width=.6
+tone ffffff*3 ffe07a*2.5 ff9a1f
+solid shot shape=spear on=travel at=front lob=3.4 size=.17,2.4,.17 twist=1 low=1.2 glow=3
+distort heat on=travel at=front lob=3.4 r=1.8 pos=0,1.2,0 power=.07
+particles soft emit=line dur=1.6 lob=3.4 n=220 rad=.15 high=.2 up=.4 life=.55 big=.14 pos=0,1.1,0
+ground dark on=after r=4.6 add=1 heat=1 warp=.05 c1=ff9a1f*1.3 c2=ffe07a*2.5
+ribbon ring on=after n=3 width=.12 radius=4.5 fan=.03 kink=.4 freq=6 crawl=2.5 lift=.15 out=1.5
+distort heat shape=dome on=after r=4.4 power=.04 out=1.6
+volume fire on=impact dur=.5 r=3.4 grow=.13 pos=0,.4,0
+light a=16 b=.5 r=22 dur=3 c1=ffc46a
+flash a=.6 dur=.3 c1=ffe07a
+
+ability firewhip | Ashen Lash | flame | ff4a12 | LINE
+blurb A burning lash is thrown down the line and cracks in mid-air where the loop runs off the tip.
+cast range=17 min=2.5 speed=64 cd=.85 windup=.24 hold=1 fade=1.05 width=.6
+tone ff7a1e*2 fff3d2*4 8a1c05
+ribbon whip dur=.8 width=.22 kink=.9 turns=2 crawl=7 lift=1.25 arc=.15 core=.4 out=.3
+ribbon vine on=impact at=line delay=.25 dur=1.4 width=.16 kink=.45 turns=1.5 lift=.08 taper=.3 in=.25 out=.9
+ribbon ring on=impact dur=.45 r=2.9 grow=.05 width=.2 lift=1.15
+volume fire on=impact dur=.5 r=1.15 grow=.2 pos=0,1.15,0 c1=ffe9b0*2.5 c2=ff8a2a*2
+particles soft emit=line n=220 rad=.2 grav=3 up=.6 life=1.5 big=.08 pos=0,1.1,0 c1=fff3d2*2.5 c2=ffb04a*2
+ground track on=impact at=line dur=5.5 r=.3 heat=.3 c1=120a06 c2=ff6a1f*2 c3=120a06
+light a=12 b=1 r=13 dur=.5 pos=0,1.2,0 c1=ff8a3a
+
+ability pyroclasm | Pyroclasm | flame | d2552e | ZONE
+blurb A dome of ash collapses onto its own centre, then blasts out past the boundary.
+cast range=20 min=4 cd=1.5 zone=6 windup=.4 hold=1.9 fade=.9
+tone ffd9a0*2.5 ff7a2a*2 5c2a10
+ribbon beam on=windup at=line fit=front width=.3 lift=.15
+distort heat shape=dome on=lead r=1z power=.035 in=.3 out=.5
+volume dark shape=dome on=impact dur=.98 r=.33z grow=3 out=.06 c1=251c17
+particles soft emit=inward on=impact dur=.96 n=170 rad=1z life=.6 big=.07 over=.6
+volume fire on=impact delay=.96 dur=.9 r=1.25z grow=.1 pos=0,.4,0
+ground shockwave on=impact delay=.96 dur=.6 r=11 c1=5c2a10
+ground scorch on=impact delay=.96 dur=7 r=1.2z c1=0d0908
+light delay=.96 a=18 b=1 r=18 dur=1 c1=ff7a2a
+shake delay=.96 a=.2 dur=.7
+
+ability emberflock | Emberflight | flame | ffc24a | LINE
+blurb A flock of ember birds streams downrange, then collapses and goes up.
+note No banking birds: a skein of glowing blades rides the front.
+cast range=22 min=3 speed=17 cd=.9 hold=1 fade=.85
+tone fff0c8*2.5 ffb14a*2 c02c06
+solid shot shape=petal on=travel at=front n=24 size=.4,.6,.4 wide=.8 near=2.6 low=1 tall=.8 twist=1 glow=2.5 c1=ffd27a c2=ff6a1f*3 c3=3d0d04
+particles soft emit=line dur=2 n=120 rad=.7 high=.8 up=.3 life=.5 big=.07 pos=0,1,0
+volume flame shape=column on=impact dur=.9 size=.55,4.6,.55 flow=3 out=.4
+particles streak emit=column on=impact dur=.9 n=130 rad=.3 high=1 up=6.5 life=.6 big=.08
+volume fire on=impact dur=.6 r=2.2 grow=.15 pos=0,1,0
+ground scorch on=impact dur=5 r=.9 c1=140a06
+light a=12 b=.9 r=13 dur=.8 c1=ff9a3c
+";
+	}
+}

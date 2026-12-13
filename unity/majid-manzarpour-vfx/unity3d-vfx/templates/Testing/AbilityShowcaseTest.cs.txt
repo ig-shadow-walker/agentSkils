@@ -1,0 +1,178 @@
+using System.Collections;
+using System.Collections.Generic;
+using Game.Testing;
+using UnityEngine;
+
+namespace Game.Abilities
+{
+	/// <summary>
+	/// The evidence for the abilities in one play test. Put it on an object in the scene and run play_test with
+	/// captures: 0 and about 30 seconds. It checks every recipe in the catalog, that each ability draws something
+	/// when it lands, that a cast can be drawn at any moment in any order, and that casting the ids below through
+	/// the runner fires its events, ends, and leaves the clock, the camera, the sun and the lights as they were. A
+	/// scene with an AbilityCaster also has its arm, aim and release checked.
+	/// Pictures: four ids = one picture of each as it lands; one id = that ability at four moments.
+	/// </summary>
+	public sealed class AbilityShowcaseTest : TestRun
+	{
+		[Tooltip("Abilities to cast and picture: up to four, or one to see it at four moments.")]
+		public string[] ids = { "ice", "thunder", "meteor", "snare" };
+
+		[Tooltip("Where the casts start. Empty = an object named Caster, else this object.")]
+		public Transform from;
+
+		[Tooltip("How far away the casts are aimed, in metres.")]
+		public float distance = 10f;
+
+		[Tooltip("Put the main camera behind and above the caster for the run. Off = the game's own camera.")]
+		public bool frameCamera = true;
+
+		readonly List<Renderer> renderers = new List<Renderer>(64);
+		int began, impacted, finished;
+
+		void OnDisable()
+		{
+			AbilityRunner.Began -= OnBegan;
+			AbilityRunner.Impacted -= OnImpacted;
+			AbilityRunner.Finished -= OnFinished;
+		}
+
+		void OnBegan(AbilityCast cast) => began++;
+		void OnImpacted(AbilityCast cast) => impacted++;
+		void OnFinished(AbilityCast cast) => finished++;
+
+		protected override IEnumerator Run()
+		{
+			// ─── the catalog, without playing anything ───
+			var all = AbilityCatalog.All;
+			Info("abilities", all.Count);
+			Check(all.Count > 0, "the catalog has abilities");
+			Check(AbilityCatalog.Errors.Count == 0, "every recipe reads cleanly",
+				AbilityCatalog.Errors.Count + " problem(s), first: " + (AbilityCatalog.Errors.Count > 0 ? AbilityCatalog.Errors[0] : ""));
+			var missing = "";
+			foreach (var name in new[] { "Ground", "Volume", "Ribbon", "Solid", "Particles", "Distort" })
+			{
+				var shader = Resources.Load<Shader>("Abilities/Ability" + name);
+				if (shader == null || !shader.isSupported) missing += name + " ";
+			}
+			Check(missing.Length == 0, "the six ability shaders load and are supported", missing + "— keep them in a folder named Resources/Abilities, on URP");
+
+			var start = from != null ? from : (GameObject.Find("Caster") != null ? GameObject.Find("Caster").transform : transform);
+			var origin = new Vector3(start.position.x, start.position.y, start.position.z);
+			var forward = Vector3.ProjectOnPlane(start.forward, Vector3.up).normalized;
+			if (forward.sqrMagnitude < 0.5f) forward = Vector3.forward;
+			var target = origin + forward * distance;
+
+			// Every ability, drawn at three moments out of order: nothing may throw, and each must show when it lands.
+			var probe = new AbilityCast(null, true);
+			var empty = "";
+			foreach (var recipe in all)
+			{
+				probe.Begin(recipe, origin, target, 11);
+				probe.Evaluate(probe.FadeAt, null);
+				probe.Evaluate(probe.ImpactAt * 0.5f, null);
+				probe.Evaluate(probe.ImpactAt + 0.1f, null);
+				if (probe.Drawn == 0) empty += recipe.id + " ";
+			}
+			probe.Dispose();
+			Check(empty.Length == 0, "every ability draws something as it lands", "nothing drawn by: " + empty);
+
+			// ─── through the runner ───
+			var runner = AbilityRunner.Ensure();
+			AbilityRunner.Began += OnBegan;
+			AbilityRunner.Impacted += OnImpacted;
+			AbilityRunner.Finished += OnFinished;
+			var view = runner.viewCamera != null ? runner.viewCamera : Camera.main;
+			if (frameCamera && view != null)
+			{
+				var side = Vector3.Cross(Vector3.up, forward);
+				var focus = origin + forward * (distance * 0.6f);
+				view.transform.position = focus + (-forward * 0.8f + side * 0.55f).normalized * (distance + 4f) + Vector3.up * (distance * 0.75f);
+				view.transform.LookAt(focus + Vector3.up);
+			}
+			yield return Frames(2);
+			var cameraAt = view != null ? view.transform.position : Vector3.zero;
+			var sun = RenderSettings.sun;
+			var sunTurn = sun != null ? sun.transform.rotation : Quaternion.identity;
+			var sunPower = sun != null ? sun.intensity : 0f;
+			var scale = Time.timeScale;
+
+			var chosen = new List<AbilityRecipe>();
+			foreach (var id in ids)
+			{
+				var recipe = AbilityCatalog.Get(id);
+				if (recipe == null) Fail("ability " + id, "no such id in the catalog");
+				else if (chosen.Count < 4) chosen.Add(recipe);
+			}
+			var single = chosen.Count == 1;
+			var picture = 0;
+			foreach (var recipe in chosen)
+			{
+				var cast = runner.Cast(recipe, origin, target, 7);
+				if (single)
+				{
+					// One ability, four moments: on the way, landing, standing, going.
+					var moments = new[] { cast.ImpactAt * 0.6f, cast.ImpactAt + 0.12f, cast.ImpactAt + recipe.hold * 0.6f, cast.FadeAt + recipe.fade * 0.5f };
+					var names = new[] { "travelling", "landing", "standing", "fading" };
+					for (var m = 0; m < 4; m++)
+					{
+						yield return Until(() => cast.Clock >= moments[m], 20f);
+						yield return Capture((m + 1) + "-" + recipe.id + "-" + names[m]);
+					}
+				}
+				else
+				{
+					yield return Until(() => cast.Clock >= cast.ImpactAt + 0.15f, 20f);
+					Check(cast.Drawn > 0, recipe.id + " is on screen as it lands");
+					yield return Capture(++picture + "-" + recipe.id);
+				}
+				// The last one runs to its natural end; the others are cut short to keep the run brief.
+				if (recipe != chosen[chosen.Count - 1]) runner.StopAll();
+				else yield return Expect(() => runner.LiveCasts == 0, cast.Total + 3f, recipe.id + " ends by itself",
+					() => "still live " + Num(cast.Total + 3f) + " s after the cast");
+				yield return Frames(2);
+			}
+			Check(began == chosen.Count && finished == chosen.Count, "Began and Finished fire once per cast", "began " + began + ", finished " + finished);
+			Check(impacted == chosen.Count, "Impacted fires once per cast", "impacted " + impacted + " of " + chosen.Count);
+
+			// ─── the caster, when the scene has one: arm, aim, release ───
+			AbilityCaster caster = null;
+			foreach (var c in Resources.FindObjectsOfTypeAll<AbilityCaster>())
+				if (c.isActiveAndEnabled && c.gameObject.scene.IsValid() && c.RecipeIn(0) != null) caster = c;
+			if (caster != null)
+			{
+				var read = caster.readInput;
+				caster.readInput = false;
+				Check(caster.Arm(0), "the caster arms its first slot");
+				caster.Aim(caster.transform.position + forward * Mathf.Max(distance, caster.RecipeIn(0).minRange + 1f));
+				yield return Frames(2);
+				var indicator = caster.transform.Find("Aim Indicator");
+				Check(indicator != null && indicator.GetComponent<Renderer>().enabled, "the aim indicator shows while aiming");
+				var shot = caster.Release();
+				Check(shot != null && caster.Armed < 0 && caster.CooldownLeft(0) > 0f, "the caster casts on release and starts the cooldown");
+				yield return Frames(2);
+				Check(indicator != null && !indicator.GetComponent<Renderer>().enabled, "the aim indicator goes once the cast has left");
+				caster.readInput = read;
+			}
+
+			// ─── nothing left behind ───
+			runner.StopAll();
+			yield return RealSeconds(0.3f);
+			Check(Shown(runner.transform) == 0, "nothing is left on screen");
+			var lit = 0;
+			foreach (var light in runner.GetComponentsInChildren<Light>(true)) if (light.enabled) lit++;
+			Check(lit == 0, "no ability light is left on", lit + " still on");
+			Check(Mathf.Approximately(Time.timeScale, scale), "the clock runs as before", "time scale is " + Num(Time.timeScale));
+			if (view != null) Check((view.transform.position - cameraAt).magnitude < 0.01f, "the camera is back where it was");
+			if (sun != null) Check(Quaternion.Angle(sun.transform.rotation, sunTurn) < 0.1f && Mathf.Abs(sun.intensity - sunPower) < 0.01f, "the sun is as it was");
+		}
+
+		int Shown(Transform root)
+		{
+			root.GetComponentsInChildren(false, renderers);
+			var count = 0;
+			foreach (var renderer in renderers) if (renderer.enabled) count++;
+			return count;
+		}
+	}
+}

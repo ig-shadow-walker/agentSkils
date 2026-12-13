@@ -1,0 +1,190 @@
+using System;
+using UnityEngine;
+#if ENABLE_INPUT_SYSTEM
+using UnityEngine.InputSystem;
+#endif
+
+namespace Game.Abilities
+{
+	/// <summary>
+	/// Gives a character a loadout of eight abilities: hold a key to aim (an arrow for a line cast, a circle for a far
+	/// cast), let go to cast, Escape or the right mouse button to call it off. Each slot has its own cooldown.
+	/// Your own input or AI calls Arm / Aim / Release, or CastNow, with readInput off.
+	/// </summary>
+	[AddComponentMenu("Game/Abilities/Ability Caster")]
+	public sealed class AbilityCaster : MonoBehaviour
+	{
+		[Tooltip("Up to eight ability ids, on Q E R F V X Z T (and on 1–8).")]
+		public string[] loadout = { "ice", "thunder", "meteor", "beam", "snare", "glacier", "", "" };
+		[Tooltip("Read the keyboard and mouse here. Off when your own input code calls Arm, Aim and Release.")]
+		public bool readInput = true;
+		[Tooltip("Cast when the key is let go. Off = the key arms, a left click casts.")]
+		public bool castOnRelease = true;
+		[Tooltip("The camera the mouse aims through. Empty = Camera.main.")]
+		public Camera aimCamera;
+		[Tooltip("Where casts start, on the floor. Empty = this object.")]
+		public Transform feet;
+		[Tooltip("Colour of the arrow or circle while the aim is refused (too close).")]
+		public Color refusedColor = new Color(1f, 0.25f, 0.2f);
+
+		/// <summary>The slot being aimed, or -1.</summary>
+		public int Armed { get; private set; } = -1;
+		public Vector3 AimPoint { get; private set; }
+		/// <summary>Raised when a cast leaves: the slot and the cast.</summary>
+		public event Action<int, AbilityCast> Fired;
+
+		static readonly int ClockId = Shader.PropertyToID("_AbClock"), SizeId = Shader.PropertyToID("_AbSize"),
+			ColorAId = Shader.PropertyToID("_AbColorA"), ColorBId = Shader.PropertyToID("_AbColorB"),
+			ColorCId = Shader.PropertyToID("_AbColorC"), P1Id = Shader.PropertyToID("_AbP1"),
+			MiscId = Shader.PropertyToID("_AbMisc"), Misc2Id = Shader.PropertyToID("_AbMisc2");
+
+		readonly float[] readyAt = new float[8];
+		MaterialPropertyBlock block;
+		MeshRenderer indicator;
+		float armedAt;
+
+		Vector3 Feet => feet != null ? feet.position : transform.position;
+
+		/// <summary>Seconds until the slot can be cast again; 0 when it is ready.</summary>
+		public float CooldownLeft(int slot) => slot < 0 || slot >= readyAt.Length ? 0f : Mathf.Max(0f, readyAt[slot] - Time.time);
+
+		public AbilityRecipe RecipeIn(int slot) => slot >= 0 && slot < loadout.Length ? AbilityCatalog.Get(loadout[slot]) : null;
+
+		/// <summary>Starts aiming the slot. False if it is empty or still cooling down.</summary>
+		public bool Arm(int slot)
+		{
+			if (RecipeIn(slot) == null || CooldownLeft(slot) > 0f) return false;
+			Armed = slot;
+			armedAt = Time.unscaledTime;
+			return true;
+		}
+
+		public void Aim(Vector3 worldPoint) => AimPoint = worldPoint;
+
+		public void Cancel() => Armed = -1;
+
+		/// <summary>Casts the armed slot at the aim point. Null if the aim is refused; the slot stays armed for another try.</summary>
+		public AbilityCast Release()
+		{
+			var slot = Armed;
+			if (slot < 0 || !Allowed(RecipeIn(slot), AimPoint)) return null;
+			Armed = -1;
+			return CastNow(slot, AimPoint);
+		}
+
+		/// <summary>Casts the slot at a point at once, with no aiming: for AI and scripted casts. Null while it cools down.</summary>
+		public AbilityCast CastNow(int slot, Vector3 target)
+		{
+			var recipe = RecipeIn(slot);
+			if (recipe == null || CooldownLeft(slot) > 0f) return null;
+			readyAt[slot] = Time.time + recipe.cooldown;
+			var cast = AbilityRunner.Ensure().Cast(recipe, Feet, target);
+			Fired?.Invoke(slot, cast);
+			return cast;
+		}
+
+		/// <summary>A line cast is refused inside its minimum range; a far cast is pulled back to its range.</summary>
+		public bool Allowed(AbilityRecipe recipe, Vector3 target)
+		{
+			if (recipe == null) return false;
+			var flat = target - Feet;
+			flat.y = 0f;
+			return flat.magnitude >= recipe.minRange;
+		}
+
+		void Update()
+		{
+			if (!readInput) return;
+			for (var slot = 0; slot < 8; slot++)
+				if (Pressed(slot)) Arm(slot);
+			if (Armed < 0) return;
+			if (PointOnFloor(out var point)) Aim(point);
+			if (CancelPressed()) Cancel();
+			else if (castOnRelease ? Released(Armed) : Clicked()) Release();
+		}
+
+		void LateUpdate()
+		{
+			var recipe = RecipeIn(Armed);
+			if (recipe == null)
+			{
+				if (indicator != null) indicator.enabled = false;
+				return;
+			}
+			if (indicator == null)
+			{
+				var go = new GameObject("Aim Indicator", typeof(MeshFilter), typeof(MeshRenderer));
+				go.transform.SetParent(transform, false);
+				go.GetComponent<MeshFilter>().sharedMesh = AbilityMeshes.Quad();
+				indicator = go.GetComponent<MeshRenderer>();
+				indicator.sharedMaterial = AbilityMaterials.Get(LayerFamily.Ground);
+				indicator.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+				indicator.sortingOrder = -100;
+				block = new MaterialPropertyBlock();
+			}
+			indicator.enabled = true;
+			var from = Feet;
+			var flat = AimPoint - from;
+			flat.y = 0f;
+			var distance = flat.magnitude;
+			var direction = distance > 0.001f ? flat / distance : transform.forward;
+			var refused = !Allowed(recipe, AimPoint);
+			var zone = recipe.shape == CastShape.Zone;
+			var reach = zone ? Mathf.Min(distance, recipe.range) : Mathf.Clamp(distance, recipe.minRange, recipe.range);
+			var since = Time.unscaledTime - armedAt;
+			var at = (zone ? from + direction * reach : from) + Vector3.up * 0.03f;
+			indicator.transform.SetPositionAndRotation(at, Quaternion.LookRotation(direction, Vector3.up));
+			indicator.transform.localScale = Vector3.one;
+			var half = zone ? recipe.zoneRadius / 0.78f : recipe.width * 0.45f;
+			block.SetVector(ClockId, new Vector4(since, Mathf.Clamp01(since / 0.16f), 1f, since));
+			block.SetVector(SizeId, new Vector4(half, 0f, half, zone ? 0f : reach));
+			block.SetVector(ColorAId, recipe.accent * 1.4f);
+			block.SetVector(ColorBId, Color.Lerp(recipe.accent, Color.white, 0.6f) * 2f);
+			block.SetVector(ColorCId, refusedColor.linear * 2f);
+			block.SetVector(P1Id, new Vector4(refused ? 1f : 0f, 0f, 0f, 0f));
+			block.SetVector(MiscId, new Vector4(zone ? 16f : 15f, 1f, -1f, 1f));
+			block.SetVector(Misc2Id, new Vector4(1f, 1f, 0f, reach));
+			indicator.SetPropertyBlock(block);
+		}
+
+		void OnDisable()
+		{
+			Armed = -1;
+			if (indicator != null) indicator.enabled = false;
+		}
+
+		bool PointOnFloor(out Vector3 point)
+		{
+			point = AimPoint;
+			var view = aimCamera != null ? aimCamera : Camera.main;
+			if (view == null) return false;
+			var ray = view.ScreenPointToRay(Pointer());
+			var floor = new Plane(Vector3.up, Feet);
+			if (!floor.Raycast(ray, out var enter)) return false;
+			point = ray.GetPoint(enter);
+			return true;
+		}
+
+#if ENABLE_INPUT_SYSTEM
+		static readonly Key[] Letters = { Key.Q, Key.E, Key.R, Key.F, Key.V, Key.X, Key.Z, Key.T };
+		static readonly Key[] Digits = { Key.Digit1, Key.Digit2, Key.Digit3, Key.Digit4, Key.Digit5, Key.Digit6, Key.Digit7, Key.Digit8 };
+
+		static bool Pressed(int slot) => Keyboard.current != null
+			&& (Keyboard.current[Letters[slot]].wasPressedThisFrame || Keyboard.current[Digits[slot]].wasPressedThisFrame);
+		static bool Released(int slot) => Keyboard.current != null
+			&& (Keyboard.current[Letters[slot]].wasReleasedThisFrame || Keyboard.current[Digits[slot]].wasReleasedThisFrame);
+		static bool Clicked() => Mouse.current != null && Mouse.current.leftButton.wasPressedThisFrame;
+		static bool CancelPressed() => Keyboard.current != null && Keyboard.current[Key.Escape].wasPressedThisFrame
+			|| Mouse.current != null && Mouse.current.rightButton.wasPressedThisFrame;
+		static Vector2 Pointer() => Mouse.current != null ? Mouse.current.position.ReadValue() : Vector2.zero;
+#else
+		static readonly KeyCode[] Letters = { KeyCode.Q, KeyCode.E, KeyCode.R, KeyCode.F, KeyCode.V, KeyCode.X, KeyCode.Z, KeyCode.T };
+
+		static bool Pressed(int slot) => Input.GetKeyDown(Letters[slot]) || Input.GetKeyDown(KeyCode.Alpha1 + slot);
+		static bool Released(int slot) => Input.GetKeyUp(Letters[slot]) || Input.GetKeyUp(KeyCode.Alpha1 + slot);
+		static bool Clicked() => Input.GetMouseButtonDown(0);
+		static bool CancelPressed() => Input.GetKeyDown(KeyCode.Escape) || Input.GetMouseButtonDown(1);
+		static Vector2 Pointer() => Input.mousePosition;
+#endif
+	}
+}

@@ -1,0 +1,317 @@
+// Real geometry: crystals, slabs, rocks, shards, ribs, petals. One mesh holds many copies of a solid; each copy
+// works out where it stands, how tall it has grown and how it tumbles from its own number, the seed and the clocks —
+// so a field of two hundred spikes is one draw call and nothing is simulated. Lit by the sun, casts shadows.
+// Style = how the copies are placed (field ring scatter shatter orbit fall shot stack).
+// Numbers of the recipe line: wide, near, tall, low, lean, twist, rise, stagger, gloss, glow, rough, tumble.
+Shader "Game/Abilities/Solid"
+{
+	SubShader
+	{
+		Tags { "RenderPipeline" = "UniversalPipeline" "RenderType" = "Opaque" "Queue" = "Geometry+10" }
+
+		HLSLINCLUDE
+		#include "AbilityCommon.hlsl"
+		#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+
+		struct Attributes
+		{
+			float4 positionOS : POSITION;
+			float3 normalOS : NORMAL;
+			float2 uv : TEXCOORD0;
+			float4 extra : TEXCOORD1;               // copy number, three randoms
+			UNITY_VERTEX_INPUT_INSTANCE_ID
+		};
+
+		float3 TurnX(float3 p, float a) { p.yz = AbRotate(p.yz, a); return p; }     // + tips the top toward +Z
+		float3 TurnY(float3 p, float a) { p.xz = AbRotate(p.xz, a); return p; }
+		float3 TurnZ(float3 p, float a) { p.xy = AbRotate(p.xy, a); return p; }     // + tips the top toward -X
+
+		// 0 buried, 1 standing, with a punch past full height on the way.
+		float Erupt(float s)
+		{
+			float k = saturate(s) - 1.0;
+			return 1.0 + 2.2 * k * k * k + 1.2 * k * k;
+		}
+
+		// Moves one vertex of its copy into the layer's frame. glow = light on a copy that has just arrived.
+		void Place(inout float3 p, inout float3 n, float index, float3 r, out float glow)
+		{
+			float style = AB_STYLE, life = AB_LIFE, u = _AbClock.x;
+			float3 h = AbHash13(index * 1.37 + AB_SEED);
+			float wide = _AbP0.x, near = _AbP0.y, tall = _AbP0.z, low = _AbP0.w;
+			float lean = _AbP1.x, twist = _AbP1.y, rise = AbOr(_AbP1.z, 0.18), stagger = _AbP1.w;
+			float tumble = _AbP2.w;
+			float count = max(AB_COUNT, 1.0);
+			float3 size = _AbSize.xyz;
+			float3 at = 0.0;
+			float3 scale = float3(size.x, size.y, size.x);
+			float yaw = h.x * AB_TAU, pitch = 0.0, roll = 0.0, grown = 1.0;
+			bool centred = false;
+			// At the end of the layer the copies go, neighbours a moment apart.
+			float leave = smoothstep(0.0, 1.0, (life - 0.84 + h.y * 0.06) / 0.1);
+			glow = 0.0;
+
+			if (style < 0.5)                                    // field: erupts down the lane as the front passes: low and dense by
+			{                                                   // the caster, tall and wide at the far end, taller along the spine
+				float along = pow(saturate(r.x), 0.85);
+				float hw = lerp(AbOr(near, wide * 0.25), AbOr(wide, 1.5), pow(saturate(along), 0.75));
+				float x = r.y * 2.0 - 1.0;
+				x = sign(x) * pow(abs(x), 1.35);
+				float rubble = step(r.z, 0.4);
+				float height = lerp(AbOr(low, size.y * 0.2), AbOr(tall, size.y), pow(saturate(along), 1.7))
+					* (1.0 - 0.55 * abs(x)) * (1.0 + 0.45 * smoothstep(0.72, 1.0, along)) * (0.55 + 0.9 * h.z);
+				height = lerp(height, height * 0.3, rubble);
+				at = float3(x * hw, 0.0, along * max(AB_REACH, 0.01));
+				float girth = size.x * (0.5 + 0.9 * h.x) * lerp(1.0, 0.6, rubble) * (0.55 + 0.45 * saturate(height / max(AbOr(tall, size.y), 0.01)));
+				scale = float3(girth, height, girth);
+				pitch = lean * (0.6 + 0.8 * h.y);
+				roll = -x * lean * 0.8;
+				yaw *= AbOr(twist, 1.0);
+				float passed = AB_CLOCK - lerp(_AbWindow.z, _AbWindow.w, along) - h.x * stagger;
+				grown = Erupt(passed / rise) * step(0.0, passed);
+				glow = saturate(1.0 - passed / 0.45) * step(0.0, passed);
+			}
+			else if (style < 1.5)                               // ring: stands round a circle facing its centre; lean tips the tops inward
+			{
+				float a = index / count * AB_TAU;
+				float rr = AbOr(wide, 2.0) + (h.x - 0.5) * near;
+				at = float3(cos(a), 0.0, sin(a)) * rr;
+				yaw = a + 1.5708;
+				pitch = lean;
+				scale.y = lerp(AbOr(low, size.y), AbOr(tall, size.y), h.z);
+				float passed = u - index / count * stagger;
+				grown = Erupt(passed / rise) * step(0.0, passed);
+				glow = saturate(1.0 - passed / 0.45) * step(0.0, passed);
+			}
+			else if (style < 2.5)                               // scatter: over a disc, leaning outward, coming up in a wave from the middle
+			{
+				float a = r.y * AB_TAU, rr = sqrt(r.x);
+				at = float3(cos(a), 0.0, sin(a)) * rr * AbOr(wide, 2.0);
+				yaw = a - 1.5708;
+				pitch = lean * (0.4 + 0.6 * h.y);
+				scale = float3(size.x, lerp(AbOr(low, size.y * 0.4), AbOr(tall, size.y), h.z), size.x) * (0.6 + 0.6 * h.x);
+				float passed = u - rr * stagger - h.z * 0.05;
+				grown = Erupt(passed / rise) * step(0.0, passed);
+				glow = saturate(1.0 - passed / 0.45) * step(0.0, passed);
+			}
+			else if (style < 3.5)                               // shatter: thrown from the anchor, falling, bouncing, tumbling
+			{
+				float a = r.y * AB_TAU, lift = r.z;
+				float3 dir = float3(cos(a) * sqrt(1.0 - lift * lift), lift, sin(a) * sqrt(1.0 - lift * lift));
+				float3 v = dir * AbOr(wide, 5.0) * (0.4 + 0.6 * h.x) + float3(0.0, tall * (0.5 + 0.5 * h.y), 0.0);
+				float g = 9.8 * AbOr(low, 1.0);
+				float age = u - h.z * stagger;
+				float vy = v.y, tb = max(age, 0.0), slide = 1.0;
+				for (int b = 0; b < 3; b++)
+				{
+					float flight = 2.0 * vy / g;
+					if (tb > flight && flight > 0.02) { tb -= flight; vy *= 0.42; slide *= 0.7; }
+				}
+				at = float3(v.x, 0.0, v.z) * (max(age, 0.0) * slide);
+				at.y = max(vy * tb - 0.5 * g * tb * tb, 0.0);
+				float spin = AbOr(tumble, 7.0) * tb * slide;
+				pitch = spin * (h.x - 0.5) * 2.0;
+				roll = spin * (h.y - 0.5) * 2.0;
+				scale *= 0.35 + 0.9 * h.z;
+				centred = true;
+				grown = step(0.0, age);
+			}
+			else if (style < 4.5)                               // orbit: hangs round the anchor and turns; near > 0 flies in from further out
+			{
+				float a = index / count * AB_TAU + AbOr(twist, 0.6) * u;
+				float rr = AbOr(wide, 2.0) * (1.0 + near * (1.0 - AbOutQuint(life * 3.0)));
+				at = float3(cos(a) * rr, low + h.y * tall, sin(a) * rr);
+				yaw = a + 1.5708 + tumble * u * (h.x - 0.5);
+				pitch = lean + tumble * u * (h.z - 0.5) * 0.5;
+				centred = true;
+				grown = smoothstep(0.0, 0.08, life);
+			}
+			else if (style < 5.5)                               // fall: drops out of the sky onto a disc, one after another, and stays
+			{
+				float a = r.y * AB_TAU;
+				at = float3(cos(a), 0.0, sin(a)) * sqrt(r.x) * wide;
+				float passed = u - h.x * stagger;
+				float s = saturate(passed / rise);
+				at.y = AbOr(tall, 12.0) * (1.0 - s * s);
+				pitch = lean * (h.y - 0.5) * 2.0;
+				roll = lean * (h.z - 0.5) * 2.0;
+				scale *= 0.6 + 0.8 * h.z;
+				grown = step(0.0, passed);
+				glow = saturate(1.0 - (passed - rise) / 0.4) * step(rise, passed);
+			}
+			else if (style < 6.5)                               // shot: flies with the front (use at=front, and lob= for an arc).
+			{                                                   // twist 1 = tip first (lances, birds), otherwise it rolls by tumble
+				float bob = sin(u * 3.0 + h.x * 40.0) * 0.15;
+				at = float3((r.y * 2.0 - 1.0 + bob) * wide, low + h.y * tall + bob * tall, AB_LENGTH - r.x * near);
+				yaw = 0.0;
+				// Tip first: the nose follows the slope of the lob.
+				if (twist > 0.5) pitch = 1.5708 - atan(_AbExtra.x * 4.0 * (1.0 - 2.0 * AB_TRAVEL) / max(AB_REACH, 1.0)) + lean;
+				else { pitch = tumble * u; centred = true; }
+				grown = saturate(1.0 - AB_IMPACT * 20.0) * smoothstep(0.0, 0.06, u);
+			}
+			else                                                // stack: builds upward cell on cell, each one budding off the last
+			{
+				float level = index / count;
+				float a = h.x * AB_TAU;
+				at = float3(cos(a), 0.0, sin(a)) * wide * h.y * (1.0 - level * near);
+				at.y = level * AbOr(tall, 4.0);
+				yaw = h.z * AB_TAU * AbOr(twist, 1.0);
+				pitch = lean * (h.y - 0.5);
+				scale *= 1.0 - 0.5 * level * near;
+				float passed = u - level * stagger;
+				grown = Erupt(passed / rise) * step(0.0, passed);
+				scale.xz *= saturate(grown);
+				glow = saturate(1.0 - passed / 0.45) * step(0.0, passed);
+			}
+
+			if (index >= AB_COUNT) grown = 0.0;
+			float standing = grown * (1.0 - leave);
+			scale = centred || style > 4.5 ? scale * standing : float3(scale.x * saturate(standing * 3.0), scale.y * standing, scale.z * saturate(standing * 3.0));
+			if (centred) p.y -= 0.5;
+			n = normalize(n / max(abs(scale), 1e-4) + 1e-6);
+			p *= scale;
+			p = TurnY(TurnZ(TurnX(p, pitch), roll), yaw);
+			n = TurnY(TurnZ(TurnX(n, pitch), roll), yaw);
+			if (centred) p.y += 0.5 * scale.y;
+			p += at;
+		}
+		ENDHLSL
+
+		Pass
+		{
+			Name "Solid"
+			Tags { "LightMode" = "UniversalForward" }
+			ZWrite On
+			ZTest LEqual
+			Cull Back
+
+			HLSLPROGRAM
+			#pragma vertex vert
+			#pragma fragment frag
+			#pragma target 3.5
+
+			struct Varyings
+			{
+				float4 positionCS : SV_POSITION;
+				float3 normalWS : TEXCOORD0;
+				float3 viewWS : TEXCOORD1;
+				float4 data : TEXCOORD2;            // height on the solid 0..1, arrival glow, a random, a second random
+				float3 positionOS : TEXCOORD3;
+				UNITY_VERTEX_OUTPUT_STEREO
+			};
+
+			Varyings vert(Attributes v)
+			{
+				Varyings o;
+				UNITY_SETUP_INSTANCE_ID(v);
+				UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
+				float3 p = v.positionOS.xyz, n = v.normalOS;
+				float glow;
+				o.positionOS = p;
+				Place(p, n, v.extra.x, v.extra.yzw, glow);
+				float3 positionWS = TransformObjectToWorld(p);
+				o.positionCS = TransformWorldToHClip(positionWS);
+				o.normalWS = TransformObjectToWorldDir(n);
+				o.viewWS = GetCameraPositionWS() - positionWS;
+				o.data = float4(v.uv.y, glow, v.extra.y, v.extra.z);
+				return o;
+			}
+
+			float4 frag(Varyings i) : SV_Target
+			{
+				UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
+				float gloss = AbOr(_AbP2.x, 0.4), glow = _AbP2.y, rough = _AbP2.z;
+				float3 n = normalize(i.normalWS);
+				float3 v = normalize(i.viewWS);
+				float3 l = normalize(_MainLightPosition.xyz);
+				// rough breaks the faces up: grain that shifts the normal and the tone.
+				float grain = AbNoise(i.positionOS * 9.0 + i.data.z * 31.0);
+				n = normalize(n + grain * rough * 0.6);
+				float ndl = saturate(dot(n, l));
+				float rim = pow(saturate(1.0 - dot(n, v)), 2.5);
+				float spec = pow(saturate(dot(n, normalize(l + v))), lerp(8.0, 120.0, saturate(gloss))) * gloss * 2.0;
+				float3 albedo = _AbColorA.rgb * (0.85 + 0.3 * i.data.w) * (1.0 + grain * rough * 0.5);
+				float3 color = albedo * (SampleSH(n) + _MainLightColor.rgb * ndl);
+				// The third colour is what the solid is like inside: it shows in the shade and low down, as depth.
+				color += _AbColorC.rgb * (1.0 - ndl) * (0.25 + 0.35 * (1.0 - i.data.x));
+				color += _MainLightColor.rgb * spec;
+				color += _AbColorB.rgb * (rim * (0.35 + glow) + glow * 0.35 * i.data.x + i.data.y * (0.12 + rim) * 0.9);
+				// Opacity under 1 is a screen-door: the solid stays in the depth buffer and still sorts.
+				clip(_AbMisc.w * AB_ENV - InterleavedGradientNoise(i.positionCS.xy, 0) * 0.999 - 0.001);
+				return float4(max(color, 0.0), 1.0);
+			}
+			ENDHLSL
+		}
+
+		Pass
+		{
+			Name "ShadowCaster"
+			Tags { "LightMode" = "ShadowCaster" }
+			ZWrite On
+			ZTest LEqual
+			ColorMask 0
+			Cull Back
+
+			HLSLPROGRAM
+			#pragma vertex vert
+			#pragma fragment frag
+			#pragma target 3.5
+			#pragma multi_compile_vertex _ _CASTING_PUNCTUAL_LIGHT_SHADOW
+
+			float3 _LightDirection;
+			float3 _LightPosition;
+
+			float4 vert(Attributes v) : SV_POSITION
+			{
+				UNITY_SETUP_INSTANCE_ID(v);
+				float3 p = v.positionOS.xyz, n = v.normalOS;
+				float glow;
+				Place(p, n, v.extra.x, v.extra.yzw, glow);
+				float3 positionWS = TransformObjectToWorld(p);
+				float3 normalWS = TransformObjectToWorldDir(n);
+				#if _CASTING_PUNCTUAL_LIGHT_SHADOW
+				float3 toLight = normalize(_LightPosition - positionWS);
+				#else
+				float3 toLight = _LightDirection;
+				#endif
+				float4 positionCS = TransformWorldToHClip(ApplyShadowBias(positionWS, normalWS, toLight));
+				#if UNITY_REVERSED_Z
+				positionCS.z = min(positionCS.z, UNITY_NEAR_CLIP_VALUE);
+				#else
+				positionCS.z = max(positionCS.z, UNITY_NEAR_CLIP_VALUE);
+				#endif
+				return positionCS;
+			}
+
+			float4 frag() : SV_Target { return 0.0; }
+			ENDHLSL
+		}
+
+		Pass
+		{
+			Name "DepthOnly"
+			Tags { "LightMode" = "DepthOnly" }
+			ZWrite On
+			ColorMask R
+			Cull Back
+
+			HLSLPROGRAM
+			#pragma vertex vert
+			#pragma fragment frag
+			#pragma target 3.5
+
+			float4 vert(Attributes v) : SV_POSITION
+			{
+				UNITY_SETUP_INSTANCE_ID(v);
+				float3 p = v.positionOS.xyz, n = v.normalOS;
+				float glow;
+				Place(p, n, v.extra.x, v.extra.yzw, glow);
+				return TransformObjectToHClip(p);
+			}
+
+			float4 frag(float4 positionCS : SV_POSITION) : SV_Target { return positionCS.z; }
+			ENDHLSL
+		}
+	}
+	Fallback Off
+}

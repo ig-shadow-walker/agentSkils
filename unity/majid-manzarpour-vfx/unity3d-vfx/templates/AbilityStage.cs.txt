@@ -1,0 +1,190 @@
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
+
+namespace Game.Abilities
+{
+	/// <summary>
+	/// Everything an ability does outside its own meshes: six pooled point lights, camera shake, the screen flash and
+	/// grade, the sun, and hit-stop. Each thing it touches is written down first and put back by Restore, so a cast
+	/// that is cut short never leaves the sun turned, the camera moved or time slowed.
+	/// </summary>
+	public sealed class AbilityStage
+	{
+		static readonly int HasDepthId = Shader.PropertyToID("_AbilityHasDepth"), HasColorId = Shader.PropertyToID("_AbilityHasColor");
+
+		readonly Light[] lights = new Light[AbilityFrame.MaxLights];
+		readonly GameObject root;
+		Volume volume;
+		ColorAdjustments grade;
+		Light sun;
+		Quaternion sunRotation;
+		float sunIntensity;
+		bool sunHeld;
+		Transform shaken;
+		Vector3 shakeOffset, shakenAt;
+		float stopUntil = -1f, stopScale, savedScale = 1f;
+
+		public AbilityStage(Transform parent, bool hidden)
+		{
+			root = new GameObject("Ability Stage");
+			if (hidden) root.hideFlags = HideFlags.HideAndDontSave;
+			if (parent != null) root.transform.SetParent(parent, false);
+		}
+
+		/// <summary>
+		/// Turns on what the shaders read from the camera: its depth (soft edges where an effect meets the floor) and
+		/// its colour (refraction), and post-processing for the flash and grade. Safe to call every frame.
+		/// </summary>
+		public static void Prepare(Camera camera, bool postProcessing)
+		{
+			var urp = GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset;
+			if (urp && camera != null)
+			{
+				var data = camera.GetUniversalAdditionalCameraData();
+				data.requiresDepthTexture = true;
+				data.requiresColorTexture = true;
+				if (postProcessing) data.renderPostProcessing = true;
+			}
+			Shader.SetGlobalFloat(HasDepthId, urp && camera != null ? 1f : 0f);
+			Shader.SetGlobalFloat(HasColorId, urp && camera != null ? 1f : 0f);
+		}
+
+		public void Apply(AbilityFrame frame, Camera camera, float now)
+		{
+			for (var i = 0; i < lights.Length; i++)
+			{
+				var on = i < frame.lights;
+				if (lights[i] == null)
+				{
+					if (!on) continue;
+					var go = new GameObject("Ability Light " + i) { hideFlags = root.hideFlags };
+					go.transform.SetParent(root.transform, false);
+					lights[i] = go.AddComponent<Light>();
+					lights[i].type = LightType.Point;
+					lights[i].shadows = LightShadows.None;
+				}
+				lights[i].enabled = on;
+				if (!on) continue;
+				var c = frame.lightColor[i];
+				var peak = Mathf.Max(c.maxColorComponent, 0.0001f);
+				lights[i].transform.position = frame.lightAt[i];
+				lights[i].color = new Color(c.r / peak, c.g / peak, c.b / peak, 1f);
+				lights[i].intensity = peak;
+				lights[i].range = frame.lightRange[i];
+			}
+
+			Shake(camera, frame.shake, frame.shakeRate, now);
+			Grade(frame);
+			Sun(frame.sunYaw, frame.sunPitch, frame.sunGain);
+			if (stopUntil >= 0f && now >= stopUntil) EndStop();
+		}
+
+		/// <summary>Slows the game's clock to scale for a few real hundredths of a second, then puts it back.</summary>
+		public void HitStop(float scale, float seconds, float now)
+		{
+			if (Time.timeScale <= 0f) return;                       // the game is paused: leave its clock alone
+			if (stopUntil < 0f) savedScale = Time.timeScale;
+			stopScale = Mathf.Min(Time.timeScale, Mathf.Max(0.01f, scale));
+			Time.timeScale = stopScale;
+			stopUntil = Mathf.Max(stopUntil, now + seconds);
+		}
+
+		public void Restore()
+		{
+			for (var i = 0; i < lights.Length; i++)
+				if (lights[i] != null) lights[i].enabled = false;
+			Shake(null, 0f, 0f, 0f);
+			if (volume != null) volume.enabled = false;
+			Sun(0f, 0f, 1f);
+			if (stopUntil >= 0f) EndStop();
+		}
+
+		public void Dispose()
+		{
+			Restore();
+			if (volume != null && volume.sharedProfile != null) Kill(volume.sharedProfile);
+			if (root != null) Kill(root);
+		}
+
+		static void Kill(Object o)
+		{
+			if (Application.isPlaying) Object.Destroy(o); else Object.DestroyImmediate(o);
+		}
+
+		void EndStop()
+		{
+			// Only if the clock is still where the stop left it: a pause menu that opened meanwhile keeps its own value.
+			if (Mathf.Approximately(Time.timeScale, stopScale)) Time.timeScale = savedScale;
+			stopUntil = -1f;
+		}
+
+		void Shake(Camera camera, float amount, float rate, float now)
+		{
+			var t = camera != null && amount > 0.0001f ? camera.transform : null;
+			// Take the last offset back out, unless something else has moved the camera since.
+			if (shaken != null && shaken.position == shakenAt) shaken.position -= shakeOffset;
+			shaken = t;
+			if (t == null) return;
+			var x = Mathf.PerlinNoise(now * rate, 3.7f) - 0.5f;
+			var y = Mathf.PerlinNoise(7.1f, now * rate) - 0.5f;
+			shakeOffset = (t.right * x + t.up * y) * (amount * 2f);
+			t.position += shakeOffset;
+			shakenAt = t.position;
+		}
+
+		void Grade(AbilityFrame frame)
+		{
+			var needed = frame.flash > 0.002f || Mathf.Abs(frame.saturation) > 0.002f || Mathf.Abs(frame.exposure) > 0.002f || frame.tint > 0.002f;
+			if (!needed)
+			{
+				if (volume != null) volume.enabled = false;
+				return;
+			}
+			if (volume == null)
+			{
+				var profile = ScriptableObject.CreateInstance<VolumeProfile>();
+				profile.hideFlags = HideFlags.HideAndDontSave;
+				grade = profile.Add<ColorAdjustments>(true);
+				volume = root.AddComponent<Volume>();
+				volume.isGlobal = true;
+				volume.priority = 900f;
+				volume.sharedProfile = profile;
+			}
+			volume.enabled = true;
+			var filter = Color.Lerp(Color.white, frame.tintColor, Mathf.Clamp01(frame.tint));
+			filter = Color.Lerp(filter, frame.flashColor, Mathf.Clamp01(frame.flash * 0.6f));
+			grade.colorFilter.Override(filter);
+			grade.postExposure.Override(frame.exposure + frame.flash * 1.6f);
+			grade.saturation.Override(Mathf.Clamp(frame.saturation * 100f, -100f, 100f));
+		}
+
+		void Sun(float yaw, float pitch, float gain)
+		{
+			var wanted = Mathf.Abs(yaw) > 0.01f || Mathf.Abs(pitch) > 0.01f || Mathf.Abs(gain - 1f) > 0.002f;
+			if (!wanted)
+			{
+				if (sunHeld && sun != null)
+				{
+					sun.transform.rotation = sunRotation;
+					sun.intensity = sunIntensity;
+				}
+				sunHeld = false;
+				return;
+			}
+			if (!sunHeld)
+			{
+				sun = RenderSettings.sun;
+				if (sun == null)
+					foreach (var light in Resources.FindObjectsOfTypeAll<Light>())
+						if (light.type == LightType.Directional && light.isActiveAndEnabled && light.gameObject.scene.IsValid()) { sun = light; break; }
+				if (sun == null) return;
+				sunRotation = sun.transform.rotation;
+				sunIntensity = sun.intensity;
+				sunHeld = true;
+			}
+			sun.transform.rotation = Quaternion.AngleAxis(yaw, Vector3.up) * sunRotation * Quaternion.Euler(pitch, 0f, 0f);
+			sun.intensity = sunIntensity * gain;
+		}
+	}
+}

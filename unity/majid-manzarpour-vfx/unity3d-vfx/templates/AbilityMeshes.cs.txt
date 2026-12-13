@@ -1,0 +1,347 @@
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace Game.Abilities
+{
+	/// <summary>
+	/// The handful of meshes every ability is drawn with, built once and shared. Nothing in them moves on the CPU:
+	/// a ribbon vertex only knows (t, side, strip), a particle its corner and number, a solid its own shape and copy
+	/// number — the shaders put them in the world from the cast's clock. UV1 is (number, random, random, random).
+	/// </summary>
+	public static class AbilityMeshes
+	{
+		static readonly Dictionary<int, Mesh> Cache = new Dictionary<int, Mesh>();
+		static readonly List<Vector3> V = new List<Vector3>();
+		static readonly List<Vector3> N = new List<Vector3>();
+		static readonly List<Vector2> U = new List<Vector2>();
+		static readonly List<Vector4> X = new List<Vector4>();
+		static readonly List<int> T = new List<int>();
+		const float Tau = Mathf.PI * 2f;
+
+		[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+		public static void Reset()
+		{
+			foreach (var mesh in Cache.Values)
+				if (mesh != null) { if (Application.isPlaying) Object.Destroy(mesh); else Object.DestroyImmediate(mesh); }
+			Cache.Clear();
+		}
+
+		public static Mesh Quad() => Get(1, () =>
+		{
+			for (var i = 0; i < 4; i++)
+			{
+				var c = new Vector2(i & 1, i >> 1);
+				Add(new Vector3(c.x - 0.5f, 0f, c.y - 0.5f), Vector3.up, c, Vector4.zero);
+			}
+			T.AddRange(new[] { 0, 2, 1, 1, 2, 3 });
+		});
+
+		/// <summary>sphere dome column cone disc wall torus, all one metre: radius 1, height 1, base on the floor.</summary>
+		public static Mesh Volume(int shape) => Get(100 + shape, () =>
+		{
+			const int around = 48;
+			var rows = shape == 0 ? 24 : shape == 4 || shape == 6 ? 12 : 20;
+			for (var y = 0; y <= rows; y++)
+			for (var x = 0; x <= around; x++)
+			{
+				float u = x / (float)around, v = y / (float)rows, a = u * Tau;
+				var radial = new Vector3(Mathf.Cos(a), 0f, Mathf.Sin(a));
+				Vector3 p, n;
+				switch (shape)
+				{
+					case 0: { var lat = (v - 0.5f) * Mathf.PI; p = radial * Mathf.Cos(lat) + Vector3.up * Mathf.Sin(lat); n = p; break; }
+					case 1: { var lat = v * Mathf.PI * 0.5f; p = radial * Mathf.Cos(lat) + Vector3.up * Mathf.Sin(lat); n = p; break; }
+					case 2: p = radial + Vector3.up * v; n = radial; break;
+					case 3: p = radial * v + Vector3.up * v; n = (radial - Vector3.up).normalized; break;
+					case 4: p = radial * v; n = Vector3.up; break;
+					case 5: p = new Vector3(u * 2f - 1f, v, 0f); n = Vector3.back; break;
+					default: { var b = v * Tau; p = radial; n = radial * Mathf.Cos(b) + Vector3.up * Mathf.Sin(b); break; }
+				}
+				Add(p, n, new Vector2(u, v), Vector4.zero);
+			}
+			Grid(0, around, rows);
+		});
+
+		/// <summary>strips × segments quads. UV0 = (t along the strip, side −1…1).</summary>
+		public static Mesh Ribbons(int strips, int segments) => Get(1000 + strips * 100 + segments, () =>
+		{
+			var rng = new System.Random(71);
+			for (var s = 0; s < strips; s++)
+			{
+				var extra = new Vector4(s, (float)rng.NextDouble(), (float)rng.NextDouble(), (float)rng.NextDouble());
+				var first = V.Count;
+				for (var i = 0; i <= segments; i++)
+				for (var side = 0; side < 2; side++)
+					Add(Vector3.zero, Vector3.up, new Vector2(i / (float)segments, side * 2f - 1f), extra);
+				for (var i = 0; i < segments; i++)
+				{
+					var a = first + i * 2;
+					T.AddRange(new[] { a, a + 2, a + 1, a + 1, a + 2, a + 3 });
+				}
+			}
+		});
+
+		/// <summary>count quads. POSITION is the corner (±0.5), UV0 the corner as 0…1.</summary>
+		public static Mesh Particles(int count) => Get(20000 + count, () =>
+		{
+			var rng = new System.Random(19);
+			for (var i = 0; i < count; i++)
+			{
+				var extra = new Vector4(i, (float)rng.NextDouble(), (float)rng.NextDouble(), (float)rng.NextDouble());
+				var first = V.Count;
+				for (var c = 0; c < 4; c++)
+				{
+					var corner = new Vector2(c & 1, c >> 1);
+					Add(new Vector3(corner.x - 0.5f, corner.y - 0.5f, 0f), Vector3.back, corner, extra);
+				}
+				T.AddRange(new[] { first, first + 2, first + 1, first + 1, first + 2, first + 3 });
+			}
+		});
+
+		/// <summary>
+		/// copies of one solid, each a little different. Every solid stands on y = 0, is one metre tall and one metre in
+		/// radius; UV0.y is the height. crystal slab rock shard pane cube ball rib petal spear gear link.
+		/// </summary>
+		public static Mesh Solids(int shape, int copies) => Get(40000 + shape * 1000 + copies, () =>
+		{
+			var rng = new System.Random(shape * 131 + 7);
+			for (var i = 0; i < copies; i++)
+			{
+				var extra = new Vector4(i, (float)rng.NextDouble(), (float)rng.NextDouble(), (float)rng.NextDouble());
+				var first = V.Count;
+				switch (shape)
+				{
+					case 0: Prism(rng, 6, 0.86f, 0.70f, 0.14f); break;
+					case 1: Box(rng, new Vector3(1f, 1f, 0.36f), 0.10f); break;
+					case 2: Blob(rng, 0.26f, true); break;
+					case 3: Prism(rng, 3, 0.55f, 0.45f, 0.20f); break;
+					case 4: Box(rng, new Vector3(1f, 1f, 0.03f), 0f); break;
+					case 5: Box(rng, new Vector3(1f, 1f, 1f), 0f); break;
+					case 6: Blob(rng, 0f, false); break;
+					case 7: Rib(); break;
+					case 8: Petal(); break;
+					case 9: Prism(rng, 5, 0.6f, 0.5f, 0.04f); break;
+					case 10: Gear(); break;
+					default: Link(); break;
+				}
+				for (var v = first; v < V.Count; v++) X[v] = extra;
+			}
+		});
+
+		/// <summary>The smallest of the sizes kept that holds count, so a few meshes serve every layer.</summary>
+		public static int Fit(int count, int smallest, int largest)
+		{
+			var size = smallest;
+			while (size < count && size < largest) size *= 2;
+			return size;
+		}
+
+		static Mesh Get(int key, System.Action build)
+		{
+			if (Cache.TryGetValue(key, out var mesh) && mesh != null) return mesh;
+			V.Clear(); N.Clear(); U.Clear(); X.Clear(); T.Clear();
+			build();
+			mesh = new Mesh { name = "Ability " + key, hideFlags = HideFlags.HideAndDontSave };
+			if (V.Count > 65000) mesh.indexFormat = IndexFormat.UInt32;
+			mesh.SetVertices(V);
+			mesh.SetNormals(N);
+			mesh.SetUVs(0, U);
+			mesh.SetUVs(1, X);
+			mesh.SetTriangles(T, 0, false);
+			// The shaders move every vertex, so the box Unity culls with is simply "near the cast".
+			mesh.bounds = new Bounds(Vector3.zero, Vector3.one * 400f);
+			mesh.UploadMeshData(true);
+			Cache[key] = mesh;
+			return mesh;
+		}
+
+		static void Add(Vector3 p, Vector3 n, Vector2 uv, Vector4 extra)
+		{
+			V.Add(p); N.Add(n); U.Add(uv); X.Add(extra);
+		}
+
+		static void Grid(int first, int columns, int rows)
+		{
+			for (var y = 0; y < rows; y++)
+			for (var x = 0; x < columns; x++)
+			{
+				var a = first + y * (columns + 1) + x;
+				var b = a + columns + 1;
+				T.AddRange(new[] { a, b, a + 1, a + 1, b, b + 1 });
+			}
+		}
+
+		/// <summary>A flat-shaded triangle, wound to face away from the solid's own axis.</summary>
+		static void Face(Vector3 a, Vector3 b, Vector3 c, Vector3 centre)
+		{
+			var n = Vector3.Cross(b - a, c - a);
+			if (n.sqrMagnitude < 1e-10f) return;
+			n.Normalize();
+			if (Vector3.Dot(n, (a + b + c) / 3f - centre) < 0f) { n = -n; var swap = b; b = c; c = swap; }
+			var first = V.Count;
+			Add(a, n, new Vector2(0.5f, a.y), Vector4.zero);
+			Add(b, n, new Vector2(0.5f, b.y), Vector4.zero);
+			Add(c, n, new Vector2(0.5f, c.y), Vector4.zero);
+			T.Add(first); T.Add(first + 1); T.Add(first + 2);
+		}
+
+		static void Side(Vector3 a, Vector3 b, Vector3 c, Vector3 d, Vector3 centre)
+		{
+			Face(a, b, c, centre);
+			Face(a, c, d, centre);
+		}
+
+		/// <summary>A faceted spike: a ring on the floor, a shoulder, and a tip pushed off the axis.</summary>
+		static void Prism(System.Random rng, int sides, float shoulderRadius, float shoulderHeight, float rough)
+		{
+			var low = new Vector3[sides];
+			var mid = new Vector3[sides];
+			var turn = (float)rng.NextDouble() * Tau;
+			for (var i = 0; i < sides; i++)
+			{
+				var a = turn + i * Tau / sides;
+				var dir = new Vector3(Mathf.Cos(a), 0f, Mathf.Sin(a));
+				low[i] = dir * (1f + ((float)rng.NextDouble() - 0.5f) * rough * 2f);
+				mid[i] = dir * shoulderRadius * (1f + ((float)rng.NextDouble() - 0.5f) * rough * 2f)
+					+ Vector3.up * (shoulderHeight + ((float)rng.NextDouble() - 0.5f) * rough);
+			}
+			var tip = new Vector3(((float)rng.NextDouble() - 0.5f) * rough * 2f, 1f, ((float)rng.NextDouble() - 0.5f) * rough * 2f);
+			var centre = new Vector3(0f, 0.45f, 0f);
+			for (var i = 0; i < sides; i++)
+			{
+				var j = (i + 1) % sides;
+				Side(low[i], low[j], mid[j], mid[i], centre);
+				Face(mid[i], mid[j], tip, centre);
+			}
+		}
+
+		static void Box(System.Random rng, Vector3 size, float rough)
+		{
+			var c = new Vector3[8];
+			for (var i = 0; i < 8; i++)
+			{
+				c[i] = new Vector3((i & 1) == 0 ? -size.x : size.x, (i & 2) == 0 ? 0f : size.y, (i & 4) == 0 ? -size.z : size.z);
+				c[i] += new Vector3((float)rng.NextDouble() - 0.5f, (i & 2) == 0 ? 0f : (float)rng.NextDouble() - 0.5f,
+					(float)rng.NextDouble() - 0.5f) * rough * 2f;
+			}
+			var centre = new Vector3(0f, size.y * 0.5f, 0f);
+			Side(c[0], c[1], c[3], c[2], centre); Side(c[4], c[5], c[7], c[6], centre);
+			Side(c[0], c[4], c[6], c[2], centre); Side(c[1], c[5], c[7], c[3], centre);
+			Side(c[2], c[3], c[7], c[6], centre); Side(c[0], c[1], c[5], c[4], centre);
+		}
+
+		/// <summary>A ball half a metre in radius resting on the floor; rough makes it a faceted rock.</summary>
+		static void Blob(System.Random rng, float rough, bool flat)
+		{
+			const int around = 8, rows = 5;
+			var centre = new Vector3(0f, 0.5f, 0f);
+			var p = new Vector3[(around + 1) * (rows + 1)];
+			for (var y = 0; y <= rows; y++)
+			for (var x = 0; x <= around; x++)
+			{
+				float lat = (y / (float)rows - 0.5f) * Mathf.PI, lon = x * Tau / around;
+				var dir = new Vector3(Mathf.Cos(lon) * Mathf.Cos(lat), Mathf.Sin(lat), Mathf.Sin(lon) * Mathf.Cos(lat));
+				var wobble = y == 0 || y == rows ? 1f : 1f + ((float)rng.NextDouble() - 0.5f) * rough * 2f;
+				p[y * (around + 1) + x] = dir * 0.5f * wobble;
+			}
+			for (var y = 0; y <= rows; y++) p[y * (around + 1) + around] = p[y * (around + 1)];
+			var first = V.Count;
+			if (!flat)
+			{
+				for (var i = 0; i < p.Length; i++)
+					Add(p[i] + centre, p[i].normalized, new Vector2(0.5f, p[i].y + 0.5f), Vector4.zero);
+				Grid(first, around, rows);
+				return;
+			}
+			for (var y = 0; y < rows; y++)
+			for (var x = 0; x < around; x++)
+			{
+				var a = y * (around + 1) + x;
+				Side(p[a] + centre, p[a + 1] + centre, p[a + around + 2] + centre, p[a + around + 1] + centre, centre);
+			}
+		}
+
+		/// <summary>A tapering rib that rises and bends over toward +Z, ending a metre up and a metre in.</summary>
+		static void Rib()
+		{
+			const int around = 6, steps = 10;
+			var first = V.Count;
+			for (var s = 0; s <= steps; s++)
+			{
+				float t = s / (float)steps, bend = t * Mathf.PI * 0.5f;
+				var centre = new Vector3(0f, Mathf.Sin(bend), 1f - Mathf.Cos(bend));
+				var along = new Vector3(0f, Mathf.Cos(bend), Mathf.Sin(bend));
+				var outward = Vector3.Cross(Vector3.right, along);
+				var radius = Mathf.Lerp(0.09f, 0.02f, t);
+				for (var i = 0; i <= around; i++)
+				{
+					var a = i * Tau / around;
+					var n = Vector3.right * Mathf.Cos(a) + outward * Mathf.Sin(a);
+					Add(centre + n * radius, n, new Vector2(i / (float)around, t), Vector4.zero);
+				}
+			}
+			Grid(first, around, steps);
+		}
+
+		/// <summary>A leaf: a pointed blade one metre long that curls back, drawn from both sides.</summary>
+		static void Petal()
+		{
+			const int steps = 8;
+			for (var face = 0; face < 2; face++)
+			{
+				var first = V.Count;
+				for (var s = 0; s <= steps; s++)
+				{
+					float t = s / (float)steps, half = Mathf.Sin(t * Mathf.PI) * 0.32f + 0.01f, curl = t * t * 0.35f;
+					for (var side = 0; side < 2; side++)
+						Add(new Vector3((side * 2 - 1) * half, t, -curl), face == 0 ? Vector3.back : Vector3.forward,
+							new Vector2(side, t), Vector4.zero);
+				}
+				for (var s = 0; s < steps; s++)
+				{
+					var a = first + s * 2;
+					if (face == 0) T.AddRange(new[] { a, a + 2, a + 1, a + 1, a + 2, a + 3 });
+					else T.AddRange(new[] { a, a + 1, a + 2, a + 1, a + 3, a + 2 });
+				}
+			}
+		}
+
+		/// <summary>A toothed wheel lying flat: radius one, one metre thick (a recipe makes it thin).</summary>
+		static void Gear()
+		{
+			const int teeth = 12;
+			var centre = new Vector3(0f, 0.5f, 0f);
+			for (var i = 0; i < teeth * 2; i++)
+			{
+				float a0 = i * Tau / (teeth * 2), a1 = (i + 1) * Tau / (teeth * 2);
+				float r0 = i % 2 == 0 ? 1f : 0.8f, r1 = r0;
+				Vector3 p0 = new Vector3(Mathf.Cos(a0), 0f, Mathf.Sin(a0)), p1 = new Vector3(Mathf.Cos(a1), 0f, Mathf.Sin(a1));
+				Side(p0 * r0, p1 * r1, p1 * r1 + Vector3.up, p0 * r0 + Vector3.up, centre);
+				Face(Vector3.up, p0 * r0 + Vector3.up, p1 * r1 + Vector3.up, centre);
+				Face(Vector3.zero, p0 * r0, p1 * r1, centre);
+				// The step between a tooth and a gap faces away from the tooth.
+				var next = (i + 1) % 2 == 0 ? 1f : 0.8f;
+				var tooth = i % 2 == 0 ? (a0 + a1) * 0.5f : a1 + (a1 - a0) * 0.5f;
+				Side(p1 * r1, p1 * next, p1 * next + Vector3.up, p1 * r1 + Vector3.up,
+					new Vector3(Mathf.Cos(tooth) * 0.9f, 0.5f, Mathf.Sin(tooth) * 0.9f));
+			}
+		}
+
+		/// <summary>One chain link standing in the XY plane, a metre tall.</summary>
+		static void Link()
+		{
+			const int around = 12, tube = 6;
+			var first = V.Count;
+			for (var i = 0; i <= around; i++)
+			for (var j = 0; j <= tube; j++)
+			{
+				float a = i * Tau / around, b = j * Tau / tube;
+				var ring = new Vector3(Mathf.Cos(a) * 0.28f, Mathf.Sin(a) * 0.42f + 0.5f, 0f);
+				var n = new Vector3(Mathf.Cos(a) * Mathf.Cos(b), Mathf.Sin(a) * Mathf.Cos(b), Mathf.Sin(b));
+				Add(ring + n * 0.08f, n, new Vector2(i / (float)around, ring.y), Vector4.zero);
+			}
+			Grid(first, tube, around);
+		}
+	}
+}

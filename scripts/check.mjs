@@ -4,8 +4,12 @@
 //   npm run check
 //
 // No build step and nothing generated: the server reads the platform folders straight from GitHub.
+//
+// A platform folder holds skills (`unity/save-system/`) and SETS of skills that belong together
+// (`unity/majid-manzarpour-vfx/` with a set.json and one folder per skill inside). A skill's folder name is its id
+// across the whole platform, in a set or not, so no two may share one.
 
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -33,6 +37,7 @@ const FIELDS = ['name', 'author', 'description', 'version'];
 const errors = [];
 const warnings = [];
 let count = 0;
+let sets = 0;
 
 /** Every file under `dir`, as paths relative to it with / separators. Hidden files and folders are skipped. */
 function walk(dir, base = dir) {
@@ -54,33 +59,44 @@ function text(value, max) {
   return typeof value === 'string' && value.trim().length > 0 && value.trim().length <= max;
 }
 
-function checkSkill(platform, folder) {
-  const where = `${platform}/${folder}`;
-  const dir = join(ROOT, platform, folder);
+/** A skill.json or set.json: an object with exactly name, author, description and version. */
+function checkMeta(file, fail) {
+  let meta;
+  try {
+    meta = JSON.parse(readFileSync(file, 'utf8'));
+  } catch (cause) {
+    return fail(`not valid JSON (${cause.message}).`);
+  }
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return fail('must be an object.');
+  for (const key of Object.keys(meta))
+    if (!FIELDS.includes(key)) fail(`has "${key}", which is not one of ${FIELDS.join(', ')}.`);
+  if (!text(meta.name, LIMITS.name)) fail(`"name" must be text of at most ${LIMITS.name} characters.`);
+  if (!text(meta.author, LIMITS.author)) fail(`"author" must be text of at most ${LIMITS.author} characters.`);
+  if (!text(meta.description, LIMITS.description))
+    fail(`"description" must be text of at most ${LIMITS.description} characters.`);
+  if (typeof meta.version !== 'string' || !LIMITS.version.test(meta.version)) fail('"version" must look like 1.0.0.');
+}
+
+/** Skill ids seen on each platform: an id names one skill, in a set or not. */
+const ids = new Map();
+
+function checkSkill(platform, folder, set) {
+  const where = set ? `${platform}/${set}/${folder}` : `${platform}/${folder}`;
+  const dir = set ? join(ROOT, platform, set, folder) : join(ROOT, platform, folder);
   const fail = (message) => errors.push(`${where}: ${message}`);
 
   if (!LIMITS.folder.test(folder))
     return fail('the folder name must be 2–48 lowercase letters, digits, - or _, starting with a letter.');
+  const seenOn = ids.get(platform) ?? new Map();
+  ids.set(platform, seenOn);
+  if (seenOn.has(folder)) return fail(`the id "${folder}" is taken by ${seenOn.get(folder)}; ids are unique per platform.`);
+  seenOn.set(folder, where);
 
   const files = walk(dir).sort();
   if (!files.includes('skill.json')) return fail('no skill.json.');
   if (!files.includes('SKILL.md')) return fail('no SKILL.md.');
 
-  let meta;
-  try {
-    meta = JSON.parse(readFileSync(join(dir, 'skill.json'), 'utf8'));
-  } catch (cause) {
-    return fail(`skill.json is not valid JSON (${cause.message}).`);
-  }
-  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return fail('skill.json must be an object.');
-  for (const key of Object.keys(meta))
-    if (!FIELDS.includes(key)) fail(`skill.json has "${key}", which is not one of ${FIELDS.join(', ')}.`);
-  if (!text(meta.name, LIMITS.name)) fail(`skill.json "name" must be text of at most ${LIMITS.name} characters.`);
-  if (!text(meta.author, LIMITS.author)) fail(`skill.json "author" must be text of at most ${LIMITS.author} characters.`);
-  if (!text(meta.description, LIMITS.description))
-    fail(`skill.json "description" must be text of at most ${LIMITS.description} characters.`);
-  if (typeof meta.version !== 'string' || !LIMITS.version.test(meta.version))
-    fail('skill.json "version" must look like 1.0.0.');
+  checkMeta(join(dir, 'skill.json'), (message) => fail(`skill.json ${message}`));
 
   if (files.length > LIMITS.files) fail(`${files.length} files; at most ${LIMITS.files}.`);
   const seen = new Set();
@@ -111,8 +127,36 @@ for (const platform of PLATFORMS) {
   }
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name.startsWith('_')) continue;
-    checkSkill(platform, entry.name);
+    const dir = join(ROOT, platform, entry.name);
+    if (!existsSync(join(dir, 'set.json'))) {
+      checkSkill(platform, entry.name);
+      continue;
+    }
+    checkSet(platform, entry.name, dir);
   }
+}
+
+/** A set: set.json, then one skill per folder inside. Any other file beside set.json must be README.md. */
+function checkSet(platform, name, dir) {
+  const where = `${platform}/${name}`;
+  const fail = (message) => errors.push(`${where}: ${message}`);
+  if (!LIMITS.folder.test(name))
+    return fail('the set folder name must be 2–48 lowercase letters, digits, - or _, starting with a letter.');
+  if (existsSync(join(dir, 'SKILL.md')))
+    return fail('a folder is a skill (SKILL.md) or a set (set.json), not both.');
+  checkMeta(join(dir, 'set.json'), (message) => fail(`set.json ${message}`));
+  let skills = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.') || entry.name.startsWith('_')) continue;
+    if (entry.isDirectory()) {
+      checkSkill(platform, entry.name, name);
+      skills++;
+    } else if (entry.name !== 'set.json' && entry.name !== 'README.md') {
+      fail(`${entry.name}: a set holds set.json, README.md and skill folders only.`);
+    }
+  }
+  if (!skills) fail('no skills in it.');
+  sets++;
 }
 
 for (const warning of warnings) console.warn(`warning  ${warning}`);
@@ -121,4 +165,4 @@ if (errors.length) {
   console.error(`\n${errors.length} problem${errors.length === 1 ? '' : 's'}. The server leaves out a skill that has one.`);
   process.exit(1);
 }
-console.log(`OK: ${count} skill${count === 1 ? '' : 's'} checked.`);
+console.log(`OK: ${count} skill${count === 1 ? '' : 's'} checked, ${sets} set${sets === 1 ? '' : 's'}.`);

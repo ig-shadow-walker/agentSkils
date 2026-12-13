@@ -1,0 +1,126 @@
+// Bends what is behind it: the same meshes as the volumes, but instead of adding light they redraw the scene
+// through themselves, shifted. Needs the camera's colour texture (AbilityStage.Prepare turns it on); without it
+// the layer draws nothing. Only the opaque scene is bent: other effects in front of it stay as they are.
+// Styles: lens (bends most at the rim), ripple (a ring of bending that runs outward), heat (shimmer), slide
+// (everything inside is shifted sideways). Numbers of the recipe line: power, band, flow, grain, x1 = rim light,
+// x2 = a tint over the whole body.
+Shader "Game/Abilities/Distort"
+{
+	SubShader
+	{
+		Tags { "RenderPipeline" = "UniversalPipeline" "RenderType" = "Transparent" "Queue" = "Transparent-20" "IgnoreProjector" = "True" }
+
+		Pass
+		{
+			Name "Distort"
+			Tags { "LightMode" = "UniversalForward" }
+			Blend SrcAlpha OneMinusSrcAlpha
+			ZWrite Off
+			ZTest LEqual
+			Cull Off
+
+			HLSLPROGRAM
+			#pragma vertex vert
+			#pragma fragment frag
+			#pragma target 3.5
+			#include "AbilityCommon.hlsl"
+			#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareOpaqueTexture.hlsl"
+
+			struct Attributes
+			{
+				float4 positionOS : POSITION;
+				float3 normalOS : NORMAL;
+				float2 uv : TEXCOORD0;
+				UNITY_VERTEX_INPUT_INSTANCE_ID
+			};
+
+			struct Varyings
+			{
+				float4 positionCS : SV_POSITION;
+				float3 normalWS : TEXCOORD0;
+				float3 viewWS : TEXCOORD1;
+				float4 data : TEXCOORD2;            // uv, eye depth, how far toward the edge (flat shapes; -1 on round ones)
+				float3 outWS : TEXCOORD3;           // the way "outward" points here
+				UNITY_VERTEX_OUTPUT_STEREO
+			};
+
+			Varyings vert(Attributes v)
+			{
+				Varyings o;
+				UNITY_SETUP_INSTANCE_ID(v);
+				UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
+				float3 size = _AbSize.xyz;
+				float shape = AB_SHAPE;
+				float3 at = v.positionOS.xyz;
+				float3 p = shape > 5.5 && shape < 6.5 ? at * float3(size.x, 0.0, size.z) + v.normalOS * size.y : at * size;
+				float3 positionWS = TransformObjectToWorld(p);
+				o.positionCS = TransformWorldToHClip(positionWS);
+				o.normalWS = TransformObjectToWorldNormal(v.normalOS / max(abs(size), 1e-3));
+				o.viewWS = GetCameraPositionWS() - positionWS;
+				// A disc and a wall face one way all over, so their edge and their "outward" come from where the point is.
+				float edge = -1.0;
+				float3 outOS = v.normalOS / max(abs(size), 1e-3);
+				if (shape > 3.5 && shape < 4.5) { edge = v.uv.y; outOS = float3(at.x * size.x, 0.0, at.z * size.z); }
+				else if (shape > 4.5 && shape < 5.5) { edge = max(abs(at.x), abs(at.y * 2.0 - 1.0)); outOS = float3(at.x * size.x, (at.y - 0.5) * size.y, 0.0); }
+				o.outWS = TransformObjectToWorldDir(outOS, false);
+				o.data = float4(v.uv, -TransformWorldToView(positionWS).z, edge);
+				return o;
+			}
+
+			float4 frag(Varyings i) : SV_Target
+			{
+				UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
+				clip(_AbilityHasColor - 0.5);
+				float style = AB_STYLE, time = AB_TIME, age = AB_LIFE;
+				float power = AbOr(_AbP0.x, 0.05), band = AbOr(_AbP0.y, 0.25), flow = AbOr(_AbP0.z, 1.0), grain = AbOr(_AbP0.w, 1.0);
+				float2 screenUV = i.positionCS.xy / _ScaledScreenParams.xy;
+				float2 outward = normalize(TransformWorldToViewDir(i.outWS, false).xy + 1e-5);
+				// 0 in the middle of the shape, 1 at its silhouette or its edge.
+				float rimward = i.data.w >= 0.0 ? saturate(i.data.w) : AbFresnel(i.viewWS, i.normalWS, 1.0);
+				float2 offset;
+				float mask, lit;
+				if (style < 0.5)                                    // lens
+				{
+					offset = outward * power * smoothstep(0.0, 1.0, rimward);
+					mask = smoothstep(1.0, 0.85, rimward);
+					lit = rimward * rimward;
+				}
+				else if (style < 1.5)                               // ripple
+				{
+					float off = (rimward - age * 1.15) / max(band, 0.01);
+					float wave = exp(-off * off);
+					offset = outward * power * 2.0 * wave * (1.0 - age);
+					mask = smoothstep(1.0, 0.9, rimward) * (1.0 - age);
+					lit = wave * wave;
+				}
+				else if (style < 2.5)                               // heat
+				{
+					float3 at = (GetCameraPositionWS() - i.viewWS) * 2.4 * grain - float3(0.0, time * flow * 1.6, 0.0);
+					offset = float2(AbNoise(at), AbNoise(at * 1.3 + 17.0)) * power * 0.3;
+					mask = smoothstep(1.0, 0.55, rimward) * (i.data.w >= 0.0 ? 1.0 : smoothstep(1.0, 0.5, i.data.y));
+					offset *= mask;
+					lit = 0.0;
+				}
+				else                                                // slide
+				{
+					mask = smoothstep(1.0, 0.8, rimward);
+					offset = float2(power, 0.0) * smoothstep(1.0, 0.55, rimward);
+					lit = smoothstep(0.75, 0.95, rimward) * mask;
+				}
+				// power is a share of the screen at ten metres: nearer the camera the same bend covers more of it.
+				offset *= AB_ENV * (i.data.w >= 0.0 ? 1.0 : AbSoft(i.positionCS, i.data.z, 0.3)) * min(10.0 / max(i.data.z, 0.5), 3.0);
+				float bend = saturate(length(offset) / max(power * 0.12, 1e-4));
+				offset.y *= _ScreenParams.x / _ScreenParams.y;
+				// The three colours bend by slightly different amounts, which is what makes it read as glass and not as a smear.
+				float3 scene = float3(SampleSceneColor(screenUV + offset).r, SampleSceneColor(screenUV + offset * 0.9).g, SampleSceneColor(screenUV + offset * 0.8).b);
+				// x1 lights the rim in c2; x2 tints the whole body in c1, for a bend with nothing behind it to bend.
+				float glow = (_AbP1.x * lit + _AbP1.y * 0.35) * mask * AB_ENV;
+				scene += (_AbColorB.rgb * _AbP1.x * lit + _AbColorA.rgb * _AbP1.y * 0.35) * mask * AB_ENV;
+				// Where nothing is bent nothing is drawn, so marks on the ground under the middle of a lens stay.
+				return float4(scene, saturate(max(bend, glow) * mask * _AbMisc.w));
+			}
+			ENDHLSL
+		}
+	}
+	Fallback Off
+}

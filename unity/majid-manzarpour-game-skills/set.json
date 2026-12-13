@@ -1,0 +1,6 @@
+{
+  "name": "Majid Manzarpour Game Skills",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "A whole game workflow for Unity: a director that plans the game and runs gameplay, graphics, VFX, UI, audio, debugging and QA skills in order, ported from Majid Manzarpour's threejs-game-skills.",
+  "version": "1.0.0"
+}
