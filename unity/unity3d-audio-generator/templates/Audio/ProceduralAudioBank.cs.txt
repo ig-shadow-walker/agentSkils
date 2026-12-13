@@ -1,0 +1,204 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Game.Audio
+{
+    [Serializable]
+    public class BankSound
+    {
+        [Tooltip("The cue id the game plays: jump, hit, ui-confirm.")]
+        public string id = "jump";
+        public SfxPreset preset = SfxPreset.Jump;
+
+        [Tooltip("Use the recipe below instead of the preset.")]
+        public bool custom;
+        public SfxRecipe recipe = new SfxRecipe();
+
+        [Tooltip("1 = as written. 2 is an octave up, 0.5 an octave down.")]
+        [Range(0.25f, 4f)] public float pitch = 1f;
+        [Tooltip("1 = as written. Stretches the sound and its envelope.")]
+        [Range(0.25f, 4f)] public float length = 1f;
+
+        public int seed = 1;
+        [Tooltip("How many siblings to make. 3 or more for sounds heard many times a minute.")]
+        [Range(1, 6)] public int variants = 3;
+        public AudioBus bus = AudioBus.Sfx;
+        [Range(0f, 1f)] public float volume = 0.9f;
+
+        public BankSound() { }
+
+        public BankSound(string id, SfxPreset preset, int variants = 3, AudioBus bus = AudioBus.Sfx, float volume = 0.9f)
+        {
+            this.id = id;
+            this.preset = preset;
+            this.variants = variants;
+            this.bus = bus;
+            this.volume = volume;
+        }
+    }
+
+    [Serializable]
+    public class BankAmbience
+    {
+        public string id = "ambience";
+        public AmbienceKind kind = AmbienceKind.Wind;
+        [Range(8f, 30f)] public float seconds = 12f;
+        public int seed = 1;
+        [Range(0f, 1f)] public float volume = 0.35f;
+    }
+
+    [Serializable]
+    public class BankStinger
+    {
+        public string id = "win";
+        public StingerKind kind = StingerKind.Win;
+        [Range(33, 69)] public int rootMidi = 57;
+        public int seed = 1;
+    }
+
+    /// <summary>One clip the bank made, with what a check needs to know about it.</summary>
+    public struct BankClip
+    {
+        public string id;
+        public AudioClip clip;
+        public bool loop;
+        public string kind;
+
+        /// <summary>The length that was asked for, in seconds. 0 when the sound decides its own length.</summary>
+        public float seconds;
+    }
+
+    /// <summary>
+    /// Makes the game's sounds when the scene starts and hands them to the <see cref="AudioDirector"/>, so a game has
+    /// audio the moment its events exist, with nothing imported. It costs start-up time (reported in
+    /// <see cref="BuildMilliseconds"/>) — bake the sounds to .wav files with Tools › Game › Audio › Bake Procedural Audio
+    /// before shipping, wire the baked clips into the director and remove this component. A cue that already has
+    /// clips is left alone, so baked or the user's own sounds always win. Stingers are registered as cues on the
+    /// Music bus: play them with AudioDirector.PlayStinger(id).
+    /// </summary>
+    [DefaultExecutionOrder(-50)]
+    public class ProceduralAudioBank : MonoBehaviour
+    {
+        public List<BankSound> sounds = new List<BankSound>
+        {
+            new BankSound("jump", SfxPreset.Jump),
+            new BankSound("land", SfxPreset.Land),
+            new BankSound("pickup", SfxPreset.Pickup),
+            new BankSound("hit", SfxPreset.Hit),
+            new BankSound("hurt", SfxPreset.Hurt, 2),
+            new BankSound("fail", SfxPreset.Fail, 1),
+            new BankSound("ui-hover", SfxPreset.UiHover, 1, AudioBus.Ui, 0.5f),
+            new BankSound("ui-confirm", SfxPreset.UiConfirm, 1, AudioBus.Ui, 0.6f),
+            new BankSound("ui-cancel", SfxPreset.UiCancel, 1, AudioBus.Ui, 0.6f),
+        };
+
+        [Tooltip("Music loops, each registered as a music state under its recipe's name.")]
+        public List<MusicRecipe> music = new List<MusicRecipe>();
+
+        public List<BankStinger> stingers = new List<BankStinger>();
+        public List<BankAmbience> ambience = new List<BankAmbience>();
+
+        [Tooltip("How far the siblings of a sound differ, 0 to 1.")]
+        [Range(0f, 1f)] public float variation = 0.5f;
+
+        /// <summary>What this bank made, with the length each clip should have, for the audio check.</summary>
+        public readonly List<BankClip> Made = new List<BankClip>();
+
+        public float BuildMilliseconds { get; private set; }
+
+        AudioDirector director;
+
+        void Awake()
+        {
+            // AudioDirector runs its Awake first (execution order -100), so Instance is already set here; and this
+            // runs before the director's Start, so the music it starts with is registered in time. When the director
+            // lives on from an earlier scene it still holds what the first bank made, and this one makes nothing.
+            director = AudioDirector.Instance;
+            if (director == null)
+            {
+                Debug.LogWarning("ProceduralAudioBank: no AudioDirector in the scene, so nothing was made.");
+                return;
+            }
+            Build();
+        }
+
+        AudioClip Make(string id, string name, float[] samples, bool loop, string kind, float seconds)
+        {
+            var clip = Synth.ToClip(name, samples);
+            director.Adopt(clip); // the director frees it; a clip made in memory is not an asset
+            Made.Add(new BankClip { id = id, clip = clip, loop = loop, kind = kind, seconds = seconds });
+            return clip;
+        }
+
+        void Build()
+        {
+            var began = Time.realtimeSinceStartup;
+
+            foreach (var sound in sounds)
+            {
+                if (sound == null || string.IsNullOrEmpty(sound.id)) continue;
+                var existing = director.Find(sound.id);
+                if (existing != null && HasClips(existing)) continue;
+
+                var recipe = SfxPresets.Tuned(sound.custom ? sound.recipe : SfxPresets.Get(sound.preset), sound.pitch, sound.length);
+                var count = Mathf.Clamp(sound.variants, 1, 6);
+                var clips = new AudioClip[count];
+                for (var i = 0; i < count; i++)
+                {
+                    var name = count > 1 ? $"{sound.id}-{i + 1}" : sound.id;
+                    clips[i] = Make(sound.id, name, SfxPresets.RenderVariant(recipe, sound.seed, i, variation), false, "sfx", i == 0 ? recipe.seconds : 0f);
+                }
+                var cue = director.Register(sound.id, sound.bus, clips);
+                cue.volume = sound.volume;
+            }
+
+            foreach (var bed in ambience)
+            {
+                if (bed == null || string.IsNullOrEmpty(bed.id)) continue;
+                var existing = director.Find(bed.id);
+                if (existing != null && HasClips(existing)) continue;
+                var clip = Make(bed.id, bed.id, MusicSynth.RenderAmbience(bed.kind, bed.seconds, bed.seed), true, "ambience", bed.seconds);
+                var cue = director.Register(bed.id, AudioBus.Ambience, clip);
+                cue.loop = true;
+                cue.volume = bed.volume;
+                cue.pitchVariance = 0f;
+                cue.maxVoices = 1;
+                cue.priority = 32;
+            }
+
+            foreach (var recipe in music)
+            {
+                if (recipe == null || string.IsNullOrEmpty(recipe.name)) continue;
+                var existing = director.music.Find(m => m.id == recipe.name);
+                if (existing != null && existing.loop != null) continue;
+                var clip = Make(recipe.name, recipe.name, MusicSynth.RenderLoop(recipe), true, "music",
+                    recipe.bars * recipe.beatsPerBar * 60f / Mathf.Max(1f, recipe.bpm));
+                director.RegisterMusic(recipe.name, clip, recipe.bpm);
+            }
+
+            foreach (var stinger in stingers)
+            {
+                if (stinger == null || string.IsNullOrEmpty(stinger.id)) continue;
+                var existing = director.Find(stinger.id);
+                if (existing != null && HasClips(existing)) continue;
+                var clip = Make(stinger.id, stinger.id, MusicSynth.RenderStinger(stinger.kind, stinger.rootMidi, stinger.seed), false, "stinger", 0f);
+                var cue = director.Register(stinger.id, AudioBus.Music, clip);
+                cue.pitchVariance = 0f;
+                cue.maxVoices = 1;
+                cue.priority = 0;
+            }
+
+            BuildMilliseconds = (Time.realtimeSinceStartup - began) * 1000f;
+        }
+
+        static bool HasClips(AudioCue cue)
+        {
+            if (cue.clips == null) return false;
+            foreach (var clip in cue.clips)
+                if (clip != null)
+                    return true;
+            return false;
+        }
+    }
+}

@@ -1,0 +1,215 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Game.Audio
+{
+    // ─── the bake list: what to make (Assets/Audio/audio-bake-list.json) ─────────
+    // Names are written as words — "preset": "Jump", "bus": "Ui", "scale": "Minor" — and read without regard to case.
+
+    [Serializable]
+    public class BakeSound
+    {
+        public string id = "";
+        public string preset = "Jump";
+
+        /// <summary>Use <see cref="recipe"/> (and <see cref="wave"/>) instead of the preset.</summary>
+        public bool custom;
+        public string wave = "";
+        public SfxRecipe recipe = new SfxRecipe();
+
+        public float pitch = 1f;
+        public float length = 1f;
+        public int seed = 1;
+        public int variants = 3;
+        public string bus = "Sfx";
+        public float volume = 0.9f;
+    }
+
+    [Serializable]
+    public class BakeMusic
+    {
+        public string id = "";
+        public float bpm = 120f;
+        public int bars = 16;
+        public int beatsPerBar = 4;
+        public int rootMidi = 45;
+        public string scale = "Minor";
+        public int[] progression = { 0, 5, 3, 4 };
+        public float energy = 0.7f;
+        public bool drums = true;
+        public bool bass = true;
+        public bool pad = true;
+        public bool arp = true;
+        public float swing;
+        public int seed = 1;
+        public float volume = 0.7f;
+
+        public MusicRecipe ToRecipe()
+        {
+            return new MusicRecipe
+            {
+                name = id,
+                bpm = Mathf.Clamp(bpm, 50f, 200f),
+                bars = Mathf.Clamp(bars, 1, 32),
+                beatsPerBar = Mathf.Clamp(beatsPerBar, 2, 7),
+                rootMidi = Mathf.Clamp(rootMidi, 28, 60),
+                scale = AudioNames.Parse(scale, MusicScale.Minor),
+                progression = progression != null && progression.Length > 0 ? progression : new[] { 0 },
+                energy = Mathf.Clamp01(energy),
+                drums = drums,
+                bass = bass,
+                pad = pad,
+                arp = arp,
+                swing = Mathf.Clamp(swing, 0f, 0.3f),
+                seed = seed,
+                volume = Mathf.Clamp(volume, 0.05f, 1f),
+            };
+        }
+    }
+
+    [Serializable]
+    public class BakeStinger
+    {
+        public string id = "";
+        public string kind = "Win";
+        public int rootMidi = 57;
+        public int seed = 1;
+    }
+
+    [Serializable]
+    public class BakeAmbience
+    {
+        public string id = "";
+        public string kind = "Wind";
+        public float seconds = 12f;
+        public int seed = 1;
+        public float volume = 0.35f;
+    }
+
+    [Serializable]
+    public class AudioBakeList
+    {
+        public int sampleRate = 44100;
+        public float variation = 0.5f;
+
+        /// <summary>Where the user's own audio lives; Apply Import Settings works on these folders.</summary>
+        public string[] importFolders = { "Assets/Audio" };
+
+        public List<BakeSound> sounds = new List<BakeSound>();
+        public List<BakeMusic> music = new List<BakeMusic>();
+        public List<BakeStinger> stingers = new List<BakeStinger>();
+        public List<BakeAmbience> ambience = new List<BakeAmbience>();
+
+        /// <summary>What is baked when the project has no list yet: the sounds almost every game has.</summary>
+        public static AudioBakeList Default()
+        {
+            var list = new AudioBakeList();
+            foreach (var preset in new[] { SfxPreset.Jump, SfxPreset.Land, SfxPreset.Pickup, SfxPreset.Hit, SfxPreset.Hurt, SfxPreset.Fail })
+                list.sounds.Add(new BakeSound { id = SfxPresets.Get(preset).name, preset = preset.ToString() });
+            foreach (var preset in new[] { SfxPreset.UiHover, SfxPreset.UiConfirm, SfxPreset.UiCancel })
+                list.sounds.Add(new BakeSound { id = SfxPresets.Get(preset).name, preset = preset.ToString(), variants = 1, bus = "Ui", volume = 0.6f });
+            return list;
+        }
+    }
+
+    // ─── the manifest: what was made (Assets/Audio/audio-manifest.json) ──────────
+
+    [Serializable]
+    public class ManifestClip
+    {
+        public string id = "";
+        public string kind = "";   // sfx, ambience, music, stinger
+        public string path = "";
+        public string bus = "Sfx";
+        public bool loop;
+        public float seconds;
+        public float peak;
+        public float rms;
+        public float volume = 1f;
+        public float bpm;
+        public int seed;
+        public string source = ""; // the preset or recipe it came from
+    }
+
+    [Serializable]
+    public class AudioManifest
+    {
+        public int version = 1;
+        public int sampleRate = 44100;
+        public List<ManifestClip> clips = new List<ManifestClip>();
+    }
+
+    public static class AudioNames
+    {
+        /// <summary>"jump", "Jump" and "JUMP" all read as the same name; anything unknown reads as the fallback.</summary>
+        public static T Parse<T>(string text, T fallback) where T : struct
+        {
+            return !string.IsNullOrEmpty(text) && Enum.TryParse(text.Trim().Replace("-", "").Replace(" ", ""), true, out T value) &&
+                   Enum.IsDefined(typeof(T), value)
+                ? value
+                : fallback;
+        }
+
+        public static bool Known<T>(string text) where T : struct
+        {
+            return !string.IsNullOrEmpty(text) && Enum.TryParse(text.Trim().Replace("-", "").Replace(" ", ""), true, out T value) &&
+                   Enum.IsDefined(typeof(T), value);
+        }
+    }
+
+    // ─── measuring a loop ────────────────────────────────────────────────────────
+
+    /// <summary>What decides whether a clip can loop without being noticed.</summary>
+    public struct LoopStats
+    {
+        /// <summary>The step from the last sample back to the first.</summary>
+        public float seamStep;
+        /// <summary>The largest step between neighbouring samples anywhere inside the clip.</summary>
+        public float largestStep;
+        public float headRms;
+        public float tailRms;
+        public float wholeRms;
+
+        /// <summary>The seam jumps further than the sound ever does by itself: a click on every repeat.</summary>
+        public bool Clicks => seamStep > largestStep * 1.25f + 0.01f;
+
+        /// <summary>One end is far quieter than the clip: a fade or a gap, heard as a pulse on every repeat.</summary>
+        public bool Fades => wholeRms > 0f && (headRms < wholeRms * 0.05f || tailRms < wholeRms * 0.05f);
+    }
+
+    public static class AudioMeasure
+    {
+        /// <summary>Measures the seam of interleaved samples; head and tail are the first and last quarter second.</summary>
+        public static LoopStats Loop(float[] data, int channels = 1, int sampleRate = Synth.SampleRate)
+        {
+            var stats = new LoopStats();
+            channels = Mathf.Max(1, channels);
+            if (data == null || data.Length < channels * 4) return stats;
+            var frames = data.Length / channels;
+
+            for (var c = 0; c < channels; c++)
+                stats.seamStep = Mathf.Max(stats.seamStep, Mathf.Abs(data[c] - data[(frames - 1) * channels + c]));
+
+            double squares = 0;
+            for (var i = 0; i < frames * channels; i++)
+            {
+                squares += data[i] * data[i];
+                if (i >= channels) stats.largestStep = Mathf.Max(stats.largestStep, Mathf.Abs(data[i] - data[i - channels]));
+            }
+            stats.wholeRms = (float)Math.Sqrt(squares / (frames * channels));
+
+            var window = Mathf.Min(frames / 2, sampleRate / 4) * channels;
+            double head = 0, tail = 0;
+            for (var i = 0; i < window; i++)
+            {
+                head += data[i] * data[i];
+                var t = data[frames * channels - 1 - i];
+                tail += t * t;
+            }
+            stats.headRms = (float)Math.Sqrt(head / Math.Max(1, window));
+            stats.tailRms = (float)Math.Sqrt(tail / Math.Max(1, window));
+            return stats;
+        }
+    }
+}

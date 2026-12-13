@@ -1,0 +1,181 @@
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Game.Rendering
+{
+    /// <summary>What a model costs, for the report after a graphics pass.</summary>
+    public struct ModelDiagnostics
+    {
+        public int Renderers;
+        public int UniqueMeshes;
+        public int UniqueMaterials;
+        public int Triangles;
+        public int Vertices;
+
+        public override string ToString() =>
+            $"{Renderers} renderers, {UniqueMeshes} meshes, {UniqueMaterials} materials, {Triangles} triangles, {Vertices} vertices";
+    }
+
+    /// <summary>What every model factory returns: the model, and the things gameplay and the report need from it.</summary>
+    public sealed class ModelBuild
+    {
+        public GameObject Root;
+
+        /// <summary>The gameplay footprint, apart from the detailed visual meshes.</summary>
+        public Collider Collision;
+
+        public LODGroup Lod;
+        public Bounds Bounds;
+        public ModelDiagnostics Diagnostics;
+    }
+
+    /// <summary>
+    /// The pieces a model factory is made of. A factory is a static method that builds a named hierarchy from
+    /// <see cref="ProcMesh"/> shapes and a <see cref="MaterialKit"/> and returns a <see cref="ModelBuild"/>:
+    /// name the children gameplay will touch (cockpitGlass, leftEngine, hazardTeeth, pickupCore, collisionProxy),
+    /// group limbs under named joints so they can animate, and keep collision as its own simple proxy.
+    /// </summary>
+    public static class ModelKit
+    {
+        public static GameObject Root(string name, Transform parent = null)
+        {
+            var root = new GameObject(name);
+            if (parent != null) root.transform.SetParent(parent, false);
+            return root;
+        }
+
+        /// <summary>An empty pivot: a joint for a limb, a hinge, a turret base. Children rotate around it.</summary>
+        public static Transform Joint(Transform parent, string name, Vector3 localPosition)
+        {
+            var joint = new GameObject(name).transform;
+            joint.SetParent(parent, false);
+            joint.localPosition = localPosition;
+            return joint;
+        }
+
+        /// <summary>An empty marker effects attach to: a trail, a muzzle, a shield centre, a pickup burst.</summary>
+        public static Transform Socket(Transform parent, string name, Vector3 localPosition, Quaternion? localRotation = null)
+        {
+            var socket = Joint(parent, name, localPosition);
+            socket.localRotation = localRotation ?? Quaternion.identity;
+            return socket;
+        }
+
+        /// <summary>A named mesh with a material. Reuse the same Mesh object for repeated parts so they batch.</summary>
+        public static GameObject Part(Transform parent, string name, Mesh mesh, Material material, Vector3 localPosition = default,
+            Quaternion? localRotation = null, Vector3? localScale = null, bool castShadows = true)
+        {
+            var part = new GameObject(name);
+            part.transform.SetParent(parent, false);
+            part.transform.localPosition = localPosition;
+            part.transform.localRotation = localRotation ?? Quaternion.identity;
+            part.transform.localScale = localScale ?? Vector3.one;
+            part.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var renderer = part.AddComponent<MeshRenderer>();
+            renderer.sharedMaterial = material;
+            renderer.shadowCastingMode = castShadows ? UnityEngine.Rendering.ShadowCastingMode.On : UnityEngine.Rendering.ShadowCastingMode.Off;
+            return part;
+        }
+
+        static GameObject ProxyObject(GameObject root)
+        {
+            var existing = root.transform.Find("collisionProxy");
+            if (existing != null) return existing.gameObject;
+            var proxy = new GameObject("collisionProxy");
+            proxy.transform.SetParent(root.transform, false);
+            return proxy;
+        }
+
+        /// <summary>direction: 0 = along X, 1 = along Y, 2 = along Z.</summary>
+        public static CapsuleCollider CapsuleProxy(GameObject root, float radius, float height, Vector3 center, int direction = 1)
+        {
+            var collider = ProxyObject(root).AddComponent<CapsuleCollider>();
+            collider.radius = radius;
+            collider.height = height;
+            collider.center = center;
+            collider.direction = direction;
+            return collider;
+        }
+
+        public static BoxCollider BoxProxy(GameObject root, Vector3 size, Vector3 center)
+        {
+            var collider = ProxyObject(root).AddComponent<BoxCollider>();
+            collider.size = size;
+            collider.center = center;
+            return collider;
+        }
+
+        public static SphereCollider SphereProxy(GameObject root, float radius, Vector3 center)
+        {
+            var collider = ProxyObject(root).AddComponent<SphereCollider>();
+            collider.radius = radius;
+            collider.center = center;
+            return collider;
+        }
+
+        /// <summary>
+        /// Levels of detail, nearest first. heights are the share of the screen's height below which the next level
+        /// takes over (0.5, 0.2, 0.05): leave gaps between them and cross-fade, so the change is not a pop.
+        /// The last height is where the model is culled.
+        /// </summary>
+        public static LODGroup Lod(GameObject root, IList<GameObject> levels, IList<float> heights)
+        {
+            var group = root.GetComponent<LODGroup>();
+            if (group == null) group = root.AddComponent<LODGroup>();
+            var lods = new LOD[levels.Count];
+            for (var i = 0; i < levels.Count; i++)
+            {
+                var height = i < heights.Count ? heights[i] : Mathf.Max(0.01f, 0.5f / (i + 1) / (i + 1));
+                lods[i] = new LOD(height, levels[i].GetComponentsInChildren<Renderer>());
+            }
+            group.SetLODs(lods);
+            group.fadeMode = LODFadeMode.CrossFade;
+            group.animateCrossFading = true;
+            group.RecalculateBounds();
+            return group;
+        }
+
+        public static Bounds RendererBounds(GameObject root)
+        {
+            var renderers = root.GetComponentsInChildren<Renderer>();
+            if (renderers.Length == 0) return new Bounds(root.transform.position, Vector3.zero);
+            var bounds = renderers[0].bounds;
+            for (var i = 1; i < renderers.Length; i++) bounds.Encapsulate(renderers[i].bounds);
+            return bounds;
+        }
+
+        public static ModelDiagnostics Diagnose(GameObject root)
+        {
+            var meshes = new HashSet<Mesh>();
+            var materials = new HashSet<Material>();
+            var diagnostics = new ModelDiagnostics();
+            foreach (var renderer in root.GetComponentsInChildren<Renderer>(true))
+            {
+                diagnostics.Renderers++;
+                foreach (var material in renderer.sharedMaterials)
+                    if (material != null) materials.Add(material);
+                Mesh mesh = null;
+                if (renderer is SkinnedMeshRenderer skinned) mesh = skinned.sharedMesh;
+                else if (renderer.TryGetComponent<MeshFilter>(out var filter)) mesh = filter.sharedMesh;
+                if (mesh == null) continue;
+                meshes.Add(mesh);
+                diagnostics.Vertices += mesh.vertexCount;
+                for (var s = 0; s < mesh.subMeshCount; s++) diagnostics.Triangles += (int)(mesh.GetIndexCount(s) / 3);
+            }
+            diagnostics.UniqueMeshes = meshes.Count;
+            diagnostics.UniqueMaterials = materials.Count;
+            return diagnostics;
+        }
+
+        /// <summary>Call last in a factory: measures the model and fills in the result.</summary>
+        public static ModelBuild Finish(GameObject root, Collider collision = null, LODGroup lod = null) =>
+            new ModelBuild
+            {
+                Root = root,
+                Collision = collision,
+                Lod = lod,
+                Bounds = RendererBounds(root),
+                Diagnostics = Diagnose(root),
+            };
+    }
+}

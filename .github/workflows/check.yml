@@ -1,0 +1,17 @@
+name: Check skills
+
+# Every skill must pass the same checks the Zetta server applies when it reads this repository. A skill that fails
+# them is left out of the catalog, so catch it here first.
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm run check

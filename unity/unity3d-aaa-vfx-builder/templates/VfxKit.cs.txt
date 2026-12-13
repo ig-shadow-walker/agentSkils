@@ -1,0 +1,311 @@
+using System;
+using System.Reflection;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace Game.Vfx
+{
+    /// <summary>How much the machine can afford. Effects and shaders read it; nothing is rewritten per tier.</summary>
+    public enum VfxTier
+    {
+        /// <summary>Desktop: depth-softened edges and contact rims, the full screen pass, up to three effect lights.</summary>
+        High,
+
+        /// <summary>Mobile: no depth sampling, shockwave and colour wash only, at most one effect light.</summary>
+        Mobile,
+
+        /// <summary>Low end: no depth sampling, no screen pass, no effect lights.</summary>
+        Low,
+    }
+
+    /// <summary>
+    /// An effect's colours: a dark backing that keeps the shape readable on bright ground, a saturated body, a bright
+    /// inner band and a hot core that goes over white (HDR) so only it blooms. Never one colour of glow.
+    /// </summary>
+    [Serializable]
+    public struct VfxPalette
+    {
+        public Color dark;
+        public Color mid;
+        public Color inner;
+        public Color hot;
+
+        public VfxPalette(Color dark, Color mid, Color inner, Color hot)
+        {
+            this.dark = dark;
+            this.mid = mid;
+            this.inner = inner;
+            this.hot = hot;
+        }
+
+        static Color Hex(uint rgb) => new Color(((rgb >> 16) & 255) / 255f, ((rgb >> 8) & 255) / 255f, (rgb & 255) / 255f, 1f);
+
+        public static VfxPalette Teal => new VfxPalette(Hex(0x064a5e), Hex(0x16c892), Hex(0xd8ea54), Hex(0xf6ffe4));
+        public static VfxPalette Ember => new VfxPalette(Hex(0x3a0d08), Hex(0xe2541c), Hex(0xffc247), Hex(0xfff3d6));
+        public static VfxPalette Void => new VfxPalette(Hex(0x12082e), Hex(0x7a3cf0), Hex(0xe58cff), Hex(0xf7ecff));
+        public static VfxPalette Frost => new VfxPalette(Hex(0x0a2a4a), Hex(0x3aa8f0), Hex(0xb8ecff), Hex(0xf2fbff));
+    }
+
+    /// <summary>
+    /// The shared part of every effect, once per scene: the kit's shaders (referenced here so a build includes them),
+    /// the quality tier, the reduced-motion switch, and the four shared textures warmed while the scene loads.
+    /// Tools › Game › VFX › Set Up Scene Kit creates it and fills the shader slots.
+    /// </summary>
+    [DefaultExecutionOrder(-500)]
+    [DisallowMultipleComponent]
+    public sealed class VfxKit : MonoBehaviour
+    {
+        public const string GroundVortexShader = "Game/VFX/Ground Vortex";
+        public const string EnergyRibbonShader = "Game/VFX/Energy Ribbon";
+        public const string EnergyDomeShader = "Game/VFX/Energy Dome";
+        public const string SoftSmokeShader = "Game/VFX/Soft Smoke";
+        public const string SdfSigilShader = "Game/VFX/SDF Sigil";
+        public const string GlintShader = "Game/VFX/Glint";
+
+        static readonly int HasDepthId = Shader.PropertyToID("_VfxHasDepth");
+
+        public static VfxKit Instance { get; private set; }
+
+        [Header("Shaders — filled by Tools › Game › VFX › Set Up Scene Kit")]
+        public Shader groundVortex;
+        public Shader energyRibbon;
+        public Shader energyDome;
+        public Shader softSmoke;
+        public Shader sdfSigil;
+        public Shader glint;
+
+        [Header("Quality")]
+        public VfxTier tier = VfxTier.High;
+
+        [Tooltip("Soften effects where they meet the scene and paint contact rims. Needs the camera depth texture; off below the High tier.")]
+        public bool depthFade = true;
+
+        [Tooltip("No impact frames, chromatic fringe or strobing. Shapes, telegraphs and colour stay.")]
+        public bool reducedMotion;
+
+        /// <summary>The tier in force: the scene kit's, or High when there is none.</summary>
+        public static VfxTier Tier => Instance != null ? Instance.tier : VfxTier.High;
+
+        public static bool ReducedMotion => Instance != null && Instance.reducedMotion;
+
+        /// <summary>Effect lights this tier allows at once.</summary>
+        public static int LightBudget => Tier == VfxTier.High ? 3 : Tier == VfxTier.Mobile ? 1 : 0;
+
+        /// <summary>Extra draw calls all effects together may add at the busiest moment.</summary>
+        public static int DrawCallBudget => Tier == VfxTier.High ? 45 : 20;
+
+        /// <summary>Whether shaders are sampling the scene's depth right now.</summary>
+        public bool DepthActive => depthFade && tier == VfxTier.High && PipelineHasDepthTexture();
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics()
+        {
+            Instance = null;
+            Shader.SetGlobalFloat(HasDepthId, 0f);
+        }
+
+        void Awake()
+        {
+            if (Instance != null && Instance != this)
+            {
+                Debug.LogWarning("Two VfxKit components are in the scene; the second one is ignored.", this);
+                return;
+            }
+            Instance = this;
+            VfxTextures.Mobile = tier != VfxTier.High;
+            VfxTextures.Warm();
+            Apply();
+        }
+
+        void OnEnable()
+        {
+            if (Instance == this) Apply();
+        }
+
+        void OnDestroy()
+        {
+            if (Instance != this) return;
+            Instance = null;
+            Shader.SetGlobalFloat(HasDepthId, 0f);
+        }
+
+        /// <summary>Pushes the tier to the shaders. Call it after changing <see cref="tier"/> or <see cref="depthFade"/> at runtime.</summary>
+        public void Apply()
+        {
+            Shader.SetGlobalFloat(HasDepthId, DepthActive ? 1f : 0f);
+        }
+
+        /// <summary>
+        /// True when the active render pipeline makes a camera depth texture. Read by name, so this file compiles
+        /// with or without the Universal Render Pipeline package.
+        /// </summary>
+        public static bool PipelineHasDepthTexture()
+        {
+            var pipeline = GraphicsSettings.currentRenderPipeline;
+            if (pipeline == null)
+            {
+                var camera = Camera.main;
+                return camera != null && (camera.depthTextureMode & DepthTextureMode.Depth) != 0;
+            }
+            var property = pipeline.GetType().GetProperty("supportsCameraDepthTexture", BindingFlags.Public | BindingFlags.Instance);
+            return property != null && property.PropertyType == typeof(bool) && (bool)property.GetValue(pipeline);
+        }
+    }
+
+    /// <summary>
+    /// Makes the kit's materials. Each effect owns its materials — it animates their time, opacity and dissolve —
+    /// so make them once when the effect is created and destroy them with it. Never make one in an update.
+    /// </summary>
+    public static class VfxMaterials
+    {
+        public static readonly int NoiseTex = Shader.PropertyToID("_NoiseTex");
+        public static readonly int FlowTex = Shader.PropertyToID("_FlowTex");
+        public static readonly int MainTex = Shader.PropertyToID("_MainTex");
+        public static readonly int VfxTime = Shader.PropertyToID("_VfxTime");
+        public static readonly int Opacity = Shader.PropertyToID("_Opacity");
+        public static readonly int Dissolve = Shader.PropertyToID("_Dissolve");
+        public static readonly int HdrBoost = Shader.PropertyToID("_HdrBoost");
+        public static readonly int Intensity = Shader.PropertyToID("_Intensity");
+        public static readonly int SrcBlend = Shader.PropertyToID("_SrcBlend");
+        public static readonly int DstBlend = Shader.PropertyToID("_DstBlend");
+        public static readonly int UseFlow = Shader.PropertyToID("_UseFlow");
+        public static readonly int ColorOuter = Shader.PropertyToID("_ColorOuter");
+        public static readonly int ColorMid = Shader.PropertyToID("_ColorMid");
+        public static readonly int ColorInner = Shader.PropertyToID("_ColorInner");
+        public static readonly int ColorHot = Shader.PropertyToID("_ColorHot");
+        public static readonly int ColorBase = Shader.PropertyToID("_ColorBase");
+        public static readonly int ColorRim = Shader.PropertyToID("_ColorRim");
+        public static readonly int ColorShadow = Shader.PropertyToID("_ColorShadow");
+        public static readonly int ColorLit = Shader.PropertyToID("_ColorLit");
+        public static readonly int CoreColor = Shader.PropertyToID("_CoreColor");
+        public static readonly int PrimaryColor = Shader.PropertyToID("_PrimaryColor");
+        public static readonly int SecondaryColor = Shader.PropertyToID("_SecondaryColor");
+        public static readonly int Style = Shader.PropertyToID("_Style");
+        public static readonly int SpinDir = Shader.PropertyToID("_SpinDir");
+        public static readonly int ScrollSpeed = Shader.PropertyToID("_ScrollSpeed");
+        static readonly int BaseColor = Shader.PropertyToID("_BaseColor");
+        static readonly int LegacyColor = Shader.PropertyToID("_Color");
+        static readonly int Smoothness = Shader.PropertyToID("_Smoothness");
+        static readonly int Glossiness = Shader.PropertyToID("_Glossiness");
+
+        static Material Make(Shader assigned, string shaderName, string name)
+        {
+            var shader = assigned != null ? assigned : Shader.Find(shaderName);
+            if (shader == null)
+            {
+                Debug.LogError($"The VFX shader \"{shaderName}\" is not in the project (or not in the build: reference it from the VfxKit component). The effect layer \"{name}\" will draw in the error colour.");
+                shader = Shader.Find("Hidden/InternalErrorShader");
+            }
+            return new Material(shader) { name = name, hideFlags = HideFlags.DontSave };
+        }
+
+        static void Blend(Material material, bool additive)
+        {
+            material.SetFloat(SrcBlend, (float)BlendMode.SrcAlpha);
+            material.SetFloat(DstBlend, (float)(additive ? BlendMode.One : BlendMode.OneMinusSrcAlpha));
+        }
+
+        /// <summary>
+        /// A swirling ground disc — telegraph, vortex, shockwave ring, scorch — for <see cref="VfxGeometry.PolarRing"/>.
+        /// The curl flowmap carries the noise with no loop pop; raise _Dissolve to erode it behind a hot edge.
+        /// </summary>
+        public static Material GroundVortex(VfxPalette palette, bool additive = false, float hdrBoost = 1.25f)
+        {
+            var kit = VfxKit.Instance;
+            var m = Make(kit != null ? kit.groundVortex : null, VfxKit.GroundVortexShader, "VFX Ground Vortex");
+            m.SetTexture(NoiseTex, VfxTextures.Noise);
+            m.SetTexture(FlowTex, VfxTextures.Flowmap);
+            m.SetFloat(UseFlow, 1f);
+            m.SetColor(ColorOuter, palette.dark);
+            m.SetColor(ColorMid, palette.mid);
+            m.SetColor(ColorInner, palette.inner);
+            m.SetColor(ColorHot, palette.hot);
+            m.SetFloat(HdrBoost, hdrBoost);
+            Blend(m, additive);
+            return m;
+        }
+
+        /// <summary>
+        /// A calligraphic energy ribbon: slashes, beams, helices, weapon trails, lightning. For any mesh whose U runs
+        /// along its length and V across its width.
+        /// </summary>
+        public static Material EnergyRibbon(VfxPalette palette, bool additive = true, float scrollSpeed = 2.4f, float hdrBoost = 1.45f)
+        {
+            var kit = VfxKit.Instance;
+            var m = Make(kit != null ? kit.energyRibbon : null, VfxKit.EnergyRibbonShader, "VFX Energy Ribbon");
+            m.SetTexture(NoiseTex, VfxTextures.Noise);
+            m.SetColor(ColorOuter, palette.dark);
+            m.SetColor(ColorMid, palette.mid);
+            m.SetColor(ColorHot, palette.hot);
+            m.SetFloat(ScrollSpeed, scrollSpeed);
+            m.SetFloat(HdrBoost, hdrBoost);
+            Blend(m, additive);
+            return m;
+        }
+
+        /// <summary>A translucent shield or dome with a Fresnel rim and a glowing seam where it meets the scene.</summary>
+        public static Material EnergyDome(VfxPalette palette, float hdrBoost = 1.5f)
+        {
+            var kit = VfxKit.Instance;
+            var m = Make(kit != null ? kit.energyDome : null, VfxKit.EnergyDomeShader, "VFX Energy Dome");
+            m.SetTexture(NoiseTex, VfxTextures.Noise);
+            m.SetColor(ColorBase, palette.dark);
+            m.SetColor(ColorRim, palette.mid);
+            m.SetColor(ColorHot, palette.hot);
+            m.SetFloat(HdrBoost, hdrBoost);
+            return m;
+        }
+
+        /// <summary>Painterly smoke that fades where it meets floors and walls, for a <see cref="VfxQuadBatch"/>.</summary>
+        public static Material SoftSmoke(Color shadow, Color lit)
+        {
+            var kit = VfxKit.Instance;
+            var m = Make(kit != null ? kit.softSmoke : null, VfxKit.SoftSmokeShader, "VFX Soft Smoke");
+            m.SetTexture(MainTex, VfxTextures.SmokePuff);
+            m.SetColor(ColorShadow, shadow);
+            m.SetColor(ColorLit, lit);
+            return m;
+        }
+
+        /// <summary>
+        /// A sigil or reticle drawn from distance functions on one quad, no texture. Styles: 0 hex accelerator,
+        /// 1 clockwork dial, 2 arcane star, 3 waveform ring, 4 void corona, 5 right-angled cyber reticle.
+        /// </summary>
+        public static Material SdfSigil(int style, VfxPalette palette, float spinDirection = 1f)
+        {
+            var kit = VfxKit.Instance;
+            var m = Make(kit != null ? kit.sdfSigil : null, VfxKit.SdfSigilShader, "VFX SDF Sigil");
+            m.SetFloat(Style, Mathf.Clamp(style, 0, 5));
+            m.SetFloat(SpinDir, spinDirection);
+            m.SetColor(CoreColor, palette.hot);
+            m.SetColor(PrimaryColor, palette.mid);
+            m.SetColor(SecondaryColor, palette.inner);
+            return m;
+        }
+
+        /// <summary>Additive star glints for a <see cref="VfxQuadBatch"/>: sparks, embers, motes. The vertex colour tints each one.</summary>
+        public static Material Glint(float hdrBoost = 1.6f)
+        {
+            var kit = VfxKit.Instance;
+            var m = Make(kit != null ? kit.glint : null, VfxKit.GlintShader, "VFX Glint");
+            m.SetTexture(MainTex, VfxTextures.StarGlint);
+            m.SetFloat(HdrBoost, hdrBoost);
+            Blend(m, true);
+            return m;
+        }
+
+        /// <summary>A plain lit material in the project's own pipeline, for debris, shards and sculpted pieces.</summary>
+        public static Material Lit(Color color, float smoothness = 0.25f)
+        {
+            var pipeline = GraphicsSettings.currentRenderPipeline;
+            var shader = pipeline != null ? pipeline.defaultShader : null;
+            if (shader == null) shader = Shader.Find("Standard");
+            var m = new Material(shader) { name = "VFX Lit", hideFlags = HideFlags.DontSave };
+            if (m.HasProperty(BaseColor)) m.SetColor(BaseColor, color);
+            if (m.HasProperty(LegacyColor)) m.SetColor(LegacyColor, color);
+            if (m.HasProperty(Smoothness)) m.SetFloat(Smoothness, smoothness);
+            if (m.HasProperty(Glossiness)) m.SetFloat(Glossiness, smoothness);
+            return m;
+        }
+    }
+}

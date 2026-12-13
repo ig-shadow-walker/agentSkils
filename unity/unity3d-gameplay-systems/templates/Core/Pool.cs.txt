@@ -1,0 +1,98 @@
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Game.Core
+{
+    /// <summary>Called on a pooled object's components when it is taken out and put back, instead of Awake and OnDestroy.</summary>
+    public interface IPoolable
+    {
+        void OnSpawned();
+        void OnDespawned();
+    }
+
+    /// <summary>
+    /// Reuses instances of prefabs that come and go often — bullets, enemies, effects, floating numbers — so play
+    /// never stalls on Instantiate, Destroy or the garbage collector.
+    /// Pool.Spawn(prefab, position, rotation) instead of Instantiate; Pool.Despawn(instance) instead of Destroy.
+    /// </summary>
+    public static class Pool
+    {
+        static readonly Dictionary<GameObject, Stack<GameObject>> Free = new Dictionary<GameObject, Stack<GameObject>>();
+        static readonly Dictionary<GameObject, GameObject> PrefabOf = new Dictionary<GameObject, GameObject>();
+        static readonly List<IPoolable> Scratch = new List<IPoolable>();
+        static Transform root;
+
+        static Transform Root
+        {
+            get
+            {
+                if (root == null) root = new GameObject("Pool").transform;
+                return root;
+            }
+        }
+
+        /// <summary>Makes <paramref name="count"/> instances up front (at load, not in the middle of a fight).</summary>
+        public static void Prewarm(GameObject prefab, int count)
+        {
+            var stack = StackOf(prefab);
+            for (var i = stack.Count; i < count; i++)
+            {
+                var instance = Object.Instantiate(prefab, Root);
+                instance.SetActive(false);
+                PrefabOf[instance] = prefab;
+                stack.Push(instance);
+            }
+        }
+
+        public static GameObject Spawn(GameObject prefab, Vector3 position, Quaternion rotation)
+        {
+            var stack = StackOf(prefab);
+            GameObject instance = null;
+            while (stack.Count > 0 && instance == null) instance = stack.Pop(); // skip ones destroyed with a scene
+            if (instance == null)
+            {
+                instance = Object.Instantiate(prefab, position, rotation, Root);
+                PrefabOf[instance] = prefab;
+            }
+            else
+            {
+                instance.transform.SetPositionAndRotation(position, rotation);
+                instance.SetActive(true);
+            }
+            instance.GetComponentsInChildren(Scratch);
+            for (var i = 0; i < Scratch.Count; i++) Scratch[i].OnSpawned();
+            Scratch.Clear();
+            return instance;
+        }
+
+        public static void Despawn(GameObject instance)
+        {
+            if (instance == null || !instance.activeSelf) return;
+            if (!PrefabOf.TryGetValue(instance, out var prefab))
+            {
+                Object.Destroy(instance); // not from the pool
+                return;
+            }
+            instance.GetComponentsInChildren(Scratch);
+            for (var i = 0; i < Scratch.Count; i++) Scratch[i].OnDespawned();
+            Scratch.Clear();
+            instance.SetActive(false);
+            StackOf(prefab).Push(instance);
+        }
+
+        static Stack<GameObject> StackOf(GameObject prefab)
+        {
+            if (!Free.TryGetValue(prefab, out var stack)) Free[prefab] = stack = new Stack<GameObject>();
+            return stack;
+        }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics()
+        {
+            Free.Clear();
+            PrefabOf.Clear();
+            Scratch.Clear();
+            root = null;
+        }
+    }
+}

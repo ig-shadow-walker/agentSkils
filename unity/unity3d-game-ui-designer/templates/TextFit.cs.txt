@@ -1,0 +1,183 @@
+// Uncomment to use TextMeshPro for every label (the same line is at the top of each UI script that has labels).
+// #define GAME_UI_TMP
+
+using UnityEngine;
+using UnityEngine.UI;
+#if GAME_UI_TMP
+using Label = TMPro.TMP_Text;
+#else
+using Label = UnityEngine.UI.Text;
+#endif
+
+namespace Game.UI
+{
+    /// <summary>
+    /// Keeps a label inside its box whatever it is given: the text shrinks down to a smallest size, and what still
+    /// does not fit ends in "…". The box never changes size, so nothing beside it moves when a value grows.
+    /// Put it on any label whose text comes from the game or from translation; give numbers a fixed-width box and
+    /// right-align them instead.
+    /// </summary>
+    [DisallowMultipleComponent]
+    public class TextFit : MonoBehaviour
+    {
+        [Tooltip("The smallest size the text may shrink to before it is cut with an ellipsis.")]
+        public int minSize = 18;
+
+        [Tooltip("The largest size. 0 = the size the label has now.")]
+        public int maxSize;
+
+        [Tooltip("One line (shrink, then ellipsis). Off = let it wrap and shrink inside the box.")]
+        public bool singleLine = true;
+
+        Label label;
+        string full;
+        string shown;
+        float fittedWidth = -1f;
+        int authoredSize;
+
+        void OnEnable()
+        {
+            label = GetComponent<Label>();
+            if (label == null)
+            {
+                enabled = false;
+                return;
+            }
+            authoredSize = Mathf.RoundToInt(label.fontSize);
+            full = label.text;
+            Fit();
+        }
+
+        /// <summary>Sets the text and fits it at once. Setting the label's own text works too; it is fitted that frame.</summary>
+        public void SetText(string text)
+        {
+            full = text ?? "";
+            Fit();
+        }
+
+        void LateUpdate()
+        {
+            var current = label.text;
+            if (!ReferenceEquals(current, shown) && current != shown)
+            {
+                full = current;
+                Fit();
+            }
+            else if (!Mathf.Approximately(label.rectTransform.rect.width, fittedWidth))
+                Fit();
+        }
+
+        void Fit()
+        {
+            if (label == null) return;
+            var max = maxSize > 0 ? maxSize : authoredSize;
+            var min = Mathf.Min(minSize, max);
+            fittedWidth = label.rectTransform.rect.width;
+#if GAME_UI_TMP
+            // TextMeshPro fits text itself.
+            label.enableAutoSizing = true;
+            label.fontSizeMin = min;
+            label.fontSizeMax = max;
+            label.overflowMode = TMPro.TextOverflowModes.Ellipsis;
+            label.text = full;
+            shown = label.text;
+#else
+            if (!singleLine)
+            {
+                // Unity's best fit shrinks wrapped text until every line is inside the box.
+                label.horizontalOverflow = HorizontalWrapMode.Wrap;
+                label.verticalOverflow = VerticalWrapMode.Truncate;
+                label.resizeTextForBestFit = true;
+                label.resizeTextMinSize = min;
+                label.resizeTextMaxSize = max;
+                label.text = full;
+                shown = label.text;
+                return;
+            }
+
+            label.resizeTextForBestFit = false;
+            label.horizontalOverflow = HorizontalWrapMode.Overflow;
+            label.text = full;
+            label.fontSize = max;
+            var width = fittedWidth;
+            if (width <= 0f || string.IsNullOrEmpty(full))
+            {
+                shown = label.text;
+                return;
+            }
+            var needed = label.preferredWidth;
+            if (needed > width)
+            {
+                label.fontSize = Mathf.Clamp(Mathf.FloorToInt(max * width / needed), min, max);
+                // Width is not exactly proportional to size: step down while a point or two still sticks out.
+                while (label.fontSize > min && label.preferredWidth > width) label.fontSize--;
+            }
+            if (label.preferredWidth > width)
+            {
+                // Still too long at the smallest size: the most characters that fit, and an ellipsis.
+                int low = 0, high = full.Length;
+                while (low < high)
+                {
+                    var middle = (low + high + 1) / 2;
+                    label.text = full.Substring(0, middle).TrimEnd() + "…";
+                    if (label.preferredWidth <= width) low = middle;
+                    else high = middle - 1;
+                }
+                label.text = low > 0 ? full.Substring(0, low).TrimEnd() + "…" : "…";
+            }
+            shown = label.text;
+#endif
+        }
+
+        /// <summary>
+        /// True when a label's text does not fit its box as it is set up now: cut off, or spilling outside where it
+        /// can run under its neighbours. <paramref name="why"/> says how. Call Canvas.ForceUpdateCanvases() first when
+        /// the text has just changed.
+        /// </summary>
+        public static bool Overflows(Label label, out string why)
+        {
+            why = null;
+            if (label == null || !label.isActiveAndEnabled || string.IsNullOrEmpty(label.text)) return false;
+            var box = label.rectTransform.rect;
+#if GAME_UI_TMP
+            label.ForceMeshUpdate();
+            if (label.isTextOverflowing)
+            {
+                why = $"does not fit its {box.width:0}×{box.height:0} box";
+                return true;
+            }
+            return false;
+#else
+            if (label.horizontalOverflow == HorizontalWrapMode.Overflow)
+            {
+                var wide = label.preferredWidth;
+                if (wide > box.width + 0.5f)
+                {
+                    why = $"is {wide:0} wide in a {box.width:0} wide box";
+                    return true;
+                }
+                return false;
+            }
+            if (label.resizeTextForBestFit)
+            {
+                // Best fit already shrank it; it overflows only when the smallest size still cuts characters off.
+                var drawn = label.cachedTextGenerator.characterCountVisible;
+                var wanted = label.text.TrimEnd().Length;
+                if (!(label.supportRichText && label.text.IndexOf('<') >= 0) && drawn < wanted)
+                {
+                    why = $"is cut off after {drawn} of {wanted} characters at its smallest size";
+                    return true;
+                }
+                return false;
+            }
+            var tall = label.preferredHeight;
+            if (tall > box.height + 0.5f)
+            {
+                why = $"wraps to {tall:0} high in a {box.height:0} high box";
+                return true;
+            }
+            return false;
+#endif
+        }
+    }
+}

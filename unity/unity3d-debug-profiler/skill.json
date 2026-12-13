@@ -1,0 +1,6 @@
+{
+  "name": "Unity 3D Debug Profiler",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "Finding root causes and measured bottlenecks in a Unity game: \"it's broken\", black or pink screen, errors, input dead, things fall through the floor, jitter, \"why is it slow\", low fps, stutter, GC spikes, memory leaks, \"profile this\", \"optimize performance\". Not for building new features.",
+  "version": "1.0.0"
+}

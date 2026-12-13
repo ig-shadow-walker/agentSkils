@@ -1,0 +1,57 @@
+using UnityEngine;
+
+namespace Game.Core
+{
+    /// <summary>
+    /// A camera that follows a target from a fixed offset, a little behind in time, and looks slightly ahead of it so
+    /// the player sees where they are going. Runs on real time, so it keeps settling through a hit-stop.
+    /// Shake and FOV punch are added on top by FeelCamera and never change what this writes.
+    /// </summary>
+    [DefaultExecutionOrder(50)]
+    public sealed class FollowCamera : MonoBehaviour
+    {
+        public Transform target;
+
+        [Tooltip("Where the camera sits, from the target, in world axes.")]
+        public Vector3 offset = new Vector3(0f, 9.5f, -9.5f);
+
+        [Tooltip("The point looked at, from the target. A little forward of it shows more of what is ahead.")]
+        public Vector3 lookOffset = new Vector3(0f, 0.35f, 1.2f);
+
+        [Tooltip("Seconds the camera trails the target by. 0.1–0.2 is smooth without feeling late.")]
+        public float lag = 0.16f;
+
+        void Start()
+        {
+            if (target == null)
+            {
+                var player = GameObject.FindGameObjectWithTag("Player");
+                if (player != null) target = player.transform;
+            }
+            Snap();
+            if (GameFlow.Instance != null) GameFlow.Instance.RunStarted += Snap;
+        }
+
+        void OnDestroy()
+        {
+            if (GameFlow.Instance != null) GameFlow.Instance.RunStarted -= Snap;
+        }
+
+        /// <summary>Jump straight to the target: at the start of a run and after a teleport.</summary>
+        public void Snap()
+        {
+            if (target == null) return;
+            transform.position = target.position + offset;
+            transform.rotation = Quaternion.LookRotation(target.position + lookOffset - transform.position);
+        }
+
+        // LateUpdate: after everything that moves the target this frame.
+        void LateUpdate()
+        {
+            if (target == null) return;
+            var blend = 1f - Mathf.Exp(-Time.unscaledDeltaTime / Mathf.Max(0.001f, lag));
+            transform.position = Vector3.Lerp(transform.position, target.position + offset, blend);
+            transform.rotation = Quaternion.LookRotation(target.position + lookOffset - transform.position);
+        }
+    }
+}

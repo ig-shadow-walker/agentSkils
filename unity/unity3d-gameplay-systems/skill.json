@@ -1,0 +1,6 @@
+{
+  "name": "Unity 3D Gameplay Systems",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "Playable game systems: a first playable slice, design brief and core loop, input, player, camera, collision and physics, scoring, win and lose, levels and encounters, and game feel (hit-stop, screen shake, squash and stretch) for \"make a game\", \"add a mechanic\", \"make it feel better\".",
+  "version": "1.0.0"
+}

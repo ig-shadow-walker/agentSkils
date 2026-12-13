@@ -1,0 +1,152 @@
+using System.Collections.Generic;
+using UnityEngine;
+#if ENABLE_INPUT_SYSTEM
+using UnityEngine.InputSystem;
+#endif
+
+namespace Game.Core
+{
+    /// <summary>What the player wants this frame, whatever it came from: keys, a gamepad, touch controls or a bot.</summary>
+    public struct PlayerIntent
+    {
+        /// <summary>x = right, y = forward. Length at most 1.</summary>
+        public Vector2 Move;
+
+        /// <summary>How far to turn the view this frame: x = right, y = up.</summary>
+        public Vector2 Look;
+
+        /// <summary>Pressed this frame.</summary>
+        public bool Jump;
+        public bool JumpHeld;
+
+        /// <summary>Pressed this frame.</summary>
+        public bool Fire;
+        public bool FireHeld;
+
+        /// <summary>Held.</summary>
+        public bool Dash;
+
+        /// <summary>Pressed this frame.</summary>
+        public bool Interact;
+
+        /// <summary>Pressed this frame.</summary>
+        public bool Pause;
+    }
+
+    /// <summary>
+    /// Something other than a device that adds to the player's intent: touch controls, a playtest bot, a replay.
+    /// Set Move/Look and the held flags; the reader works out "pressed this frame" for Jump and Fire from JumpHeld and
+    /// FireHeld. Interact and Pause are set true for the one frame they happen.
+    /// </summary>
+    public interface IIntentSource
+    {
+        void Contribute(ref PlayerIntent intent);
+    }
+
+    /// <summary>
+    /// Devices and other sources → one PlayerIntent a frame. Gameplay reads <see cref="Intent"/> and never a key or a
+    /// button, so the same game is played by keyboard, gamepad, touch and bots.
+    /// Works with the Input System package and with the old Input Manager, whichever the project has active.
+    /// </summary>
+    [DefaultExecutionOrder(-100)]
+    public sealed class InputReader : MonoBehaviour
+    {
+        public static InputReader Instance { get; private set; }
+
+        [Tooltip("Read the keyboard, mouse and gamepad. Off = only added sources (a bot, touch controls).")]
+        public bool devicesEnabled = true;
+
+        [Tooltip("Mouse look, per pixel moved.")]
+        public float mouseLook = 0.12f;
+
+        [Tooltip("Stick look, at full tilt, per second.")]
+        public float stickLook = 160f;
+
+        public PlayerIntent Intent { get; private set; }
+
+        readonly List<IIntentSource> sources = new List<IIntentSource>();
+        bool jumpWasHeld;
+        bool fireWasHeld;
+
+        public void AddSource(IIntentSource source)
+        {
+            if (source != null && !sources.Contains(source)) sources.Add(source);
+        }
+
+        public void RemoveSource(IIntentSource source) => sources.Remove(source);
+
+        void Awake()
+        {
+            if (Instance != null && Instance != this)
+            {
+                Destroy(this);
+                return;
+            }
+            Instance = this;
+        }
+
+        void OnDestroy()
+        {
+            if (Instance == this) Instance = null;
+        }
+
+        void Update()
+        {
+            var intent = new PlayerIntent();
+            if (devicesEnabled) ReadDevices(ref intent);
+            for (var i = 0; i < sources.Count; i++) sources[i].Contribute(ref intent);
+
+            if (intent.Move.sqrMagnitude > 1f) intent.Move.Normalize();
+            intent.Jump |= intent.JumpHeld && !jumpWasHeld;
+            intent.Fire |= intent.FireHeld && !fireWasHeld;
+            jumpWasHeld = intent.JumpHeld;
+            fireWasHeld = intent.FireHeld;
+            Intent = intent;
+        }
+
+        void ReadDevices(ref PlayerIntent intent)
+        {
+#if ENABLE_INPUT_SYSTEM
+            var keys = Keyboard.current;
+            if (keys != null)
+            {
+                intent.Move.x += (keys.dKey.isPressed || keys.rightArrowKey.isPressed ? 1f : 0f) - (keys.aKey.isPressed || keys.leftArrowKey.isPressed ? 1f : 0f);
+                intent.Move.y += (keys.wKey.isPressed || keys.upArrowKey.isPressed ? 1f : 0f) - (keys.sKey.isPressed || keys.downArrowKey.isPressed ? 1f : 0f);
+                intent.JumpHeld |= keys.spaceKey.isPressed;
+                intent.Dash |= keys.leftShiftKey.isPressed || keys.rightShiftKey.isPressed;
+                intent.Interact |= keys.eKey.wasPressedThisFrame;
+                intent.Pause |= keys.escapeKey.wasPressedThisFrame || keys.pKey.wasPressedThisFrame;
+            }
+            var mouse = Mouse.current;
+            if (mouse != null)
+            {
+                intent.FireHeld |= mouse.leftButton.isPressed;
+                intent.Look += mouse.delta.ReadValue() * mouseLook;
+            }
+            var pad = Gamepad.current;
+            if (pad != null)
+            {
+                intent.Move += pad.leftStick.ReadValue();
+                intent.Look += pad.rightStick.ReadValue() * (stickLook * Time.unscaledDeltaTime);
+                intent.JumpHeld |= pad.buttonSouth.isPressed;
+                intent.FireHeld |= pad.rightTrigger.isPressed || pad.buttonWest.isPressed;
+                intent.Dash |= pad.buttonEast.isPressed || pad.leftShoulder.isPressed;
+                intent.Interact |= pad.buttonNorth.wasPressedThisFrame;
+                intent.Pause |= pad.startButton.wasPressedThisFrame;
+            }
+#elif ENABLE_LEGACY_INPUT_MANAGER
+            intent.Move.x += Input.GetAxisRaw("Horizontal");
+            intent.Move.y += Input.GetAxisRaw("Vertical");
+            intent.Look += new Vector2(Input.GetAxisRaw("Mouse X"), Input.GetAxisRaw("Mouse Y")) * (mouseLook * 10f);
+            intent.JumpHeld |= Input.GetButton("Jump");
+            intent.FireHeld |= Input.GetButton("Fire1");
+            intent.Dash |= Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+            intent.Interact |= Input.GetKeyDown(KeyCode.E);
+            intent.Pause |= Input.GetKeyDown(KeyCode.Escape) || Input.GetKeyDown(KeyCode.P);
+#endif
+        }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics() => Instance = null;
+    }
+}

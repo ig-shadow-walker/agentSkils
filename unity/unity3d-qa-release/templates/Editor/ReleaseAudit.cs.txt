@@ -1,0 +1,655 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+using UnityEditor;
+using UnityEditor.Build;
+using UnityEditor.Compilation;
+using UnityEngine;
+
+namespace Game.Release
+{
+    /// <summary>
+    /// Tools › Game › QA › Release Audit: reads the project the way a release checklist does and logs one line per check —
+    /// "[ReleaseAudit] PASS|WARN|FAIL|INFO: check — detail" — then "[ReleaseAudit] DONE: …". It only reads: no scene is
+    /// opened, no setting changed, no asset re-imported. Scenes and prefabs are read as text, so the project must use
+    /// Force Text serialization (Unity's default) for those checks.
+    ///
+    /// Every line is a plain log, not a warning or an error, so the Console's own error count stays the game's.
+    /// The same report is written to QAEvidence/release-audit.txt beside the Assets folder.
+    /// </summary>
+    public static class ReleaseAudit
+    {
+        const string Tag = "[ReleaseAudit]";
+        const int MaxFiles = 4000;
+
+        static readonly List<string> Lines = new List<string>();
+        static int passed, warned, failed;
+
+        [MenuItem("Tools/Game/QA/Release Audit")]
+        public static void Run()
+        {
+            Lines.Clear();
+            Known.Clear();
+            passed = warned = failed = 0;
+            var target = EditorUserBuildSettings.activeBuildTarget;
+            var group = BuildPipeline.GetBuildTargetGroup(target);
+            var named = NamedBuildTarget.FromBuildTargetGroup(group);
+            var mobile = target == BuildTarget.Android || target == BuildTarget.iOS;
+            Info("target", $"{target} ({(mobile ? "mobile" : "desktop or web")}), Unity {Application.unityVersion}");
+
+            try
+            {
+                var scenes = Scenes();
+                Player(target, named, mobile);
+                Quality();
+                Content(scenes);
+                Scripts(mobile);
+                Assets(mobile);
+            }
+            catch (Exception e)
+            {
+                Fail("the audit itself", $"{e.GetType().Name}: {e.Message}");
+                Debug.LogException(e);
+            }
+
+            var done = $"{Tag} DONE: {passed} passed, {warned} warnings, {failed} failed";
+            Debug.Log(done);
+            Lines.Add(done);
+            try
+            {
+                var folder = Path.Combine(Directory.GetParent(Application.dataPath).FullName, "QAEvidence");
+                Directory.CreateDirectory(folder);
+                var file = Path.Combine(folder, "release-audit.txt");
+                File.WriteAllLines(file, Lines);
+                Debug.Log($"{Tag} INFO: report — {file}");
+            }
+            catch (Exception e)
+            {
+                Debug.Log($"{Tag} INFO: report — not written ({e.Message})");
+            }
+        }
+
+        // ─── lines ───────────────────────────────────────────────────────────────
+
+        static void Line(string level, string check, string detail)
+        {
+            var line = string.IsNullOrEmpty(detail) ? $"{Tag} {level}: {check}" : $"{Tag} {level}: {check} — {detail}";
+            Lines.Add(line);
+            Debug.Log(line);
+        }
+
+        static void Pass(string check, string detail = null)
+        {
+            passed++;
+            Line("PASS", check, detail);
+        }
+
+        static void Warn(string check, string detail)
+        {
+            warned++;
+            Line("WARN", check, detail);
+        }
+
+        static void Fail(string check, string detail)
+        {
+            failed++;
+            Line("FAIL", check, detail);
+        }
+
+        static void Info(string check, string detail) => Line("INFO", check, detail);
+
+        static string Few(IEnumerable<string> items, int max = 5)
+        {
+            var list = items.ToList();
+            return string.Join(", ", list.Take(max)) + (list.Count > max ? $" and {list.Count - max} more" : "");
+        }
+
+        static string Size(long bytes) =>
+            bytes >= 1 << 20 ? $"{bytes / (float)(1 << 20):0.0} MB" : $"{bytes / 1024f:0} KB";
+
+        // ─── scenes in the build ─────────────────────────────────────────────────
+
+        static List<string> Scenes()
+        {
+            var all = EditorBuildSettings.scenes;
+            var enabled = all.Where(s => s.enabled).Select(s => s.path).ToList();
+            if (enabled.Count == 0)
+            {
+                Fail("scenes in build", "Build Settings has no enabled scene: the build would contain only whatever scene is open");
+                return enabled;
+            }
+            var missing = enabled.Where(p => !File.Exists(p)).ToList();
+            if (missing.Count > 0) Fail("scenes in build", $"listed but not on disk: {Few(missing)}");
+            else Pass("scenes in build", $"{enabled.Count}, first: {enabled[0]}");
+
+            var disabled = all.Count(s => !s.enabled);
+            if (disabled > 0) Info("scenes in build", $"{disabled} listed but switched off");
+            var unlisted = AssetDatabase.FindAssets("t:Scene", new[] { "Assets" })
+                .Select(AssetDatabase.GUIDToAssetPath)
+                .Where(p => !all.Any(s => s.path == p))
+                .ToList();
+            if (unlisted.Count > 0) Info("scenes not in build", Few(unlisted));
+            return enabled.Where(File.Exists).ToList();
+        }
+
+        // ─── player settings ─────────────────────────────────────────────────────
+
+        static void Player(BuildTarget target, NamedBuildTarget named, bool mobile)
+        {
+            if (string.IsNullOrWhiteSpace(PlayerSettings.companyName) || PlayerSettings.companyName == "DefaultCompany")
+                Warn("company name", $"\"{PlayerSettings.companyName}\" — it names the save folder and the store listing");
+            else Pass("company name", PlayerSettings.companyName);
+
+            if (string.IsNullOrWhiteSpace(PlayerSettings.productName)) Fail("product name", "empty");
+            else Pass("product name", PlayerSettings.productName);
+
+            if (string.IsNullOrWhiteSpace(PlayerSettings.bundleVersion)) Warn("version", "empty");
+            else Info("version", PlayerSettings.bundleVersion);
+
+            var id = PlayerSettings.GetApplicationIdentifier(named);
+            if (mobile || target == BuildTarget.StandaloneOSX)
+            {
+                if (string.IsNullOrEmpty(id) || id.IndexOf("DefaultCompany", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    id.StartsWith("com.Company.", StringComparison.OrdinalIgnoreCase))
+                    Warn("application identifier", $"\"{id}\" is the default — stores need your own");
+                else Pass("application identifier", id);
+            }
+
+            var icons = PlayerSettings.GetIcons(named, IconKind.Any);
+            var defaultIcons = PlayerSettings.GetIcons(NamedBuildTarget.Unknown, IconKind.Any);
+            if ((icons == null || icons.All(i => i == null)) && (defaultIcons == null || defaultIcons.All(i => i == null)))
+                Warn("icon", "none set: the build ships with Unity's default icon");
+            else Pass("icon");
+
+            var backend = PlayerSettings.GetScriptingBackend(named);
+            var stripping = PlayerSettings.GetManagedStrippingLevel(named);
+            Info("scripting", $"backend {backend}, managed stripping {stripping}, API {PlayerSettings.GetApiCompatibilityLevel(named)}");
+            if (mobile && backend != ScriptingImplementation.IL2CPP)
+                Warn("scripting backend", "Mono on a mobile target: store builds need IL2CPP (and ARM64)");
+            if (stripping == ManagedStrippingLevel.High)
+                Warn("managed stripping", "High strips code only reached by reflection or serialized UnityEvents: test the built player, not the Editor");
+
+            Info("colour space", PlayerSettings.colorSpace.ToString());
+
+            if (EditorUserBuildSettings.development)
+                Warn("development build", "switched on in Build Settings: debug code, the Profiler hook and the watermark ship with it");
+            else Pass("development build off");
+            if (EditorUserBuildSettings.allowDebugging || EditorUserBuildSettings.connectProfiler)
+                Warn("debugging options", "Script Debugging or Autoconnect Profiler is on in Build Settings");
+
+            if (mobile)
+            {
+                var orientation = PlayerSettings.defaultInterfaceOrientation;
+                var detail = orientation == UIOrientation.AutoRotation
+                    ? $"auto-rotation (portrait {PlayerSettings.allowedAutorotateToPortrait}, upside down {PlayerSettings.allowedAutorotateToPortraitUpsideDown}, " +
+                      $"landscape left {PlayerSettings.allowedAutorotateToLandscapeLeft}, right {PlayerSettings.allowedAutorotateToLandscapeRight})"
+                    : orientation.ToString();
+                Info("orientation", detail + " — check the HUD and controls in every orientation that is allowed");
+            }
+            if (target == BuildTarget.Android)
+            {
+                var arm64 = (PlayerSettings.Android.targetArchitectures & AndroidArchitecture.ARM64) != 0;
+                if (!arm64) Warn("Android architecture", "ARM64 is not selected: stores require it");
+                Info("Android SDK", $"minimum {PlayerSettings.Android.minSdkVersion}, target {PlayerSettings.Android.targetSdkVersion}");
+            }
+            if (!mobile && target != BuildTarget.WebGL)
+                Info("run in background", PlayerSettings.runInBackground
+                    ? "on: the game keeps running when its window loses focus — make sure that is meant"
+                    : "off: the game stops when its window loses focus");
+        }
+
+        // ─── quality ─────────────────────────────────────────────────────────────
+
+        static void Quality()
+        {
+            var assets = AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/QualitySettings.asset");
+            if (assets == null || assets.Length == 0)
+            {
+                Info("quality levels", string.Join(", ", QualitySettings.names));
+                return;
+            }
+            using (var so = new SerializedObject(assets[0]))
+            {
+                var levels = so.FindProperty("m_QualitySettings");
+                if (levels == null || !levels.isArray)
+                {
+                    Info("quality levels", string.Join(", ", QualitySettings.names));
+                    return;
+                }
+                var parts = new List<string>();
+                var noSync = new List<string>();
+                for (var i = 0; i < levels.arraySize; i++)
+                {
+                    var level = levels.GetArrayElementAtIndex(i);
+                    var name = level.FindPropertyRelative("name")?.stringValue ?? $"level {i}";
+                    var vSync = level.FindPropertyRelative("vSyncCount")?.intValue ?? -1;
+                    var aa = level.FindPropertyRelative("antiAliasing")?.intValue ?? -1;
+                    var shadows = level.FindPropertyRelative("shadowDistance")?.floatValue ?? -1f;
+                    parts.Add($"{name} (vSync {vSync}, MSAA {aa}, shadow distance {shadows:0})");
+                    if (vSync == 0) noSync.Add(name);
+                }
+                Info("quality levels", string.Join("; ", parts));
+                if (noSync.Count > 0)
+                    Info("frame pacing", $"vSync is off in {Few(noSync)}: without Application.targetFrameRate the game runs as fast as it can " +
+                                         "(or at the platform's default 30 on phones)");
+            }
+        }
+
+        // ─── scenes and prefabs, read as text ────────────────────────────────────
+
+        static readonly Regex ScriptRef = new Regex(@"m_Script: \{fileID: -?\d+, guid: ([0-9a-f]{32}), type: \d\}", RegexOptions.Compiled);
+        static readonly Regex AnyRef = new Regex(@"guid: ([0-9a-f]{32})", RegexOptions.Compiled);
+        static readonly Regex Document = new Regex(@"^--- !u!(\d+) &", RegexOptions.Compiled | RegexOptions.Multiline);
+
+        static readonly Dictionary<string, bool> Known = new Dictionary<string, bool>();
+
+        static bool Exists(string guid)
+        {
+            if (guid.StartsWith("0000000000000000", StringComparison.Ordinal)) return true; // built-in resources
+            if (Known.TryGetValue(guid, out var known)) return known;
+            var path = AssetDatabase.GUIDToAssetPath(guid);
+            known = !string.IsNullOrEmpty(path) && AssetDatabase.GetMainAssetTypeAtPath(path) != null;
+            Known[guid] = known;
+            return known;
+        }
+
+        static string ReadText(string path)
+        {
+            try
+            {
+                var info = new FileInfo(path);
+                if (!info.Exists || info.Length > 64L << 20) return null;
+                var text = File.ReadAllText(path);
+                return text.StartsWith("%YAML", StringComparison.Ordinal) ? text : null;
+            }
+            catch (IOException)
+            {
+                return null;
+            }
+        }
+
+        static void Content(List<string> scenes)
+        {
+            var binary = new List<string>();
+            var missingScripts = new List<string>();
+            var brokenRefs = new List<string>();
+            var testObjects = new List<string>();
+            var debugObjects = new List<string>();
+            var listenerProblems = new List<string>();
+            var cameraless = new List<string>();
+            var editorOnly = new List<string>();
+
+            foreach (var scene in scenes)
+            {
+                var text = ReadText(scene);
+                var label = Path.GetFileNameWithoutExtension(scene);
+                if (text == null)
+                {
+                    binary.Add(label);
+                    continue;
+                }
+
+                var scripts = ScriptRef.Matches(text).Cast<Match>().Select(m => m.Groups[1].Value).ToList();
+                var gone = scripts.Count(g => !Exists(g));
+                if (gone > 0) missingScripts.Add($"{label} ({gone})");
+
+                // Other assets a scene still points at: materials, meshes, clips that were deleted or never committed.
+                var goneScripts = new HashSet<string>(scripts.Where(g => !Exists(g)));
+                var broken = AnyRef.Matches(text).Cast<Match>().Select(m => m.Groups[1].Value).Distinct()
+                    .Count(g => !goneScripts.Contains(g) && !Exists(g));
+                if (broken > 0) brokenRefs.Add($"{label} ({broken})");
+
+                foreach (var guid in ShippedScripts(text, editorOnly))
+                {
+                    var path = AssetDatabase.GUIDToAssetPath(guid);
+                    if (string.IsNullOrEmpty(path) || !path.StartsWith("Assets/", StringComparison.Ordinal)) continue;
+                    var script = AssetDatabase.LoadAssetAtPath<MonoScript>(path);
+                    var type = script != null ? script.GetClass() : null;
+                    var name = type != null ? type.Name : Path.GetFileNameWithoutExtension(path);
+                    if (IsTest(type, path)) testObjects.Add($"{name} in {label}");
+                    else if (IsDebug(name)) debugObjects.Add($"{name} in {label}");
+                }
+
+                var ids = Document.Matches(text).Cast<Match>().Select(m => m.Groups[1].Value).ToList();
+                var listeners = ids.Count(id => id == "81");
+                if (listeners > 1) listenerProblems.Add($"{label} has {listeners}");
+                if (!ids.Contains("20")) cameraless.Add(label);
+            }
+
+            if (binary.Count > 0)
+                Warn("scene contents", $"not readable as text, so not checked: {Few(binary)} (Editor › Asset Serialization › Force Text)");
+            if (missingScripts.Count > 0) Fail("missing scripts in build scenes", Few(missingScripts));
+            else if (scenes.Count > binary.Count) Pass("no missing scripts in build scenes");
+            if (brokenRefs.Count > 0) Warn("references to assets that no longer exist", Few(brokenRefs));
+            if (testObjects.Count > 0) Fail("test objects in build scenes", $"{Few(testObjects)} — take them out, or keep tests in their own scene");
+            else if (scenes.Count > binary.Count) Pass("no test objects in build scenes");
+            if (debugObjects.Count > 0)
+                Warn("debug tools in build scenes", $"{Few(debugObjects)} — remove them or gate them behind Debug.isDebugBuild");
+            if (editorOnly.Count > 0)
+                Info("objects tagged EditorOnly", $"{Few(editorOnly.Distinct())} — Unity leaves these out of a build, with their components");
+            if (listenerProblems.Count > 0) Warn("AudioListener", Few(listenerProblems) + " — one listener at a time");
+            if (cameraless.Count > 0 && scenes.Count > 0 && cameraless.Contains(Path.GetFileNameWithoutExtension(scenes[0])))
+                Warn("camera", $"the first scene ({cameraless[0]}) has no Camera: the player starts on a blank screen unless one is spawned");
+
+            // Prefabs carry missing scripts into every scene that uses them.
+            var prefabs = AssetDatabase.FindAssets("t:Prefab", new[] { "Assets" }).Select(AssetDatabase.GUIDToAssetPath).Take(MaxFiles).ToList();
+            var brokenPrefabs = new List<string>();
+            foreach (var prefab in prefabs)
+            {
+                var text = ReadText(prefab);
+                if (text == null) continue;
+                if (ScriptRef.Matches(text).Cast<Match>().Any(m => !Exists(m.Groups[1].Value)))
+                    brokenPrefabs.Add(Path.GetFileNameWithoutExtension(prefab));
+            }
+            if (brokenPrefabs.Count > 0) Fail("missing scripts in prefabs", Few(brokenPrefabs));
+            else Pass("no missing scripts in prefabs", $"{prefabs.Count} read");
+        }
+
+        static readonly Regex ObjectDocument = new Regex(@"^--- !u!(\d+) &(-?\d+)[^\n]*\n", RegexOptions.Compiled | RegexOptions.Multiline);
+        static readonly Regex OwnerRef = new Regex(@"m_GameObject: \{fileID: (-?\d+)\}", RegexOptions.Compiled);
+        static readonly Regex TagLine = new Regex(@"m_TagString: (\S+)", RegexOptions.Compiled);
+        static readonly Regex NameLine = new Regex(@"m_Name: (.*)", RegexOptions.Compiled);
+
+        /// <summary>
+        /// The scripts on objects that go into the build: a component whose own GameObject is tagged EditorOnly is left
+        /// out by Unity, so it is not a shipped test or debug tool. The names of those objects go to
+        /// <paramref name="editorOnly"/>. (A child of an EditorOnly object is left out too, but only its own tag is read
+        /// here, so tag the object that carries the component.)
+        /// </summary>
+        static IEnumerable<string> ShippedScripts(string text, List<string> editorOnly)
+        {
+            var documents = ObjectDocument.Matches(text).Cast<Match>().ToList();
+            var skipped = new HashSet<string>();
+            var bodies = new List<(string kind, string body)>();
+            for (var i = 0; i < documents.Count; i++)
+            {
+                var start = documents[i].Index + documents[i].Length;
+                var end = i + 1 < documents.Count ? documents[i + 1].Index : text.Length;
+                var body = text.Substring(start, end - start);
+                bodies.Add((documents[i].Groups[1].Value, body));
+                if (documents[i].Groups[1].Value != "1") continue;
+                var tag = TagLine.Match(body);
+                if (!tag.Success || tag.Groups[1].Value != "EditorOnly") continue;
+                skipped.Add(documents[i].Groups[2].Value);
+                var name = NameLine.Match(body);
+                if (name.Success) editorOnly.Add(name.Groups[1].Value.Trim());
+            }
+
+            var shipped = new HashSet<string>();
+            foreach (var (kind, body) in bodies)
+            {
+                if (kind != "114") continue;
+                var script = ScriptRef.Match(body);
+                if (!script.Success) continue;
+                var owner = OwnerRef.Match(body);
+                if (owner.Success && skipped.Contains(owner.Groups[1].Value)) continue;
+                shipped.Add(script.Groups[1].Value);
+            }
+            return shipped;
+        }
+
+        static bool IsTest(Type type, string path)
+        {
+            for (var t = type; t != null; t = t.BaseType)
+                if (t.Name == "TestRun" || (t.Namespace != null && t.Namespace.EndsWith(".Testing", StringComparison.Ordinal)))
+                    return true;
+            return path.Contains("/Testing/") || path.Contains("/Tests/");
+        }
+
+        static bool IsDebug(string name) =>
+            name.IndexOf("Debug", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("Cheat", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            name.IndexOf("PerfProbe", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("FpsCounter", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            name.IndexOf("ProfilerOverlay", StringComparison.OrdinalIgnoreCase) >= 0;
+
+        // ─── scripts that go into the player ─────────────────────────────────────
+
+        static readonly Regex LoopMethod = new Regex(@"\bvoid\s+(Update|FixedUpdate|LateUpdate)\s*\(\s*\)", RegexOptions.Compiled);
+        static readonly Regex LogCall = new Regex(@"\bDebug\.Log(Warning|Error|Format)?\s*\(", RegexOptions.Compiled);
+
+        /// <summary>Shapes of well-known secret keys. A hit is reported by file and line only, never by value.</summary>
+        static readonly Regex[] Secrets =
+        {
+            new Regex(@"\bsk[-_][A-Za-z0-9_\-]{20,}", RegexOptions.Compiled),
+            new Regex(@"\bAKIA[0-9A-Z]{16}\b", RegexOptions.Compiled),
+            new Regex(@"\bAIza[0-9A-Za-z_\-]{35}\b", RegexOptions.Compiled),
+            new Regex(@"\bgh[pousr]_[A-Za-z0-9]{30,}", RegexOptions.Compiled),
+            new Regex(@"(?i)\b(api[_-]?key|secret|access[_-]?token|auth[_-]?token)\b\s*[:=]\s*""[A-Za-z0-9_\-\.]{24,}""", RegexOptions.Compiled),
+            new Regex(@"-----BEGIN (RSA |EC )?PRIVATE KEY-----", RegexOptions.Compiled),
+        };
+
+        static void Scripts(bool mobile)
+        {
+            if (EditorUtility.scriptCompilationFailed)
+                Fail("scripts compile", "there are compile errors: nothing can be built until they are fixed");
+            else Pass("scripts compile");
+
+            var files = CompilationPipeline.GetAssemblies(AssembliesType.PlayerWithoutTestAssemblies)
+                .SelectMany(a => a.sourceFiles)
+                .Where(f => f.StartsWith("Assets/", StringComparison.Ordinal))
+                .Distinct()
+                .Take(MaxFiles)
+                .ToList();
+
+            var editorOnly = new List<string>();
+            var loopLogs = new List<string>();
+            var secrets = new List<string>();
+            var dataPath = new List<string>();
+            var logs = 0;
+            var tests = 0;
+            bool pause = false, frameRate = false, safeArea = false, persistent = false, prefs = false;
+
+            foreach (var file in files)
+            {
+                string text;
+                try
+                {
+                    if (new FileInfo(file).Length > 2 << 20) continue;
+                    text = File.ReadAllText(file);
+                }
+                catch (IOException)
+                {
+                    continue;
+                }
+                var name = Path.GetFileName(file);
+                // Test code may log in a loop and read the project folder: it never runs in a build unless a build
+                // scene holds it, which has a check of its own. What would break the build is still looked for.
+                var test = file.Contains("/Testing/") || file.Contains("/Tests/");
+                if (test) tests++;
+
+                var line = UnguardedEditorLine(text);
+                if (line > 0) editorOnly.Add($"{name}:{line}");
+
+                logs += LogCall.Matches(text).Count;
+                if (!test && LogsInLoop(text)) loopLogs.Add(name);
+
+                var lines = text.Split('\n');
+                for (var i = 0; i < lines.Length; i++)
+                    if (Secrets.Any(pattern => pattern.IsMatch(lines[i])))
+                    {
+                        secrets.Add($"{name}:{i + 1}");
+                        break;
+                    }
+
+                if (!test && text.Contains("Application.dataPath")) dataPath.Add(name);
+                pause |= text.Contains("OnApplicationPause") || text.Contains("OnApplicationFocus");
+                frameRate |= text.Contains("targetFrameRate");
+                safeArea |= text.Contains("safeArea");
+                persistent |= text.Contains("persistentDataPath");
+                prefs |= text.Contains("PlayerPrefs");
+            }
+            Info("player scripts", $"{files.Count} files under Assets, {logs} Debug.Log calls");
+            if (tests > 0)
+                Info("test scripts", $"{tests} of them are under a Testing or Tests folder: compiled into the player, but idle unless a build scene holds one");
+
+            if (editorOnly.Count > 0)
+                Fail("UnityEditor in player code", $"{Few(editorOnly)} — the Editor accepts it, the build does not: move it under an Editor folder or inside #if UNITY_EDITOR");
+            else Pass("no UnityEditor in player code");
+            if (secrets.Count > 0)
+                Fail("secrets in player code", $"what looks like a key or token at {Few(secrets)} — anything in the build can be read out of it");
+            else Pass("no secrets found in player code");
+            if (loopLogs.Count > 0)
+                Warn("Debug.Log every frame", $"inside Update, FixedUpdate or LateUpdate in {Few(loopLogs)} — it costs time and memory in a build too");
+            if (dataPath.Count > 0)
+                Warn("Application.dataPath", $"used in {Few(dataPath)} — it cannot be written to in a build; saves go to Application.persistentDataPath");
+            Info("saving", persistent ? "Application.persistentDataPath is used" : prefs ? "PlayerPrefs is used" : "no save path found in the scripts");
+            if (!pause)
+            {
+                if (mobile) Warn("pause and focus", "no script handles OnApplicationPause or OnApplicationFocus: a call or a home press mid-game is not handled");
+                else Info("pause and focus", "no script handles OnApplicationPause or OnApplicationFocus");
+            }
+            if (!frameRate)
+            {
+                if (mobile) Warn("frame rate", "Application.targetFrameRate is never set: phones default to 30 frames a second");
+                else Info("frame rate", "Application.targetFrameRate is never set");
+            }
+            if (mobile && !safeArea)
+                Warn("safe area", "no script reads Screen.safeArea: the HUD can sit under a notch or the home bar");
+        }
+
+        /// <summary>The first line that uses UnityEditor outside #if UNITY_EDITOR, or 0.</summary>
+        static int UnguardedEditorLine(string text)
+        {
+            var guards = new Stack<bool>();
+            var lines = text.Split('\n');
+            for (var i = 0; i < lines.Length; i++)
+            {
+                var line = lines[i].Trim();
+                if (line.StartsWith("#if", StringComparison.Ordinal))
+                    guards.Push(line.Contains("UNITY_EDITOR") && !line.Contains("!UNITY_EDITOR"));
+                else if (line.StartsWith("#elif", StringComparison.Ordinal) && guards.Count > 0)
+                {
+                    guards.Pop();
+                    guards.Push(line.Contains("UNITY_EDITOR") && !line.Contains("!UNITY_EDITOR"));
+                }
+                else if (line.StartsWith("#else", StringComparison.Ordinal) && guards.Count > 0)
+                {
+                    // The other side of "#if !UNITY_EDITOR" is Editor-only; the other side of anything else is not.
+                    var opening = guards.Pop();
+                    guards.Push(!opening && WasNegatedEditor(lines, i));
+                }
+                else if (line.StartsWith("#endif", StringComparison.Ordinal) && guards.Count > 0)
+                    guards.Pop();
+                else if (!guards.Contains(true) && !line.StartsWith("//", StringComparison.Ordinal) &&
+                         (line.StartsWith("using UnityEditor", StringComparison.Ordinal) || line.Contains("UnityEditor.")))
+                    return i + 1;
+            }
+            return 0;
+        }
+
+        /// <summary>Whether the #if this #else belongs to was "#if !UNITY_EDITOR".</summary>
+        static bool WasNegatedEditor(string[] lines, int elseLine)
+        {
+            var depth = 0;
+            for (var i = elseLine - 1; i >= 0; i--)
+            {
+                var line = lines[i].Trim();
+                if (line.StartsWith("#endif", StringComparison.Ordinal)) depth++;
+                else if (line.StartsWith("#if", StringComparison.Ordinal))
+                {
+                    if (depth == 0) return line.Contains("!UNITY_EDITOR");
+                    depth--;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Whether a Debug.Log sits inside the body of Update, FixedUpdate or LateUpdate.</summary>
+        static bool LogsInLoop(string text)
+        {
+            foreach (Match method in LoopMethod.Matches(text))
+            {
+                var open = text.IndexOf('{', method.Index + method.Length);
+                if (open < 0) continue;
+                var depth = 0;
+                var close = -1;
+                for (var i = open; i < text.Length; i++)
+                {
+                    if (text[i] == '{') depth++;
+                    else if (text[i] == '}' && --depth == 0)
+                    {
+                        close = i;
+                        break;
+                    }
+                }
+                if (close < 0) continue;
+                foreach (var raw in text.Substring(open, close - open).Split('\n'))
+                {
+                    var line = raw.Trim();
+                    if (!line.StartsWith("//", StringComparison.Ordinal) && LogCall.IsMatch(line)) return true;
+                }
+            }
+            return false;
+        }
+
+        // ─── assets ──────────────────────────────────────────────────────────────
+
+        static void Assets(bool mobile)
+        {
+            var limit = mobile ? 1024 : 2048;
+            var large = new List<string>();
+            var uncompressed = 0;
+            var readable = 0;
+            var textures = AssetDatabase.FindAssets("t:Texture2D", new[] { "Assets" }).Select(AssetDatabase.GUIDToAssetPath).Take(MaxFiles).ToList();
+            foreach (var path in textures)
+            {
+                if (!(AssetImporter.GetAtPath(path) is TextureImporter importer)) continue;
+                if (importer.maxTextureSize > limit) large.Add($"{Path.GetFileName(path)} ({importer.maxTextureSize})");
+                if (importer.textureCompression == TextureImporterCompression.Uncompressed && importer.textureType == TextureImporterType.Default) uncompressed++;
+                if (importer.isReadable) readable++;
+            }
+            Info("textures", $"{textures.Count} under Assets");
+            if (large.Count > 0)
+                Warn("texture size", $"{large.Count} import above {limit}: {Few(large)} — a texture nobody sees that close costs memory and download size");
+            if (uncompressed > 0) Warn("texture compression", $"{uncompressed} default-type textures are uncompressed");
+            if (readable > 0) Info("readable textures", $"{readable} have Read/Write on, which keeps a second copy in memory");
+
+            var clips = AssetDatabase.FindAssets("t:AudioClip", new[] { "Assets" }).Select(AssetDatabase.GUIDToAssetPath).Take(600).ToList();
+            var longDecompressed = new List<string>();
+            var shortStreamed = new List<string>();
+            foreach (var path in clips)
+            {
+                if (!(AssetImporter.GetAtPath(path) is AudioImporter importer)) continue;
+                var clip = AssetDatabase.LoadAssetAtPath<AudioClip>(path);
+                if (clip == null) continue;
+                var load = importer.defaultSampleSettings.loadType;
+                if (clip.length > 10f && load == AudioClipLoadType.DecompressOnLoad) longDecompressed.Add($"{Path.GetFileName(path)} ({clip.length:0} s)");
+                if (clip.length < 2f && load == AudioClipLoadType.Streaming) shortStreamed.Add(Path.GetFileName(path));
+            }
+            Info("audio clips", $"{clips.Count} under Assets");
+            if (longDecompressed.Count > 0)
+                Warn("audio load type", $"long clips decompressed into memory: {Few(longDecompressed)} — music and ambience want Compressed In Memory or Streaming");
+            if (shortStreamed.Count > 0)
+                Warn("audio load type", $"short clips streamed: {Few(shortStreamed)} — a sound effect wants Decompress On Load");
+
+            var readableModels = AssetDatabase.FindAssets("t:Model", new[] { "Assets" }).Select(AssetDatabase.GUIDToAssetPath).Take(MaxFiles)
+                .Count(p => AssetImporter.GetAtPath(p) is ModelImporter model && model.isReadable);
+            if (readableModels > 0) Info("readable meshes", $"{readableModels} models have Read/Write on, which keeps a second copy in memory");
+
+            long resources = 0, streaming = 0;
+            foreach (var folder in Directory.GetDirectories("Assets", "Resources", SearchOption.AllDirectories)) resources += FolderSize(folder);
+            if (Directory.Exists("Assets/StreamingAssets")) streaming = FolderSize("Assets/StreamingAssets");
+            if (resources > 100L << 20) Warn("Resources folders", $"{Size(resources)}: everything in a Resources folder ships and loads its index at start-up");
+            else if (resources > 0) Info("Resources folders", Size(resources) + " — all of it ships, used or not");
+            if (streaming > 0) Info("StreamingAssets", Size(streaming) + " — shipped as is");
+        }
+
+        static long FolderSize(string folder)
+        {
+            long total = 0;
+            try
+            {
+                foreach (var file in Directory.GetFiles(folder, "*", SearchOption.AllDirectories))
+                    if (!file.EndsWith(".meta", StringComparison.Ordinal))
+                        total += new FileInfo(file).Length;
+            }
+            catch (IOException)
+            {
+                // A folder that changed under us is not worth failing the audit over.
+            }
+            return total;
+        }
+    }
+}

@@ -1,0 +1,211 @@
+using UnityEngine;
+
+namespace Game.Vfx
+{
+    /// <summary>
+    /// A jagged lightning bolt between two points, as a strip of triangles that turns to face the camera — a line
+    /// would be one pixel wide. Everything is allocated once; <see cref="Update"/> only rewrites the vertices, which
+    /// are in world space: show <see cref="Mesh"/> on a renderer that sits at the world origin, unrotated and
+    /// unscaled (<see cref="VfxObjects.CreateWorldRoot"/>).
+    /// For the crunchy stepped look pass <c>Mathf.FloorToInt(time * 24f)</c> as the seed: the bolt holds its shape
+    /// for a 24th of a second, then snaps to the next, at any frame rate.
+    /// </summary>
+    public sealed class VfxLightningStrip
+    {
+        public Mesh Mesh { get; }
+        public int Segments { get; }
+
+        /// <summary>False when the two ends coincide: switch the renderer off.</summary>
+        public bool Visible { get; private set; }
+
+        readonly Vector3[] vertices;
+        readonly Vector3[] spine;
+
+        public VfxLightningStrip(int segments = 20)
+        {
+            Segments = Mathf.Max(2, segments);
+            var points = Segments + 1;
+            vertices = new Vector3[points * 2];
+            spine = new Vector3[points];
+            var uvs = new Vector2[points * 2];
+            for (var i = 0; i < points; i++)
+            {
+                var u = i / (float)Segments;
+                uvs[i * 2] = new Vector2(u, 0f);
+                uvs[i * 2 + 1] = new Vector2(u, 1f);
+            }
+            Mesh = new Mesh { name = "VFX Lightning Strip", hideFlags = HideFlags.DontSave };
+            Mesh.MarkDynamic();
+            Mesh.vertices = vertices;
+            Mesh.uv = uvs;
+            Mesh.triangles = VfxGeometry.StripTriangles(points);
+        }
+
+        /// <summary>
+        /// Rebuilds the bolt from <paramref name="start"/> to <paramref name="end"/>, in world space. The ends stay
+        /// locked on their sockets: the jitter swells in the middle and is zero at both ends.
+        /// </summary>
+        public void Update(Vector3 start, Vector3 end, Vector3 cameraPosition, int seed = 1, float jitter = 0.55f,
+            float widthStart = 0.14f, float widthEnd = 0.04f, float archY = 0f)
+        {
+            var dir = end - start;
+            var length = dir.magnitude;
+            if (length < 1e-4f || !VfxMath.IsFinite(start) || !VfxMath.IsFinite(end))
+            {
+                Visible = false;
+                return;
+            }
+            Visible = true;
+            dir /= length;
+
+            var right = Vector3.Cross(Mathf.Abs(dir.y) < 0.92f ? Vector3.up : Vector3.right, dir).normalized;
+            var up = Vector3.Cross(dir, right).normalized;
+
+            var rng = new VfxRng(seed);
+            var driftR = 0f;
+            var driftU = 0f;
+            for (var i = 0; i <= Segments; i++)
+            {
+                var u = i / (float)Segments;
+                var envelope = Mathf.Sin(u * Mathf.PI);
+                if (i > 0 && i < Segments)
+                {
+                    driftR = driftR * 0.45f + rng.Signed() * jitter;
+                    driftU = driftU * 0.45f + rng.Signed() * jitter;
+                }
+                else
+                {
+                    driftR = 0f;
+                    driftU = 0f;
+                }
+                var p = Vector3.LerpUnclamped(start, end, u) + right * (driftR * envelope) + up * (driftU * envelope);
+                p.y += archY * envelope;
+                spine[i] = p;
+            }
+
+            var min = spine[0];
+            var max = spine[0];
+            for (var i = 0; i <= Segments; i++)
+            {
+                var u = i / (float)Segments;
+                var p = spine[i];
+                var segment = i < Segments ? spine[i + 1] - p : p - spine[i - 1];
+                segment = segment.sqrMagnitude < 1e-8f ? dir : segment.normalized;
+                var toCamera = cameraPosition - p;
+                toCamera = toCamera.sqrMagnitude < 1e-8f ? Vector3.up : toCamera.normalized;
+                var side = Vector3.Cross(segment, toCamera);
+                side = side.sqrMagnitude < 1e-8f ? right : side.normalized;
+                var halfWidth = Mathf.Lerp(widthStart, widthEnd, u) * 0.5f;
+                vertices[i * 2] = p - side * halfWidth;
+                vertices[i * 2 + 1] = p + side * halfWidth;
+                min = Vector3.Min(min, p);
+                max = Vector3.Max(max, p);
+            }
+            Mesh.vertices = vertices;
+            var pad = Vector3.one * Mathf.Max(widthStart, widthEnd);
+            Mesh.bounds = new Bounds((min + max) * 0.5f, max - min + pad);
+        }
+
+        public void Dispose()
+        {
+            if (Mesh == null) return;
+            if (Application.isPlaying) Object.Destroy(Mesh);
+            else Object.DestroyImmediate(Mesh);
+        }
+    }
+
+    /// <summary>
+    /// A ribbon that follows a moving point — a blade tip, a hand, a missile, a thruster — tapering to nothing at its
+    /// tail and always turned to the camera. A fixed ring of samples, allocated once, in world space like the
+    /// lightning strip. Call <see cref="Reset"/> after a teleport, a respawn or a timeline jump, or the trail
+    /// stretches across the arena.
+    /// </summary>
+    public sealed class VfxRibbonTrail
+    {
+        public Mesh Mesh { get; }
+        public int Points { get; }
+
+        readonly Vector3[] vertices;
+        readonly Vector3[] history;
+        bool hasSamples;
+
+        public VfxRibbonTrail(int maxPoints = 20)
+        {
+            Points = Mathf.Max(4, maxPoints);
+            vertices = new Vector3[Points * 2];
+            history = new Vector3[Points];
+            var uvs = new Vector2[Points * 2];
+            for (var i = 0; i < Points; i++)
+            {
+                var u = i / (float)(Points - 1);
+                uvs[i * 2] = new Vector2(u, 0f);
+                uvs[i * 2 + 1] = new Vector2(u, 1f);
+            }
+            Mesh = new Mesh { name = "VFX Ribbon Trail", hideFlags = HideFlags.DontSave };
+            Mesh.MarkDynamic();
+            Mesh.vertices = vertices;
+            Mesh.uv = uvs;
+            Mesh.triangles = VfxGeometry.StripTriangles(Points);
+        }
+
+        /// <summary>Collapses the whole trail onto one point.</summary>
+        public void Reset(Vector3 origin)
+        {
+            for (var i = 0; i < Points; i++)
+            {
+                history[i] = origin;
+                vertices[i * 2] = origin;
+                vertices[i * 2 + 1] = origin;
+            }
+            Mesh.vertices = vertices;
+            Mesh.bounds = new Bounds(origin, Vector3.zero);
+            hasSamples = true;
+        }
+
+        /// <summary>
+        /// Moves the head to <paramref name="head"/>. A new sample is taken only once the head has moved
+        /// <paramref name="minStep"/> from the last one; until then the head sample just follows, so a slow blade does
+        /// not burn the whole ring in one place. U runs 0 at the head to 1 at the tail: fade along it in the shader.
+        /// </summary>
+        public void Push(Vector3 head, Vector3 cameraPosition, float headWidth = 0.22f, float minStep = 0.02f)
+        {
+            if (!VfxMath.IsFinite(head)) return;
+            if (!hasSamples) Reset(head);
+            if ((head - history[1]).sqrMagnitude >= minStep * minStep)
+                for (var i = Points - 1; i > 0; i--)
+                    history[i] = history[i - 1];
+            history[0] = head;
+
+            var min = head;
+            var max = head;
+            for (var i = 0; i < Points; i++)
+            {
+                var u = i / (float)(Points - 1);
+                var p = history[i];
+                Vector3 tangent;
+                if (i == 0) tangent = history[0] - history[1];
+                else if (i == Points - 1) tangent = history[Points - 2] - history[Points - 1];
+                else tangent = history[i - 1] - history[i + 1];
+                tangent = tangent.sqrMagnitude < 1e-8f ? Vector3.up : tangent.normalized;
+                var toCamera = cameraPosition - p;
+                toCamera = toCamera.sqrMagnitude < 1e-8f ? Vector3.forward : toCamera.normalized;
+                var side = Vector3.Cross(tangent, toCamera);
+                side = side.sqrMagnitude < 1e-8f ? Vector3.right : side.normalized;
+                var halfWidth = headWidth * 0.5f * (1f - u);
+                vertices[i * 2] = p - side * halfWidth;
+                vertices[i * 2 + 1] = p + side * halfWidth;
+                min = Vector3.Min(min, p);
+                max = Vector3.Max(max, p);
+            }
+            Mesh.vertices = vertices;
+            Mesh.bounds = new Bounds((min + max) * 0.5f, max - min + Vector3.one * headWidth);
+        }
+
+        public void Dispose()
+        {
+            if (Mesh == null) return;
+            if (Application.isPlaying) Object.Destroy(Mesh);
+            else Object.DestroyImmediate(Mesh);
+        }
+    }
+}

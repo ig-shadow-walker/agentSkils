@@ -1,0 +1,6 @@
+{
+  "name": "Unity 3D Game Director",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "The entry point for a whole game in Unity: plans it and runs the other unity3d-* skills in order (gameplay, graphics, effects, UI, 3D, image and audio assets, debugging, QA and release) for \"make me a game\", \"upgrade my game\", \"make it less basic\", \"polish it\", \"get it ready to ship\".",
+  "version": "1.0.0"
+}

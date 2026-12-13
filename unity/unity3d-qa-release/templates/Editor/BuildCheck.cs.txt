@@ -1,0 +1,192 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using UnityEditor;
+using UnityEditor.Build.Reporting;
+using UnityEngine;
+
+namespace Game.Release
+{
+    /// <summary>
+    /// Tools › Game › QA › Build Check: builds the player for the platform that is already selected in Build Settings, into
+    /// Builds/QACheck/ beside the Assets folder, and logs what came out — "[BuildCheck] RESULT: …", the size, the time,
+    /// every error, and the largest assets in the build. It is the only proof that the game builds: the Editor accepts
+    /// code and settings a player build refuses.
+    ///
+    /// It takes minutes and the Editor does not answer while it runs, so ask the user before starting one. It never
+    /// switches platform, changes a setting or uploads anything. The build starts on the Editor's next update, so the
+    /// menu item returns at once; "[BuildCheck] RESULT" is the line to wait for.
+    /// </summary>
+    public static class BuildCheck
+    {
+        const string Tag = "[BuildCheck]";
+        static readonly List<string> Lines = new List<string>();
+
+        [MenuItem("Tools/Game/QA/Build Check (Active Target)")]
+        public static void ReleaseBuild() => Begin(false);
+
+        [MenuItem("Tools/Game/QA/Build Check (Development Build)")]
+        public static void DevelopmentBuild() => Begin(true);
+
+        static void Log(string text)
+        {
+            var line = $"{Tag} {text}";
+            Lines.Add(line);
+            Debug.Log(line);
+        }
+
+        static void Begin(bool development)
+        {
+            Lines.Clear();
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                Log("RESULT: not started — exit Play mode first");
+                return;
+            }
+            if (EditorApplication.isCompiling || EditorUtility.scriptCompilationFailed)
+            {
+                Log("RESULT: not started — scripts are compiling or have compile errors");
+                return;
+            }
+            Log($"STARTED: {(development ? "development" : "release")} build for {EditorUserBuildSettings.activeBuildTarget}; the Editor is busy until RESULT");
+            // Not delayCall: that one can wait for ever while the Editor is hidden or its display sleeps.
+            void Once()
+            {
+                EditorApplication.update -= Once;
+                Build(development);
+            }
+            EditorApplication.update += Once;
+        }
+
+        static void Build(bool development)
+        {
+            var target = EditorUserBuildSettings.activeBuildTarget;
+            var group = BuildPipeline.GetBuildTargetGroup(target);
+            if (!BuildPipeline.IsBuildTargetSupported(group, target))
+            {
+                Log($"RESULT: not started — the {target} build module is not installed in this Editor");
+                Write();
+                return;
+            }
+
+            var scenes = EditorBuildSettings.scenes.Where(s => s.enabled && File.Exists(s.path)).Select(s => s.path).ToArray();
+            if (scenes.Length == 0)
+            {
+                Log("RESULT: not started — Build Settings has no enabled scene");
+                Write();
+                return;
+            }
+            for (var i = 0; i < UnityEngine.SceneManagement.SceneManager.sceneCount; i++)
+            {
+                var open = UnityEngine.SceneManagement.SceneManager.GetSceneAt(i);
+                if (open.isDirty) Log($"NOTE: {(string.IsNullOrEmpty(open.name) ? "the untitled scene" : open.name)} has unsaved changes; the build uses the saved file");
+            }
+
+            var root = Directory.GetParent(Application.dataPath).FullName;
+            var folder = Path.Combine(root, "Builds", "QACheck", target.ToString());
+            Directory.CreateDirectory(folder);
+            var options = new BuildPlayerOptions
+            {
+                scenes = scenes,
+                target = target,
+                targetGroup = group,
+                locationPathName = Path.Combine(folder, FileName(target)),
+                options = BuildOptions.StrictMode | (development ? BuildOptions.Development : BuildOptions.None),
+            };
+
+            BuildReport report;
+            try
+            {
+                report = BuildPipeline.BuildPlayer(options);
+            }
+            catch (Exception e)
+            {
+                Log($"RESULT: Failed — {e.GetType().Name}: {e.Message}");
+                Write();
+                return;
+            }
+
+            var summary = report.summary;
+            Log($"RESULT: {summary.result} — {summary.platform}, {Size((long)summary.totalSize)}, {summary.totalTime.TotalSeconds:0} s, " +
+                $"{summary.totalErrors} error(s), {summary.totalWarnings} warning(s)");
+            Log($"OUTPUT: {summary.outputPath}");
+            Log($"SCENES: {string.Join(", ", scenes.Select(Path.GetFileNameWithoutExtension))}");
+
+            var errors = report.steps
+                .SelectMany(step => step.messages.Where(m => m.type == LogType.Error || m.type == LogType.Exception)
+                    .Select(m => $"{step.name}: {FirstLine(m.content)}"))
+                .Distinct()
+                .ToList();
+            foreach (var error in errors.Take(15)) Log($"ERROR: {error}");
+            if (errors.Count > 15) Log($"ERROR: and {errors.Count - 15} more");
+
+            foreach (var step in report.steps.OrderByDescending(s => s.duration).Take(5))
+                Log($"STEP: {step.name} — {step.duration.TotalSeconds:0.0} s");
+
+            // What the build is made of, largest first: the list to cut from when it is too big.
+            var assets = new Dictionary<string, long>();
+            foreach (var packed in report.packedAssets)
+            foreach (var content in packed.contents)
+            {
+                var path = string.IsNullOrEmpty(content.sourceAssetPath) ? "(built-in or generated)" : content.sourceAssetPath;
+                assets.TryGetValue(path, out var bytes);
+                assets[path] = bytes + (long)content.packedSize;
+            }
+            if (assets.Count == 0) Log("ASSETS: this build reports no per-asset sizes");
+            foreach (var asset in assets.OrderByDescending(a => a.Value).Take(12))
+                Log($"ASSET: {Size(asset.Value)} — {asset.Key}");
+
+            var files = report.GetFiles();
+            foreach (var file in files.OrderByDescending(f => f.size).Take(5))
+                Log($"FILE: {Size((long)file.size)} — {Path.GetFileName(file.path)} ({file.role})");
+
+            Write();
+        }
+
+        static void Write()
+        {
+            try
+            {
+                var folder = Path.Combine(Directory.GetParent(Application.dataPath).FullName, "QAEvidence");
+                Directory.CreateDirectory(folder);
+                File.WriteAllLines(Path.Combine(folder, "build-check.txt"), Lines);
+            }
+            catch (IOException)
+            {
+                // The console has the same lines.
+            }
+        }
+
+        static string FileName(BuildTarget target)
+        {
+            var name = string.IsNullOrWhiteSpace(PlayerSettings.productName) ? "Game" : PlayerSettings.productName;
+            foreach (var c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '-');
+            switch (target)
+            {
+                case BuildTarget.StandaloneWindows:
+                case BuildTarget.StandaloneWindows64:
+                    return name + ".exe";
+                case BuildTarget.StandaloneOSX:
+                    return name + ".app";
+                case BuildTarget.StandaloneLinux64:
+                    return name + ".x86_64";
+                case BuildTarget.Android:
+                    return name + (EditorUserBuildSettings.buildAppBundle ? ".aab" : ".apk");
+                default:
+                    return name; // WebGL, iOS and consoles build into a folder
+            }
+        }
+
+        static string Size(long bytes) =>
+            bytes >= 1 << 20 ? $"{bytes / (float)(1 << 20):0.0} MB" : $"{bytes / 1024f:0} KB";
+
+        static string FirstLine(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            var end = text.IndexOf('\n');
+            var line = end < 0 ? text : text.Substring(0, end);
+            return line.Length > 240 ? line.Substring(0, 240) + "…" : line;
+        }
+    }
+}

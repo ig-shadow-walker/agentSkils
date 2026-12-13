@@ -1,0 +1,6 @@
+{
+  "name": "Unity 3D Audio Generator",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "Game audio for Unity made in code: \"add sound effects\", \"make a jump / hit / explosion / UI click sound\", \"background music loop\", \"ambience\", \"win and lose stingers\", an audio manager with volume groups, ducking and music states, baking sounds to .wav, and wiring the user's own audio files.",
+  "version": "1.0.0"
+}

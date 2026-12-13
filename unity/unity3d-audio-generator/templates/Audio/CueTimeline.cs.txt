@@ -1,0 +1,93 @@
+using System;
+using System.Collections.Generic;
+
+namespace Game.Audio
+{
+    /// <summary>A sound at a moment of an effect or ability: "impact" at 0.42 seconds.</summary>
+    [Serializable]
+    public struct TimedCue
+    {
+        public string id;
+        public float at;
+
+        public TimedCue(string id, float at)
+        {
+            this.id = id;
+            this.at = at;
+        }
+    }
+
+    /// <summary>
+    /// Sounds tied to the beats of a timeline — a spell's charge, launch, impact and tail — fired from the same clock
+    /// that drives the visuals, instead of from timers that drift apart from it.
+    ///
+    /// The rule: a cue fires when time crosses it, <c>previous &lt; cue.at &amp;&amp; current &gt;= cue.at</c>. Never
+    /// when time equals it — a frame never lands exactly on a cue — and never "once current is past it", which fires
+    /// everything again after a rewind. Feed it the effect's own time, which already slows with hit-stop and slow motion.
+    /// </summary>
+    public class CueTimeline
+    {
+        readonly List<TimedCue> cues = new List<TimedCue>();
+        float previous;
+        bool started;
+
+        /// <summary>A step longer than this, or any step backwards, is a jump: nothing fires and the cursor moves.</summary>
+        public float maxStep = 0.25f;
+
+        public IReadOnlyList<TimedCue> Cues => cues;
+
+        public CueTimeline() { }
+
+        public CueTimeline(IEnumerable<TimedCue> timed)
+        {
+            cues.AddRange(timed);
+            cues.Sort((a, b) => a.at.CompareTo(b.at));
+        }
+
+        public void Add(string id, float at)
+        {
+            cues.Add(new TimedCue(id, at));
+            cues.Sort((a, b) => a.at.CompareTo(b.at));
+        }
+
+        /// <summary>Back to before the start: call it when the effect is cast again, cancelled or swapped.</summary>
+        public void Reset()
+        {
+            started = false;
+            previous = 0f;
+        }
+
+        /// <summary>
+        /// Moves the cursor to <paramref name="time"/> and fires every cue crossed on the way. Returns false when the
+        /// move was a jump (backwards, or longer than maxStep): then nothing fired, and the caller should stop the
+        /// sounds this timeline started, so scrubbing or a restart never stacks them.
+        /// </summary>
+        public bool Advance(float time, Action<string> fire)
+        {
+            if (!started)
+            {
+                // The first step covers everything from the very start, a cue at 0 included.
+                started = true;
+                previous = Math.Min(time, 0f) - 1e-4f;
+            }
+            else if (time < previous || time - previous > maxStep)
+            {
+                previous = time;
+                return false;
+            }
+            for (var i = 0; i < cues.Count; i++)
+                if (previous < cues[i].at && time >= cues[i].at)
+                    fire(cues[i].id);
+            previous = time;
+            return true;
+        }
+
+        /// <summary>The same rule without a cursor: the ids crossed going from one time to another.</summary>
+        public static void CollectCrossed(IReadOnlyList<TimedCue> cues, float previousTime, float currentTime, List<string> crossed)
+        {
+            for (var i = 0; i < cues.Count; i++)
+                if (previousTime < cues[i].at && currentTime >= cues[i].at)
+                    crossed.Add(cues[i].id);
+        }
+    }
+}

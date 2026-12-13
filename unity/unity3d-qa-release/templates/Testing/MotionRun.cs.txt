@@ -1,0 +1,270 @@
+using System.Collections;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Events;
+
+namespace Game.Testing
+{
+    /// <summary>
+    /// Motion evidence: a short stretch of the game running, not paused, at the real gameplay camera, pictured at up
+    /// to four moments and measured every frame in between. One held picture cannot show a frozen rig, sliding feet,
+    /// a snapping transition or an effect whose beats land in the wrong order; this can.
+    ///
+    /// Drive it through real input (holdMove, tapAtStart) or through an event wired to the game's own method, never by
+    /// forcing a pose. Use one run per motion: a locomotion cycle with its start and stop, an attack with its impact
+    /// and recovery, a cast from wind-up to aftermath. Run play_test with captures: 0.
+    /// </summary>
+    public class MotionRun : TestRun
+    {
+        [Header("What moves")]
+        [Tooltip("The animated character. Empty: the Animator on (or under) the object tagged Player, if any.")]
+        public Animator animator;
+
+        [Tooltip("The object whose travel is measured. Empty: the Animator's, or the object tagged Player.")]
+        public Transform root;
+
+        [Header("How it is driven")]
+        [Tooltip("The IQaHooks state to start from. Empty: the scene as it is.")]
+        public string startState = "";
+        public int seed = 12345;
+
+        [Tooltip("Move held through real input while the motion runs.")]
+        public Vector2 holdMove;
+
+        [Tooltip("Seconds into the run at which the held move is let go (0 = held to the end): shows the stop.")]
+        public float releaseAt;
+
+        [Tooltip("Actions tapped through real input as the run starts, e.g. fire for an attack.")]
+        public string[] tapAtStart = new string[0];
+
+        [Tooltip("Called as the run starts, for motion that has no input: wire it to the game's own method.")]
+        public UnityEvent begin = new UnityEvent();
+
+        [Header("What is recorded")]
+        [Tooltip("Name for the pictures and the report.")]
+        public string label = "motion";
+
+        [Tooltip("Game seconds the run lasts. Cover at least one whole cycle of the motion.")]
+        public float duration = 2f;
+
+        [Tooltip("Seconds at which to picture the run (at most four). Empty: four, evenly spread.")]
+        public float[] pictureTimes = new float[0];
+
+        [Tooltip("Screen shape for the pictures, e.g. 16x9. Empty: the Game view's own.")]
+        public string shape = "";
+
+        [Header("Limits")]
+        [Tooltip("The root may not move further than this in one frame. A frame longer than 0.05 s is allowed more in proportion.")]
+        public float snapDistance = 1.5f;
+
+        [Tooltip("Bones may not shrink below or grow above this factor of their starting scale.")]
+        public float scaleLimit = 2f;
+
+        [Tooltip("A foot lower than this above its lowest point counts as planted.")]
+        public float plantedHeight = 0.04f;
+
+        const float LongFrame = 0.05f;
+
+        protected override IEnumerator Run()
+        {
+            if (!string.IsNullOrEmpty(startState))
+            {
+                var result = new StateResult();
+                yield return QaRig.Apply(QaLocator.Find<IQaHooks>(), startState, seed, 10f, result);
+                if (!Check(result.Ok, $"{label}: starts in {startState}", result.Problem)) yield break;
+            }
+
+            var player = GameObject.FindWithTag("Player");
+            if (animator == null && player != null) animator = player.GetComponentInChildren<Animator>();
+            if (root == null) root = animator != null ? animator.transform.root : player != null ? player.transform : null;
+            if (!Check(root != null, $"{label}: something to watch", "no Animator, no root and nothing tagged Player")) yield break;
+
+            var needsInput = holdMove != Vector2.zero || tapAtStart.Length > 0;
+            IBotControls controls = null;
+            if (needsInput)
+            {
+                controls = QaRig.Controls(gameObject, out var problem);
+                if (!Check(controls != null, $"{label}: real input available", problem)) yield break;
+                yield return Frames(2);
+            }
+
+            // What is tracked: the skinned bones when there is a rig, otherwise only the root.
+            var bones = new List<Transform>();
+            if (animator != null)
+                foreach (var t in animator.GetComponentsInChildren<Transform>())
+                    if (t != animator.transform && bones.Count < 96)
+                        bones.Add(t);
+            var startScale = new Vector3[bones.Count];
+            var lastRotation = new Quaternion[bones.Count];
+            for (var i = 0; i < bones.Count; i++)
+            {
+                startScale[i] = bones[i].lossyScale;
+                lastRotation[i] = bones[i].localRotation;
+            }
+            Transform leftFoot = null, rightFoot = null;
+            if (animator != null && animator.isHuman)
+            {
+                leftFoot = animator.GetBoneTransform(HumanBodyBones.LeftFoot);
+                rightFoot = animator.GetBoneTransform(HumanBodyBones.RightFoot);
+            }
+            if (animator == null) Info($"{label}: no Animator — only the root's travel is measured");
+
+            var times = new List<float>(pictureTimes);
+            if (times.Count == 0)
+                for (var i = 0; i < 4; i++)
+                    times.Add(duration * (i + 0.5f) / 4f);
+            times.Sort();
+            if (times.Count > 4) times.RemoveRange(4, times.Count - 4);
+
+            // Go.
+            begin.Invoke();
+            if (controls != null)
+            {
+                controls.SetMove(holdMove);
+                foreach (var action in tapAtStart) controls.Press(action);
+            }
+
+            var clips = new List<string>();
+            var stateChanges = 0;
+            var transitions = 0;
+            var lastState = 0;
+            var wasInTransition = false;
+            var rigDegrees = 0f;
+            var biggestRigFrame = 0f;
+            var travelled = 0f;
+            var worstStep = 0f;
+            var worstSnap = 0f;
+            var worstScale = 1f;
+            var notANumber = false;
+            var footSlide = 0f;
+            var plantedTravel = 0f;
+            var leftLow = float.MaxValue;
+            var rightLow = float.MaxValue;
+            var leftLast = leftFoot != null ? leftFoot.position : Vector3.zero;
+            var rightLast = rightFoot != null ? rightFoot.position : Vector3.zero;
+            var lastRoot = root.position;
+            var frames = 0;
+            var picture = 0;
+            var elapsed = 0f;
+            var released = false;
+
+            while (elapsed < duration)
+            {
+                yield return null;
+                var dt = Time.deltaTime;
+                elapsed += dt;
+                frames++;
+
+                if (controls != null && !released && releaseAt > 0f && elapsed >= releaseAt)
+                {
+                    controls.SetMove(Vector2.zero);
+                    released = true;
+                }
+
+                var position = root.position;
+                var step = Vector3.Distance(position, lastRoot);
+                travelled += step;
+                worstStep = Mathf.Max(worstStep, step);
+                // A long frame covers more ground at the same speed: measure the step as if the frame took 0.05 s.
+                worstSnap = Mathf.Max(worstSnap, step / Mathf.Max(1f, dt / LongFrame));
+                if (float.IsNaN(position.x) || float.IsNaN(position.y) || float.IsNaN(position.z)) notANumber = true;
+
+                var rigFrame = 0f;
+                for (var i = 0; i < bones.Count; i++)
+                {
+                    if (bones[i] == null) continue;
+                    rigFrame += Quaternion.Angle(lastRotation[i], bones[i].localRotation);
+                    lastRotation[i] = bones[i].localRotation;
+                    var scale = bones[i].lossyScale;
+                    for (var axis = 0; axis < 3; axis++)
+                    {
+                        if (Mathf.Abs(startScale[i][axis]) < 1e-5f) continue;
+                        var factor = Mathf.Abs(scale[axis] / startScale[i][axis]);
+                        if (float.IsNaN(factor)) notANumber = true;
+                        else worstScale = Mathf.Max(worstScale, Mathf.Max(factor, factor > 1e-5f ? 1f / factor : float.MaxValue));
+                    }
+                }
+                rigDegrees += rigFrame;
+                biggestRigFrame = Mathf.Max(biggestRigFrame, rigFrame);
+
+                // A planted foot should stay where it is on the ground while the body travels over it.
+                if (leftFoot != null && rightFoot != null)
+                {
+                    leftLow = Mathf.Min(leftLow, leftFoot.position.y);
+                    rightLow = Mathf.Min(rightLow, rightFoot.position.y);
+                    var planted = false;
+                    if (leftFoot.position.y - leftLow < plantedHeight)
+                    {
+                        footSlide += Flat(leftFoot.position - leftLast);
+                        planted = true;
+                    }
+                    if (rightFoot.position.y - rightLow < plantedHeight)
+                    {
+                        footSlide += Flat(rightFoot.position - rightLast);
+                        planted = true;
+                    }
+                    if (planted) plantedTravel += Flat(position - lastRoot);
+                    leftLast = leftFoot.position;
+                    rightLast = rightFoot.position;
+                }
+                lastRoot = position;
+
+                var clip = "";
+                if (animator != null && animator.isActiveAndEnabled && animator.runtimeAnimatorController != null)
+                {
+                    var state = animator.GetCurrentAnimatorStateInfo(0);
+                    if (frames > 1 && state.fullPathHash != lastState) stateChanges++;
+                    lastState = state.fullPathHash;
+                    var inTransition = animator.IsInTransition(0);
+                    if (inTransition && !wasInTransition) transitions++;
+                    wasInTransition = inTransition;
+                    var info = animator.GetCurrentAnimatorClipInfo(0);
+                    if (info.Length > 0 && info[0].clip != null)
+                    {
+                        clip = info[0].clip.name;
+                        if (!clips.Contains(clip)) clips.Add(clip);
+                    }
+                }
+
+                if (picture < times.Count && elapsed >= times[picture])
+                {
+                    picture++;
+                    var name = $"{label} {picture}/{times.Count} at {Num(elapsed)} s" + (clip.Length > 0 ? $" ({clip})" : "");
+                    yield return Capture(name, string.IsNullOrEmpty(shape) ? null : shape);
+                }
+            }
+            if (controls != null) controls.ReleaseAll();
+
+            // The one jump from the model's rest pose to its first animated pose is not motion: a rig that only does
+            // that is still frozen. So the biggest single frame does not count.
+            rigDegrees = Mathf.Max(0f, rigDegrees - biggestRigFrame);
+
+            Info($"{label}: frames={frames} seconds={Num(elapsed)} travelled={Num(travelled)} worstStep={Num(worstStep)} " +
+                 $"rigDegrees={Num(rigDegrees)} worstScaleFactor={Num(worstScale)} clips=[{string.Join(", ", clips)}] " +
+                 $"stateChanges={stateChanges} transitions={transitions}" +
+                 (animator != null ? $" applyRootMotion={animator.applyRootMotion}" : ""));
+
+            Check(!notANumber, $"{label}: no broken transforms", "a position or scale became NaN");
+            if (frames > 0 && elapsed / frames > 0.1f)
+                Info($"{label}: only {frames} frames in {Num(elapsed)} s — Unity ran slowly (a hidden window, a sleeping display " +
+                     "or a heavy scene), so these measures are rough; run it again with Unity in front");
+            CheckAtMost(worstSnap, snapDistance, $"{label}: the root does not snap");
+            if (bones.Count > 0)
+            {
+                CheckAtLeast(rigDegrees, 1f, $"{label}: the rig is not frozen");
+                CheckAtMost(worstScale, scaleLimit, $"{label}: no limb collapses or stretches");
+            }
+            if (holdMove != Vector2.zero)
+                CheckAtLeast(travelled, 0.3f, $"{label}: held input moves the character");
+            if (leftFoot != null && rightFoot != null && plantedTravel > 0.5f)
+            {
+                // A rough number: flat ground and a walk or run are assumed. Read it with the pictures, not instead of them.
+                var ratio = footSlide / plantedTravel;
+                Info($"{label}: footSlide={Num(footSlide)} m over {Num(plantedTravel)} m of travel with a foot down (ratio {Num(ratio)}; " +
+                     "above about 0.35 the feet are sliding — the clip's speed and the movement speed disagree, or root motion is applied twice)");
+            }
+        }
+
+        static float Flat(Vector3 v) => new Vector2(v.x, v.z).magnitude;
+    }
+}

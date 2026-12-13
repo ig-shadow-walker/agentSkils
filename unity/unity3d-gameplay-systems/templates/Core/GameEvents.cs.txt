@@ -1,0 +1,64 @@
+using System;
+using UnityEngine;
+
+namespace Game.Core
+{
+    public enum GameEventType
+    {
+        Cast,
+        Impact,
+        Pickup,
+        Boost,
+        Hit,
+        Kill,
+        Jump,
+        Land,
+        Explosion,
+        Fail,
+        Win,
+        Custom,
+    }
+
+    /// <summary>Something that happened in the game, for feel, effects, audio and UI to answer.</summary>
+    public readonly struct GameEvent
+    {
+        public readonly GameEventType Type;
+        public readonly Vector3 Position;
+
+        /// <summary>How strong, 1 = a normal one. Scales the answer (shake, volume).</summary>
+        public readonly float Magnitude;
+
+        public readonly GameObject Source;
+
+        /// <summary>Tells apart events of one type ("fireball", "coin"). May be null.</summary>
+        public readonly string Tag;
+
+        public GameEvent(GameEventType type, Vector3 position, float magnitude, GameObject source, string tag)
+        {
+            Type = type;
+            Position = position;
+            Magnitude = magnitude;
+            Source = source;
+            Tag = tag;
+        }
+    }
+
+    /// <summary>
+    /// Gameplay raises events; feel, effects, audio and UI listen. Gameplay code never calls a particle system, a
+    /// sound or a HUD directly, so each can be built, swapped and tested on its own.
+    /// Subscribe in OnEnable and unsubscribe in OnDisable.
+    /// </summary>
+    public static class GameEvents
+    {
+        public static event Action<GameEvent> Raised;
+
+        public static void Raise(GameEventType type, Vector3 position, float magnitude = 1f, GameObject source = null, string tag = null)
+        {
+            Raised?.Invoke(new GameEvent(type, position, magnitude, source, tag));
+        }
+
+        // Play tests run with domain reload off: statics outlive a play session unless they are cleared here.
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics() => Raised = null;
+    }
+}

@@ -1,0 +1,117 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Game.Core
+{
+    /// <summary>One row of the tuning table: what the game does back when an event happens.</summary>
+    [Serializable]
+    public class FeelResponse
+    {
+        public GameEventType on;
+
+        [Tooltip("Only for events with this tag. Empty = every event of the type.")]
+        public string tag;
+
+        [Tooltip("Milliseconds the world is held. 0 = none. Heavy contact only: 40–90.")]
+        public float hitstopMs;
+
+        [Tooltip("Camera trauma, 0–1, times the event's magnitude.")]
+        [Range(0f, 1f)] public float trauma;
+
+        [Tooltip("Degrees of FOV punch.")]
+        public float fovPunch;
+
+        [Tooltip("The object the event came from lights up in this colour. Clear (alpha 0) = no flash.")]
+        public Color flash = Color.clear;
+
+        public bool screenFlash;
+
+        [Tooltip("Seconds of gamepad rumble. 0 = none.")]
+        public float rumble;
+
+        [Range(0f, 1f)] public float rumbleStrength = 0.6f;
+
+        public AudioClip sound;
+        [Range(0f, 1f)] public float volume = 0.8f;
+    }
+
+    /// <summary>
+    /// Answers gameplay events with the whole feedback stack from one table, tuned in the Inspector while playing.
+    /// One in the scene. Stronger events get more layers and bigger numbers; nothing here changes the game's state.
+    /// </summary>
+    public sealed class FeelDirector : MonoBehaviour
+    {
+        public List<FeelResponse> responses = new List<FeelResponse>
+        {
+            new FeelResponse { on = GameEventType.Pickup, trauma = 0.15f },
+            new FeelResponse { on = GameEventType.Hit, hitstopMs = 70f, trauma = 0.4f, flash = Color.white, rumble = 0.18f, rumbleStrength = 0.6f },
+            new FeelResponse { on = GameEventType.Kill, hitstopMs = 40f, trauma = 0.3f, flash = Color.white },
+            new FeelResponse { on = GameEventType.Boost, fovPunch = 6f, rumble = 0.12f, rumbleStrength = 0.3f },
+            new FeelResponse { on = GameEventType.Land, trauma = 0.2f },
+            new FeelResponse { on = GameEventType.Explosion, hitstopMs = 90f, trauma = 0.7f, fovPunch = 8f, screenFlash = true, rumble = 0.25f, rumbleStrength = 0.9f },
+            new FeelResponse { on = GameEventType.Fail, trauma = 0.5f, rumble = 0.25f, rumbleStrength = 0.9f },
+        };
+
+        [Tooltip("Each sound plays this much higher or lower, at random: 0.06 = ±6%. Exact repeats sound like a machine.")]
+        public float pitchVariance = 0.06f;
+
+        [Tooltip("Sounds are this much quieter while a hit-stop holds, so the impact itself reads.")]
+        [Range(0f, 1f)] public float duckInHitstop = 0.6f;
+
+        const int Voices = 4;
+        AudioSource[] voices;
+        int nextVoice;
+        Rng rng = new Rng(7);
+
+        void OnEnable()
+        {
+            GameEvents.Raised += OnEvent;
+            if (GameFlow.Instance != null) GameFlow.Instance.RunStarted += OnRunStarted;
+        }
+
+        void OnDisable()
+        {
+            GameEvents.Raised -= OnEvent;
+            if (GameFlow.Instance != null) GameFlow.Instance.RunStarted -= OnRunStarted;
+        }
+
+        // Its own stream of the run's seed: the same run sounds the same, and feel never shifts gameplay's numbers.
+        void OnRunStarted() => rng = Rng.Game.Fork("feel");
+
+        void OnEvent(GameEvent e)
+        {
+            for (var i = 0; i < responses.Count; i++)
+            {
+                var r = responses[i];
+                if (r.on != e.Type || (!string.IsNullOrEmpty(r.tag) && r.tag != e.Tag)) continue;
+                if (r.hitstopMs > 0f) Feel.Hitstop(r.hitstopMs / 1000f);
+                if (r.trauma > 0f) Feel.Shake(r.trauma * Mathf.Max(0f, e.Magnitude));
+                if (r.fovPunch > 0f) Feel.FovPunch(r.fovPunch);
+                if (r.flash.a > 0f && e.Source != null) Feel.Flash(e.Source, r.flash);
+                if (r.screenFlash) Feel.ScreenFlash(Color.white);
+                if (r.rumble > 0f) Feel.Rumble(r.rumble, r.rumbleStrength, r.rumbleStrength * 0.5f);
+                if (r.sound != null) Play(r.sound, r.volume, e.Position);
+            }
+        }
+
+        void Play(AudioClip clip, float volume, Vector3 position)
+        {
+            if (voices == null)
+            {
+                voices = new AudioSource[Voices];
+                for (var i = 0; i < Voices; i++)
+                {
+                    voices[i] = gameObject.AddComponent<AudioSource>();
+                    voices[i].playOnAwake = false;
+                }
+            }
+            var voice = voices[nextVoice];
+            nextVoice = (nextVoice + 1) % Voices;
+            voice.pitch = 1f + rng.Signed() * pitchVariance;
+            voice.volume = volume * (TimeControl.InHitstop ? duckInHitstop : 1f);
+            voice.clip = clip;
+            voice.Play();
+        }
+    }
+}

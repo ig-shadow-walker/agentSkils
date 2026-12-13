@@ -1,0 +1,509 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+
+namespace Game.Audio.Baking
+{
+    /// <summary>
+    /// Tools › Game › Audio: turns the game's procedural sounds into .wav assets and looks after import settings.
+    ///
+    ///   Bake Procedural Audio — reads Assets/Audio/audio-bake-list.json (a default set when there is none), renders
+    ///     every sound, measures it, writes Assets/Audio/Sfx|Ui|Ambience|Music/*.wav with the right import settings
+    ///     and records the lot in Assets/Audio/audio-manifest.json.
+    ///   Wire Baked Clips Into AudioDirector — fills the scene's AudioDirector from that manifest.
+    ///   Audio Import Report — lists every AudioClip under Assets with its settings and what is wrong with them.
+    ///   Apply Import Settings — fixes those settings for the folders the bake list names (Assets/Audio by default).
+    ///
+    /// Every line it logs starts with "[SfxBaker]"; the last one is "[SfxBaker] DONE: …". It never deletes a file.
+    /// The same list and seeds give the same files, byte for byte.
+    /// </summary>
+    public static class SfxBaker
+    {
+        const string Tag = "[SfxBaker]";
+        public const string Root = "Assets/Audio";
+        public const string ListPath = Root + "/audio-bake-list.json";
+        public const string ManifestPath = Root + "/audio-manifest.json";
+
+        /// <summary>One-shots this long or shorter are decompressed when loaded; longer clips stay compressed.</summary>
+        const float ShortSeconds = 2.5f;
+        /// <summary>Clips longer than this are streamed from disk.</summary>
+        const float StreamSeconds = 30f;
+
+        static void Log(string text) => Debug.Log($"{Tag} {text}");
+
+        static string N(float value) => value.ToString("0.###", CultureInfo.InvariantCulture);
+
+        static string Db(float linear) => (linear > 0f ? 20f * Mathf.Log10(linear) : -120f).ToString("0.0", CultureInfo.InvariantCulture) + " dB";
+
+        // ─── bake ────────────────────────────────────────────────────────────────
+
+        [MenuItem("Tools/Game/Audio/Bake Procedural Audio")]
+        public static void Bake()
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                Log("DONE: nothing baked — exit Play mode first");
+                return;
+            }
+
+            var list = LoadList(out var listNote);
+            if (list == null)
+            {
+                Log($"FAIL: bake list — {listNote}");
+                Log("DONE: nothing baked");
+                return;
+            }
+            Log($"INFO: {listNote}");
+
+            var rate = list.sampleRate == 22050 || list.sampleRate == 32000 || list.sampleRate == 48000 ? list.sampleRate : 44100;
+            var manifest = new AudioManifest { sampleRate = rate };
+            var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var failed = 0;
+
+            try
+            {
+                var total = list.sounds.Count + list.music.Count + list.stingers.Count + list.ambience.Count;
+                var done = 0;
+
+                foreach (var sound in list.sounds)
+                {
+                    EditorUtility.DisplayProgressBar("Baking audio", sound.id, done++ / (float)Mathf.Max(1, total));
+                    var id = SafeId(sound.id);
+                    if (!Claim(id, sound.id, taken)) { failed++; continue; }
+                    if (!sound.custom && !AudioNames.Known<SfxPreset>(sound.preset))
+                    {
+                        Log($"FAIL: {id} — unknown preset \"{sound.preset}\". Known: {string.Join(", ", Enum.GetNames(typeof(SfxPreset)))}");
+                        failed++;
+                        continue;
+                    }
+                    var bus = AudioNames.Parse(sound.bus, AudioBus.Sfx);
+                    SfxRecipe recipe;
+                    string source;
+                    if (sound.custom)
+                    {
+                        recipe = sound.recipe ?? new SfxRecipe();
+                        recipe.wave = AudioNames.Parse(sound.wave, recipe.wave);
+                        source = "custom recipe";
+                    }
+                    else
+                    {
+                        recipe = SfxPresets.Get(AudioNames.Parse(sound.preset, SfxPreset.Jump));
+                        source = "preset " + AudioNames.Parse(sound.preset, SfxPreset.Jump);
+                    }
+                    recipe = SfxPresets.Tuned(recipe, sound.pitch, sound.length);
+                    var variants = Mathf.Clamp(sound.variants, 1, 6);
+                    for (var i = 0; i < variants; i++)
+                    {
+                        var samples = SfxPresets.RenderVariant(recipe, sound.seed, i, Mathf.Clamp01(list.variation), rate);
+                        var path = $"{Root}/{Folder(bus)}/{(variants > 1 ? $"{id}-{i + 1}" : id)}.wav";
+                        if (!Save(manifest, path, samples, rate, new ManifestClip
+                            { id = id, kind = "sfx", bus = bus.ToString(), volume = Mathf.Clamp01(sound.volume), seed = sound.seed, source = source }, null))
+                            failed++;
+                    }
+                }
+
+                foreach (var bed in list.ambience)
+                {
+                    EditorUtility.DisplayProgressBar("Baking audio", bed.id, done++ / (float)Mathf.Max(1, total));
+                    var id = SafeId(bed.id);
+                    if (!Claim(id, bed.id, taken)) { failed++; continue; }
+                    if (!AudioNames.Known<AmbienceKind>(bed.kind))
+                    {
+                        Log($"FAIL: {id} — unknown ambience \"{bed.kind}\". Known: {string.Join(", ", Enum.GetNames(typeof(AmbienceKind)))}");
+                        failed++;
+                        continue;
+                    }
+                    var kind = AudioNames.Parse(bed.kind, AmbienceKind.Wind);
+                    var samples = MusicSynth.RenderAmbience(kind, bed.seconds, bed.seed, rate);
+                    if (!Save(manifest, $"{Root}/Ambience/{id}.wav", samples, rate, new ManifestClip
+                        { id = id, kind = "ambience", bus = AudioBus.Ambience.ToString(), loop = true, volume = Mathf.Clamp01(bed.volume), seed = bed.seed, source = "ambience " + kind }, null))
+                        failed++;
+                }
+
+                foreach (var track in list.music)
+                {
+                    EditorUtility.DisplayProgressBar("Baking audio", track.id, done++ / (float)Mathf.Max(1, total));
+                    var id = SafeId(track.id);
+                    if (!Claim(id, track.id, taken)) { failed++; continue; }
+                    var recipe = track.ToRecipe();
+                    recipe.name = id;
+                    var samples = MusicSynth.RenderLoop(recipe, rate);
+                    var beats = recipe.bars * recipe.beatsPerBar;
+                    if (!Save(manifest, $"{Root}/Music/{id}.wav", samples, rate, new ManifestClip
+                        { id = id, kind = "music", bus = AudioBus.Music.ToString(), loop = true, volume = 1f, bpm = recipe.bpm, seed = recipe.seed,
+                          source = $"loop {recipe.scale} root {recipe.rootMidi} energy {N(recipe.energy)}" }, $"{beats} beats at {N(recipe.bpm)} bpm"))
+                        failed++;
+                }
+
+                foreach (var stinger in list.stingers)
+                {
+                    EditorUtility.DisplayProgressBar("Baking audio", stinger.id, done++ / (float)Mathf.Max(1, total));
+                    var id = SafeId(stinger.id);
+                    if (!Claim(id, stinger.id, taken)) { failed++; continue; }
+                    if (!AudioNames.Known<StingerKind>(stinger.kind))
+                    {
+                        Log($"FAIL: {id} — unknown stinger \"{stinger.kind}\". Known: {string.Join(", ", Enum.GetNames(typeof(StingerKind)))}");
+                        failed++;
+                        continue;
+                    }
+                    var kind = AudioNames.Parse(stinger.kind, StingerKind.Win);
+                    var samples = MusicSynth.RenderStinger(kind, Mathf.Clamp(stinger.rootMidi, 33, 69), stinger.seed, rate);
+                    if (!Save(manifest, $"{Root}/Music/{id}.wav", samples, rate, new ManifestClip
+                        { id = id, kind = "stinger", bus = AudioBus.Music.ToString(), volume = 1f, seed = stinger.seed, source = "stinger " + kind }, null))
+                        failed++;
+                }
+
+                EditorUtility.DisplayProgressBar("Baking audio", "Importing", 1f);
+                AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+                foreach (var clip in manifest.clips)
+                {
+                    var importer = AssetImporter.GetAtPath(clip.path) as AudioImporter;
+                    if (importer == null)
+                    {
+                        Log($"WARN: {clip.path} — written, but Unity did not import it as audio");
+                        continue;
+                    }
+                    Configure(importer, clip.seconds, false, true, out _);
+                }
+
+                Directory.CreateDirectory(Root);
+                File.WriteAllText(ManifestPath, JsonUtility.ToJson(manifest, true) + "\n");
+                AssetDatabase.ImportAsset(ManifestPath);
+            }
+            catch (Exception e)
+            {
+                Debug.LogException(e);
+                Log($"FAIL: stopped by {e.GetType().Name}: {e.Message}");
+                failed++;
+            }
+            finally
+            {
+                EditorUtility.ClearProgressBar();
+            }
+
+            Log($"DONE: {manifest.clips.Count} clips baked, {failed} failed — manifest {ManifestPath}");
+        }
+
+        static AudioBakeList LoadList(out string note)
+        {
+            if (!File.Exists(ListPath))
+            {
+                note = $"no {ListPath}: baking the default set (jump, land, pickup, hit, hurt, fail and three UI sounds)";
+                return AudioBakeList.Default();
+            }
+            try
+            {
+                var list = JsonUtility.FromJson<AudioBakeList>(File.ReadAllText(ListPath));
+                if (list == null)
+                {
+                    note = $"{ListPath} is empty";
+                    return null;
+                }
+                list.sounds = list.sounds ?? new List<BakeSound>();
+                list.music = list.music ?? new List<BakeMusic>();
+                list.stingers = list.stingers ?? new List<BakeStinger>();
+                list.ambience = list.ambience ?? new List<BakeAmbience>();
+                note = $"{ListPath}: {list.sounds.Count} sounds, {list.ambience.Count} ambience, {list.music.Count} music, {list.stingers.Count} stingers";
+                return list;
+            }
+            catch (Exception e)
+            {
+                note = $"{ListPath} is not valid JSON: {e.Message}";
+                return null;
+            }
+        }
+
+        /// <summary>Lower-case letters, digits, '-' and '_' only: the id is a file name and the name code plays.</summary>
+        static string SafeId(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id)) return "";
+            var chars = id.Trim().ToLowerInvariant().Select(c => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ? c : '-').ToArray();
+            return new string(chars).Trim('-');
+        }
+
+        static bool Claim(string id, string written, HashSet<string> taken)
+        {
+            if (id.Length == 0)
+            {
+                Log($"FAIL: an entry has no usable id (\"{written}\")");
+                return false;
+            }
+            if (!taken.Add(id))
+            {
+                Log($"FAIL: {id} — the id is in the list twice; the second entry was skipped");
+                return false;
+            }
+            return true;
+        }
+
+        static string Folder(AudioBus bus)
+        {
+            switch (bus)
+            {
+                case AudioBus.Ui: return "Ui";
+                case AudioBus.Ambience: return "Ambience";
+                case AudioBus.Music: return "Music";
+                case AudioBus.Voice: return "Voice";
+                default: return "Sfx";
+            }
+        }
+
+        /// <summary>Measures, refuses what is silent, clipped or would click as a loop, and writes the rest.</summary>
+        static bool Save(AudioManifest manifest, string path, float[] samples, int rate, ManifestClip entry, string extra)
+        {
+            var stats = Synth.Measure(samples, 1, rate);
+            string problem = null;
+            if (stats.rms < 0.003f) problem = $"silent (rms {N(stats.rms)})";
+            else if (stats.peak > 1f || stats.clippedShare > 0.001f) problem = $"clipped (peak {N(stats.peak)}, {N(stats.clippedShare * 100f)}% of samples at full scale)";
+
+            var seam = "";
+            if (entry.loop)
+            {
+                var loop = AudioMeasure.Loop(samples, 1, rate);
+                seam = $", seam step {N(loop.seamStep)} (largest inside {N(loop.largestStep)})";
+                if (problem == null && loop.Clicks) problem = $"the loop seam clicks: step {N(loop.seamStep)} against {N(loop.largestStep)} inside the clip";
+                else if (problem == null && loop.Fades) problem = $"the loop fades at an end: head rms {N(loop.headRms)}, tail rms {N(loop.tailRms)}, whole {N(loop.wholeRms)}";
+            }
+            if (problem != null)
+            {
+                Log($"FAIL: {path} — {problem}; not written");
+                return false;
+            }
+
+            WavFile.Write(path, samples, 1, rate);
+            entry.path = path;
+            entry.seconds = stats.seconds;
+            entry.peak = stats.peak;
+            entry.rms = stats.rms;
+            manifest.clips.Add(entry);
+            Log($"BAKED: {path} — {N(stats.seconds)} s{(extra != null ? ", " + extra : "")}, peak {N(stats.peak)} ({Db(stats.peak)}), rms {N(stats.rms)} ({Db(stats.rms)}){seam}");
+            return true;
+        }
+
+        // ─── import settings ─────────────────────────────────────────────────────
+
+        /// <summary>
+        /// The settings a clip of this length should have. Returns whether anything differs and says what; changes it
+        /// when <paramref name="apply"/>. Up to 2.5 s: Decompress On Load, ADPCM, preloaded — it plays the instant
+        /// it is asked for. Up to 30 s: Compressed In Memory, Vorbis. Longer: Streaming, Vorbis, loaded in the
+        /// background. <paramref name="mono"/> folds a short effect to one channel, which is what a sound placed in
+        /// the world needs.
+        /// </summary>
+        static bool Configure(AudioImporter importer, float seconds, bool mono, bool apply, out string difference)
+        {
+            var settings = importer.defaultSampleSettings;
+            AudioClipLoadType loadType;
+            AudioCompressionFormat format;
+            var quality = settings.quality;
+            if (seconds <= ShortSeconds)
+            {
+                loadType = AudioClipLoadType.DecompressOnLoad;
+                format = AudioCompressionFormat.ADPCM;
+            }
+            else if (seconds <= StreamSeconds)
+            {
+                loadType = AudioClipLoadType.CompressedInMemory;
+                format = AudioCompressionFormat.Vorbis;
+                quality = 0.6f;
+            }
+            else
+            {
+                loadType = AudioClipLoadType.Streaming;
+                format = AudioCompressionFormat.Vorbis;
+                quality = 0.7f;
+            }
+            var background = seconds > StreamSeconds;
+            var preload = loadType != AudioClipLoadType.Streaming;
+            var forceMono = mono && seconds <= ShortSeconds;
+
+            var differences = new List<string>();
+            if (settings.loadType != loadType) differences.Add($"load type {settings.loadType} → {loadType}");
+            if (settings.compressionFormat != format) differences.Add($"format {settings.compressionFormat} → {format}");
+            if (format == AudioCompressionFormat.Vorbis && Mathf.Abs(settings.quality - quality) > 0.15f) differences.Add($"quality {N(settings.quality)} → {N(quality)}");
+            if (preload && !settings.preloadAudioData) differences.Add("preload off → on");
+            if (importer.loadInBackground != background) differences.Add($"load in background {importer.loadInBackground} → {background}");
+            if (forceMono && !importer.forceToMono) differences.Add("stereo → mono");
+            difference = string.Join(", ", differences);
+            if (differences.Count == 0 || !apply) return differences.Count > 0;
+
+            settings.loadType = loadType;
+            settings.compressionFormat = format;
+            if (format == AudioCompressionFormat.Vorbis) settings.quality = quality;
+            if (preload) settings.preloadAudioData = true;
+            importer.defaultSampleSettings = settings;
+            importer.loadInBackground = background;
+            if (forceMono) importer.forceToMono = true;
+            importer.SaveAndReimport();
+            return true;
+        }
+
+        [MenuItem("Tools/Game/Audio/Audio Import Report")]
+        public static void Report() => Import(false);
+
+        [MenuItem("Tools/Game/Audio/Apply Import Settings")]
+        public static void Apply() => Import(true);
+
+        static void Import(bool apply)
+        {
+            if (apply && EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                Log("DONE: nothing changed — exit Play mode first");
+                return;
+            }
+            var list = LoadList(out _);
+            var folders = (list?.importFolders ?? new[] { Root }).Where(f => !string.IsNullOrEmpty(f) && AssetDatabase.IsValidFolder(f.TrimEnd('/'))).Select(f => f.TrimEnd('/')).ToArray();
+            var guids = AssetDatabase.FindAssets("t:AudioClip", new[] { "Assets" });
+            int changed = 0, wrong = 0;
+            double bytesInMemory = 0;
+
+            foreach (var guid in guids)
+            {
+                var path = AssetDatabase.GUIDToAssetPath(guid);
+                var importer = AssetImporter.GetAtPath(path) as AudioImporter;
+                var clip = AssetDatabase.LoadAssetAtPath<AudioClip>(path);
+                if (importer == null || clip == null) continue;
+
+                var inScope = folders.Any(f => path.StartsWith(f + "/", StringComparison.OrdinalIgnoreCase));
+                // Music, ambience and voice keep their channels; a short effect anywhere else is folded to mono.
+                var keepsChannels = new[] { "/Music/", "/Ambience/", "/Voice/" }.Any(f => path.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0);
+
+                var settings = importer.defaultSampleSettings;
+                if (settings.loadType == AudioClipLoadType.DecompressOnLoad) bytesInMemory += (double)clip.samples * clip.channels * 2;
+                var differs = Configure(importer, clip.length, !keepsChannels && clip.channels > 1, apply && inScope, out var difference);
+                var line = $"{path} — {N(clip.length)} s, {clip.channels} ch, {clip.frequency} Hz, {settings.loadType}, {settings.compressionFormat}";
+                if (!differs) Log($"OK: {line}");
+                else if (apply && inScope)
+                {
+                    changed++;
+                    Log($"IMPORT: {line} — changed: {difference}");
+                }
+                else
+                {
+                    wrong++;
+                    Log($"WARN: {line} — should change: {difference}{(apply ? " (outside the import folders, left alone)" : "")}");
+                }
+            }
+
+            Log($"INFO: decompressed-on-load clips hold about {N((float)(bytesInMemory / (1024.0 * 1024.0)))} MB in memory");
+            Log(apply
+                ? $"DONE: {guids.Length} clips, {changed} changed, {wrong} left with warnings — folders: {string.Join(", ", folders)}"
+                : $"DONE: {guids.Length} clips, {wrong} with settings to change");
+        }
+
+        static AudioManifest LoadManifest()
+        {
+            if (!File.Exists(ManifestPath)) return null;
+            try
+            {
+                return JsonUtility.FromJson<AudioManifest>(File.ReadAllText(ManifestPath));
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        // ─── wire ────────────────────────────────────────────────────────────────
+
+        [MenuItem("Tools/Game/Audio/Wire Baked Clips Into AudioDirector")]
+        public static void Wire()
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                Log("DONE: nothing wired — exit Play mode first");
+                return;
+            }
+            var manifest = LoadManifest();
+            if (manifest == null || manifest.clips == null || manifest.clips.Count == 0)
+            {
+                Log($"FAIL: no clips in {ManifestPath} — run Tools › Game › Audio › Bake Procedural Audio first");
+                Log("DONE: nothing wired");
+                return;
+            }
+
+            var director = Resources.FindObjectsOfTypeAll<AudioDirector>()
+                .FirstOrDefault(d => d != null && d.gameObject.scene.IsValid() && !EditorUtility.IsPersistent(d));
+            if (director == null)
+            {
+                var go = new GameObject("Audio");
+                Undo.RegisterCreatedObjectUndo(go, "Add AudioDirector");
+                director = Undo.AddComponent<AudioDirector>(go);
+                Log("INFO: no AudioDirector in the open scene; added one on a new object called \"Audio\"");
+            }
+            Undo.RecordObject(director, "Wire baked audio");
+
+            int cues = 0, tracks = 0, missing = 0;
+            foreach (var group in manifest.clips.GroupBy(c => c.id))
+            {
+                var first = group.First();
+                var clips = new List<AudioClip>();
+                foreach (var entry in group.OrderBy(c => c.path, StringComparer.Ordinal))
+                {
+                    var clip = AssetDatabase.LoadAssetAtPath<AudioClip>(entry.path);
+                    if (clip != null) clips.Add(clip);
+                    else
+                    {
+                        missing++;
+                        Log($"WARN: {entry.path} — in the manifest but not in the project; bake again");
+                    }
+                }
+                if (clips.Count == 0) continue;
+
+                if (first.kind == "music")
+                {
+                    var state = director.music.Find(m => m.id == first.id);
+                    if (state == null)
+                    {
+                        state = new MusicState { id = first.id, volume = Mathf.Clamp01(first.volume) };
+                        director.music.Add(state);
+                    }
+                    state.loop = clips[0];
+                    state.bpm = first.bpm;
+                    tracks++;
+                    continue;
+                }
+
+                var bus = AudioNames.Parse(first.bus, AudioBus.Sfx);
+                var cue = director.cues.Find(c => c.id == first.id);
+                if (cue == null)
+                {
+                    // A new cue gets the rules of its kind; an existing one keeps the rules it was given.
+                    cue = new AudioCue { id = first.id, bus = bus, volume = Mathf.Clamp01(first.volume) };
+                    if (first.kind == "ambience")
+                    {
+                        cue.loop = true;
+                        cue.pitchVariance = 0f;
+                        cue.maxVoices = 1;
+                        cue.priority = 32;
+                    }
+                    else if (first.kind == "stinger")
+                    {
+                        cue.pitchVariance = 0f;
+                        cue.maxVoices = 1;
+                        cue.priority = 0;
+                    }
+                    else if (bus == AudioBus.Ui)
+                    {
+                        cue.pitchVariance = 0.02f;
+                        cue.maxVoices = 2;
+                    }
+                    director.cues.Add(cue);
+                }
+                cue.clips = clips.ToArray();
+                cues++;
+            }
+
+            EditorUtility.SetDirty(director);
+            if (director.gameObject.scene.IsValid()) EditorSceneManager.MarkSceneDirty(director.gameObject.scene);
+            if (Resources.FindObjectsOfTypeAll<ProceduralAudioBank>().Any(b => b != null && b.gameObject.scene.IsValid() && !EditorUtility.IsPersistent(b)))
+                Log("INFO: a ProceduralAudioBank is still in the scene. Baked cues win over it; remove it once every sound it makes is baked.");
+            Log($"DONE: wired {cues} cues and {tracks} music states into \"{director.gameObject.name}\" in scene \"{director.gameObject.scene.name}\"" +
+                $"{(missing > 0 ? $", {missing} clips missing" : "")} — the scene has unsaved changes: save it");
+        }
+    }
+}

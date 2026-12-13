@@ -1,0 +1,349 @@
+using System.Collections.Generic;
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.SceneManagement;
+
+namespace Game.Rendering.EditorTools
+{
+    /// <summary>
+    /// The look of the open scene, set up from menu items so it can be run again after a change: lighting, ambient
+    /// light, fog, sky and reflections. Works on every render pipeline. Each item logs what it did, and what was
+    /// there before, on lines that start with "[GameLook]" (read them with console_logs). Tune the constants at
+    /// the top to the game's art direction before running: these defaults are a clean daylight starting point.
+    /// </summary>
+    public static class LookSetup
+    {
+        const string Menu = "Tools/Game/Graphics/Look/";
+        const string Tag = "[GameLook]";
+        public const string Folder = "Assets/Art/Look";
+
+        // ─── art direction: change these, then run the menu items again ──────────
+        static readonly Color KeyColor = new Color(1f, 0.956f, 0.84f);
+        static readonly Color FillColor = new Color(0.62f, 0.74f, 1f);
+        static readonly Color RimColor = new Color(1f, 0.97f, 0.92f);
+        const float KeyIntensity = 1.3f;
+        const float FillIntensity = 0.35f;
+        const float RimIntensity = 0.9f;
+        static readonly Color SkyTop = new Color(0.227f, 0.435f, 0.69f);
+        static readonly Color SkyHorizon = new Color(0.812f, 0.894f, 0.961f);
+        static readonly Color GroundBounce = new Color(0.32f, 0.3f, 0.27f);
+        const float FogDensity = 0.008f;
+
+        static bool Editing(string what)
+        {
+            if (!EditorApplication.isPlayingOrWillChangePlaymode) return true;
+            Debug.LogWarning($"{Tag} {what}: exit Play mode first; changes made while playing are lost.");
+            return false;
+        }
+
+        // ─── lighting ────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Key, fill and rim, placed from the main camera's point of view: the key defines form and casts the
+        /// shadows, the fill keeps gameplay objects legible, the rim separates them from the background.
+        /// </summary>
+        [MenuItem(Menu + "Three-Point Lighting")]
+        public static void ThreePointLighting()
+        {
+            if (!Editing("Three-Point Lighting")) return;
+            var camera = Camera.main;
+            var forward = camera != null ? Vector3.ProjectOnPlane(camera.transform.forward, Vector3.up) : Vector3.forward;
+            forward = forward.sqrMagnitude > 1e-4f ? forward.normalized : Vector3.forward;
+            var right = Vector3.Cross(Vector3.up, forward);
+
+            var rig = GameObject.Find("Lighting Rig");
+            if (rig == null)
+            {
+                rig = new GameObject("Lighting Rig");
+                Undo.RegisterCreatedObjectUndo(rig, "Three-Point Lighting");
+            }
+
+            // The scene's own sun stays the key, so nothing else that points at it breaks.
+            var key = RenderSettings.sun != null && RenderSettings.sun.isActiveAndEnabled ? RenderSettings.sun : null;
+            if (key == null)
+            {
+                foreach (var light in SceneLights())
+                {
+                    if (light.type != LightType.Directional || light.transform.IsChildOf(rig.transform)) continue;
+                    key = light;
+                    break;
+                }
+            }
+            var reusedKey = key != null;
+            if (key == null) key = RigLight(rig, "Key Light");
+            Aim(key, "Key Light", right * 0.6f + forward * 0.5f + Vector3.down * 0.75f, KeyColor, KeyIntensity, LightShadows.Soft);
+            key.shadowStrength = 0.85f;
+            RenderSettings.sun = key;
+
+            var fill = RigLight(rig, "Fill Light");
+            Aim(fill, "Fill Light", -right * 0.7f + forward * 0.5f + Vector3.down * 0.25f, FillColor, FillIntensity, LightShadows.None);
+            var rim = RigLight(rig, "Rim Light");
+            Aim(rim, "Rim Light", -forward * 0.8f + right * 0.2f + Vector3.down * 0.45f, RimColor, RimIntensity, LightShadows.None);
+
+            var shadowCasters = 0;
+            foreach (var light in SceneLights())
+                if (light.isActiveAndEnabled && light.shadows != LightShadows.None) shadowCasters++;
+            EditorSceneManager.MarkSceneDirty(SceneManager.GetActiveScene());
+            Debug.Log($"{Tag} Three-point lighting set from {(camera != null ? "the main camera's view" : "world axes (no main camera)")}: " +
+                      $"key {(reusedKey ? "(the scene's existing sun, re-aimed)" : "(new)")} {KeyIntensity}, fill {FillIntensity}, rim {RimIntensity}. " +
+                      $"Shadow-casting lights in the scene: {shadowCasters} (budget: 2 on desktop, 1 on mobile).");
+        }
+
+        static Light RigLight(GameObject rig, string name)
+        {
+            var child = rig.transform.Find(name);
+            if (child != null && child.TryGetComponent<Light>(out var existing)) return existing;
+            var go = new GameObject(name);
+            Undo.RegisterCreatedObjectUndo(go, "Three-Point Lighting");
+            go.transform.SetParent(rig.transform, false);
+            var light = go.AddComponent<Light>();
+            light.type = LightType.Directional;
+            return light;
+        }
+
+        static void Aim(Light light, string role, Vector3 direction, Color color, float intensity, LightShadows shadows)
+        {
+            Undo.RecordObject(light, "Three-Point Lighting");
+            Undo.RecordObject(light.transform, "Three-Point Lighting");
+            light.type = LightType.Directional;
+            light.color = color;
+            light.intensity = intensity;
+            light.shadows = shadows;
+            light.transform.rotation = Quaternion.LookRotation(direction.normalized, Vector3.up);
+            EditorUtility.SetDirty(light);
+        }
+
+        // ─── ambient, fog, sky ───────────────────────────────────────────────────
+
+        /// <summary>
+        /// A gradient sky (when the Game/Gradient Sky shader is in the project), three-colour ambient light taken
+        /// from it, and fog in the horizon's colour. Edit the sky material's colours and run this again to bring
+        /// ambient and fog back in step. Fog shows depth and mood; it does not stand in for an empty world.
+        /// </summary>
+        [MenuItem(Menu + "Environment")]
+        public static void Environment()
+        {
+            if (!Editing("Environment")) return;
+            var before = $"ambient {RenderSettings.ambientMode}, fog {(RenderSettings.fog ? RenderSettings.fogMode.ToString() : "off")}, " +
+                         $"skybox {(RenderSettings.skybox != null ? RenderSettings.skybox.name : "none")}";
+            Color top = SkyTop, horizon = SkyHorizon;
+            var skyNote = "the skybox was left as it is (add the Game/Gradient Sky shader for an authored sky)";
+            var shader = Shader.Find("Game/Gradient Sky");
+            if (shader != null)
+            {
+                EnsureFolder(Folder);
+                var path = Folder + "/GradientSky.mat";
+                var sky = AssetDatabase.LoadAssetAtPath<Material>(path);
+                if (sky == null)
+                {
+                    sky = new Material(shader) { name = "GradientSky" };
+                    sky.SetColor("_TopColor", SkyTop);
+                    sky.SetColor("_HorizonColor", SkyHorizon);
+                    AssetDatabase.CreateAsset(sky, path);
+                }
+                else
+                {
+                    if (sky.HasProperty("_TopColor")) top = sky.GetColor("_TopColor");
+                    if (sky.HasProperty("_HorizonColor")) horizon = sky.GetColor("_HorizonColor");
+                }
+                RenderSettings.skybox = sky;
+                skyNote = $"sky material {path}";
+            }
+
+            RenderSettings.ambientMode = AmbientMode.Trilight;
+            RenderSettings.ambientSkyColor = Color.Lerp(top, Color.white, 0.25f) * 0.9f;
+            RenderSettings.ambientEquatorColor = horizon * 0.55f;
+            RenderSettings.ambientGroundColor = GroundBounce * 0.6f;
+            RenderSettings.fog = true;
+            RenderSettings.fogMode = FogMode.ExponentialSquared;
+            RenderSettings.fogDensity = FogDensity;
+            RenderSettings.fogColor = Color.Lerp(horizon, top, 0.15f);
+            DynamicGI.UpdateEnvironment();
+            EditorSceneManager.MarkSceneDirty(SceneManager.GetActiveScene());
+            Debug.Log($"{Tag} Environment set: three-colour ambient, exponential-squared fog at density {FogDensity}, {skyNote}. Before: {before}. " +
+                      "Check that hazards and rewards still read against the fog and the horizon.");
+        }
+
+        // ─── reflections ─────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// One reflection probe around the whole scene, baked to a cubemap that is also set as the scene's default
+        /// reflection. Metals and glossy surfaces read as flat grey without something to reflect; this is that
+        /// something, without baking lighting. Run it again after the sky or the big shapes change.
+        /// </summary>
+        [MenuItem(Menu + "Bake Reflection Probe")]
+        public static void BakeReflectionProbe()
+        {
+            if (!Editing("Bake Reflection Probe")) return;
+            var scene = SceneManager.GetActiveScene();
+            var bounds = SceneBounds();
+            var go = GameObject.Find("Scene Reflection Probe");
+            if (go == null)
+            {
+                go = new GameObject("Scene Reflection Probe");
+                Undo.RegisterCreatedObjectUndo(go, "Bake Reflection Probe");
+            }
+            if (!go.TryGetComponent<ReflectionProbe>(out var probe)) probe = go.AddComponent<ReflectionProbe>();
+            go.transform.position = bounds.center + Vector3.up * Mathf.Max(1f, bounds.extents.y * 0.5f);
+            probe.mode = ReflectionProbeMode.Custom;
+            probe.renderDynamicObjects = true; // or only objects marked static would be in the picture
+            probe.size = bounds.size + Vector3.one * 20f;
+            probe.center = bounds.center - go.transform.position;
+            probe.resolution = 128;
+            probe.hdr = true;
+            probe.boxProjection = false;
+
+            EnsureFolder(Folder);
+            var sceneName = string.IsNullOrEmpty(scene.name) ? "Untitled" : scene.name;
+            var path = $"{Folder}/{sceneName}-Reflection.exr";
+            if (!Lightmapping.BakeReflectionProbe(probe, path))
+            {
+                Debug.LogError($"{Tag} The reflection probe could not be baked to {path}.");
+                return;
+            }
+            AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
+            var texture = AssetDatabase.LoadAssetAtPath<Texture>(path);
+            if (texture != null && texture.dimension != TextureDimension.Cube && AssetImporter.GetAtPath(path) is TextureImporter importer)
+            {
+                importer.textureShape = TextureImporterShape.TextureCube;
+                importer.SaveAndReimport();
+                texture = AssetDatabase.LoadAssetAtPath<Texture>(path);
+            }
+            if (texture == null || texture.dimension != TextureDimension.Cube)
+            {
+                Debug.LogError($"{Tag} {path} was baked but did not import as a cubemap; set its Texture Shape to Cube.");
+                return;
+            }
+            probe.customBakedTexture = texture;
+            RenderSettings.defaultReflectionMode = DefaultReflectionMode.Custom;
+            RenderSettings.customReflectionTexture = texture;
+            EditorUtility.SetDirty(probe);
+            EditorSceneManager.MarkSceneDirty(scene);
+            Debug.Log($"{Tag} Reflection probe baked to {path} ({probe.resolution} px) and set as the scene's default reflection. " +
+                      "Bake again when the sky or the large shapes change.");
+        }
+
+        // ─── grounding ───────────────────────────────────────────────────────────
+
+        /// <summary>A soft blob shadow under each selected object: grounding for what does not earn a shadow map.</summary>
+        [MenuItem(Menu + "Contact Shadow For Selection")]
+        public static void ContactShadowForSelection()
+        {
+            if (!Editing("Contact Shadow")) return;
+            var shader = Shader.Find("Game/Contact Shadow");
+            if (shader == null)
+            {
+                Debug.LogError($"{Tag} The Game/Contact Shadow shader is not in the project: write it from the skill's templates/Shaders/ContactShadow.shader.txt first.");
+                return;
+            }
+            EnsureFolder(Folder);
+            var path = Folder + "/ContactShadow.mat";
+            var material = AssetDatabase.LoadAssetAtPath<Material>(path);
+            if (material == null)
+            {
+                material = new Material(shader) { name = "ContactShadow" };
+                AssetDatabase.CreateAsset(material, path);
+            }
+            var added = 0;
+            foreach (var selected in Selection.gameObjects)
+            {
+                if (EditorUtility.IsPersistent(selected) || selected.GetComponentInChildren<ContactShadowBlob>() != null) continue;
+                var size = BoundsOf(selected).size;
+                var blob = ContactShadowBlob.Attach(selected.transform, material, Mathf.Max(0.2f, Mathf.Max(size.x, size.z) * 0.6f));
+                Undo.RegisterCreatedObjectUndo(blob.gameObject, "Contact Shadow");
+                added++;
+            }
+            Debug.Log(added > 0
+                ? $"{Tag} Contact shadow added under {added} object(s), material {path}. Set its Ground layers so it ignores the object itself."
+                : $"{Tag} Select one or more scene objects without a contact shadow first.");
+        }
+
+        // ─── report ──────────────────────────────────────────────────────────────
+
+        /// <summary>The scene's look in one log entry: what to check before changing it, and what to report after.</summary>
+        [MenuItem(Menu + "Report")]
+        public static void Report()
+        {
+            var sb = new StringBuilder();
+            var pipeline = GraphicsSettings.currentRenderPipeline;
+            sb.AppendLine($"{Tag} Look report for scene \"{SceneManager.GetActiveScene().name}\"");
+            sb.AppendLine($"pipeline: {(pipeline != null ? pipeline.GetType().Name + " (" + pipeline.name + ")" : "Built-in")}; " +
+                          $"colour space: {PlayerSettings.colorSpace}{(PlayerSettings.colorSpace == ColorSpace.Linear ? "" : " — set Linear: PBR and HDR bloom need it")}; " +
+                          $"quality level: {QualitySettings.names[QualitySettings.GetQualityLevel()]}");
+            int total = 0, shadowCasters = 0;
+            foreach (var light in SceneLights())
+            {
+                if (!light.isActiveAndEnabled) continue;
+                total++;
+                if (light.shadows != LightShadows.None) shadowCasters++;
+                sb.AppendLine($"light: {light.name} — {light.type}, intensity {light.intensity:0.##}, colour #{ColorUtility.ToHtmlStringRGB(light.color)}, shadows {light.shadows}");
+            }
+            sb.AppendLine($"lights: {total} active, {shadowCasters} casting shadows (budget: 2 on desktop, 1 on mobile); sun: {(RenderSettings.sun != null ? RenderSettings.sun.name : "none")}");
+            sb.AppendLine($"ambient: {RenderSettings.ambientMode}, intensity {RenderSettings.ambientIntensity:0.##}; " +
+                          $"fog: {(RenderSettings.fog ? $"{RenderSettings.fogMode}, density {RenderSettings.fogDensity:0.####}, colour #{ColorUtility.ToHtmlStringRGB(RenderSettings.fogColor)}" : "off")}; " +
+                          $"skybox: {(RenderSettings.skybox != null ? RenderSettings.skybox.name + " (" + RenderSettings.skybox.shader.name + ")" : "none")}");
+            var probes = 0;
+            foreach (var root in SceneManager.GetActiveScene().GetRootGameObjects())
+                probes += root.GetComponentsInChildren<ReflectionProbe>(true).Length;
+            sb.AppendLine($"reflections: {probes} probe(s); default reflection {RenderSettings.defaultReflectionMode}, intensity {RenderSettings.reflectionIntensity:0.##}");
+            var camera = Camera.main;
+            sb.AppendLine(camera != null
+                ? $"main camera: {camera.name}, fov {camera.fieldOfView:0.#}, HDR {(camera.allowHDR ? "allowed" : "off")}, MSAA {(camera.allowMSAA ? "allowed" : "off")}, far plane {camera.farClipPlane:0}"
+                : "main camera: none tagged MainCamera");
+            var bounds = SceneBounds();
+            sb.Append($"scene bounds: centre {bounds.center}, size {bounds.size}");
+            Debug.Log(sb.ToString());
+        }
+
+        // ─── shared ──────────────────────────────────────────────────────────────
+
+        static IEnumerable<Light> SceneLights()
+        {
+            for (var s = 0; s < SceneManager.sceneCount; s++)
+            {
+                var scene = SceneManager.GetSceneAt(s);
+                if (!scene.isLoaded) continue;
+                foreach (var root in scene.GetRootGameObjects())
+                    foreach (var light in root.GetComponentsInChildren<Light>(true))
+                        yield return light;
+            }
+        }
+
+        public static Bounds BoundsOf(GameObject root)
+        {
+            var renderers = root.GetComponentsInChildren<Renderer>();
+            if (renderers.Length == 0) return new Bounds(root.transform.position, Vector3.one);
+            var bounds = renderers[0].bounds;
+            for (var i = 1; i < renderers.Length; i++) bounds.Encapsulate(renderers[i].bounds);
+            return bounds;
+        }
+
+        public static Bounds SceneBounds()
+        {
+            var any = false;
+            var bounds = new Bounds(Vector3.zero, Vector3.one * 10f);
+            foreach (var root in SceneManager.GetActiveScene().GetRootGameObjects())
+            {
+                foreach (var renderer in root.GetComponentsInChildren<Renderer>())
+                {
+                    if (!renderer.enabled || renderer is ParticleSystemRenderer) continue;
+                    if (any) bounds.Encapsulate(renderer.bounds);
+                    else bounds = renderer.bounds;
+                    any = true;
+                }
+            }
+            return bounds;
+        }
+
+        public static void EnsureFolder(string path)
+        {
+            if (AssetDatabase.IsValidFolder(path)) return;
+            var parent = System.IO.Path.GetDirectoryName(path)?.Replace('\\', '/');
+            if (!string.IsNullOrEmpty(parent)) EnsureFolder(parent);
+            AssetDatabase.CreateFolder(string.IsNullOrEmpty(parent) ? "Assets" : parent, System.IO.Path.GetFileName(path));
+        }
+    }
+}

@@ -1,0 +1,719 @@
+// Uncomment to use TextMeshPro for every label (the same line is at the top of each UI script that has labels).
+// #define GAME_UI_TMP
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using Game.UI;
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.UI;
+#if GAME_UI_TMP
+using Label = TMPro.TMP_Text;
+#else
+using Label = UnityEngine.UI.Text;
+#endif
+
+namespace Game.Testing
+{
+    /// <summary>
+    /// A play test of the interface's layout and wiring, for play_test (captures: 0). It checks what a picture alone
+    /// does not prove: everything is on screen and the things a player reads or presses are inside the safe area,
+    /// the HUD's clusters do not overlap each other or cover the play area, the longest values still fit and move
+    /// nothing, touch targets are big enough, far enough apart and really send values, pause holds time and gives
+    /// it back, and every menu opens with a button selected. Then it pictures the screens it is told to.
+    ///
+    /// Fields left empty are found in the scene; parts the game does not have are skipped, not failed.
+    /// </summary>
+    public class UiLayoutTest : TestRun
+    {
+        [Serializable]
+        public class LongValue
+        {
+            public Label label;
+            [Tooltip("The longest text this label will ever show: the top score, the longest objective, a translated string.")]
+            public string text;
+        }
+
+        [Serializable]
+        public class Shot
+        {
+            public string name = "hud wide";
+            [Tooltip("\"16x9\", \"9x16\", \"4x3\"… Empty = the Game view's own shape.")]
+            public string shape = "16x9";
+            public UiScreen screen = UiScreen.Playing;
+            [Tooltip("Show the touch controls in this picture, as a phone would.")]
+            public bool touchControls;
+        }
+
+        [Header("What to test (empty = found in the scene)")]
+        public Canvas canvas;
+        public HudView hud;
+        public ScreenFlow flow;
+        public TouchControls touch;
+
+        [Header("HUD layout")]
+        [Tooltip("The HUD's clusters (top left, top right, …). None may overlap another or reach into the play area.")]
+        public RectTransform[] zones = new RectTransform[0];
+        [Tooltip("Clusters that only show for a moment (banners, prompts): they may cross the play area, never each other.")]
+        public RectTransform[] passingZones = new RectTransform[0];
+        [Tooltip("Other screen shapes the clusters are laid out at and checked for overlap, with the touch controls, banner and prompt up. The Game view is not resized: the canvas is given that shape for a few frames.")]
+        public string[] otherShapes = { "16x9", "9x16" };
+        [Tooltip("The part of the screen the player watches, as fractions of the screen from the bottom left. Lasting HUD stays out of it.")]
+        public Rect playArea = new Rect(0.25f, 0.2f, 0.5f, 0.55f);
+        [Tooltip("Full-bleed art that is meant to reach past the safe area or the screen: scrims, vignettes, backgrounds.")]
+        public RectTransform[] fullBleed = new RectTransform[0];
+
+        [Header("Safe area")]
+        [Tooltip("Pretend the device has a notch and a home bar, and check that text and controls stay clear of them.")]
+        public bool simulateInsets = true;
+        public Rect simulatedSafeArea = new Rect(0.05f, 0.035f, 0.9f, 0.93f);
+
+        [Header("Text")]
+        public List<LongValue> longestValues = new List<LongValue>();
+
+        [Header("Touch")]
+        [Tooltip("The smallest side of a touch target as a fraction of the screen's longer side. 0.052 is about 44 points on a phone, or 100 units on a 1920 wide canvas.")]
+        public float minTouchSize = 0.052f;
+        [Tooltip("The smallest gap between two touch targets, same measure. 0.009 is about 8 points.")]
+        public float minTouchGap = 0.009f;
+
+        [Header("Pictures (four at most in one play test)")]
+        public List<Shot> shots = new List<Shot>
+        {
+            new Shot { name = "hud wide", shape = "16x9", screen = UiScreen.Playing },
+            new Shot { name = "hud phone upright", shape = "9x16", screen = UiScreen.Playing, touchControls = true },
+            new Shot { name = "pause wide", shape = "16x9", screen = UiScreen.Paused },
+            new Shot { name = "lost phone upright", shape = "9x16", screen = UiScreen.Lost, touchControls = true },
+        };
+
+        readonly List<string> problems = new List<string>();
+
+        protected override IEnumerator Run()
+        {
+            if (canvas == null) canvas = First(UiUtil.All<Canvas>(), c => c.isRootCanvas);
+            if (hud == null) hud = First(UiUtil.All<HudView>(true), null);
+            if (flow == null) flow = First(UiUtil.All<ScreenFlow>(), null);
+            if (touch == null) touch = First(UiUtil.All<TouchControls>(true), null);
+
+            if (!Check(canvas != null, "there is a Canvas")) yield break;
+            Info("screen", $"{Screen.width}x{Screen.height}");
+            CheckStructure();
+
+            if (flow != null) yield return Open(UiScreen.Playing);
+            if (touch != null) touch.SetVisible(true);
+            yield return Frames(2);
+
+            // 1. Where things are, with the HUD as the game set it up.
+            CheckOnScreen("HUD");
+            yield return CheckSafeArea("HUD");
+            CheckZones("HUD clusters, as set up");
+
+            // 2. The longest values, with the banner and the prompt up: nothing may be cut off, spill, move or collide.
+            var before = Snapshot();
+            var originals = new string[longestValues.Count];
+            for (var i = 0; i < longestValues.Count; i++)
+            {
+                var value = longestValues[i];
+                if (value.label == null) continue;
+                originals[i] = value.label.text;
+                Write(value.label, value.text);
+            }
+            if (hud != null)
+            {
+                hud.ShowBanner(LongestFor(hud.bannerLabel, "Banner"), UiRole.Objective, 30f);
+                hud.ShowPrompt(LongestFor(hud.promptLabel, "Prompt"));
+            }
+            yield return RealSeconds(0.4f);
+            Canvas.ForceUpdateCanvases();
+            if (longestValues.Count == 0) Info("No longest values were given, so text fit is checked with the text showing now.");
+            CheckText(longestValues.Count > 0 ? "with the longest values" : "as set up");
+            CheckMoved(before);
+            CheckZones("HUD clusters, with the longest values, banner and prompt");
+            for (var i = 0; i < longestValues.Count; i++)
+                if (longestValues[i].label != null)
+                    Write(longestValues[i].label, originals[i]);
+            if (hud != null)
+            {
+                hud.HideBanner();
+                hud.HidePrompt();
+            }
+            yield return RealSeconds(0.3f);
+
+            // 2b. The same clusters on screens of other shapes: a prompt that fits between the thumbs on a wide
+            // screen has nowhere to go on a phone held upright.
+            yield return CheckShapes();
+
+            // 3. Touch controls: size, spacing, and that they send something.
+            if (touch != null)
+            {
+                CheckTouch();
+                touch.Refresh(); // back to showing only where the game shows them
+            }
+            else Info("No TouchControls in the scene: touch checks skipped.");
+
+            // 4. The screens: time, focus, and each one's layout.
+            if (flow != null) yield return CheckFlow();
+            else Info("No ScreenFlow in the scene: pause and menu checks skipped.");
+
+            // 5. Pictures, while the HUD still shows the game's own values.
+            var taken = 0;
+            foreach (var shot in shots)
+            {
+                if (taken >= 4) break;
+                if (shot.screen != UiScreen.Playing && (flow == null || !Has(shot.screen))) continue;
+                if (flow != null) yield return Open(shot.screen);
+                if (touch != null)
+                {
+                    if (shot.touchControls) touch.SetVisible(true);
+                    else touch.Refresh();
+                    yield return Frames(1);
+                }
+                yield return Capture(shot.name, string.IsNullOrEmpty(shot.shape) ? null : shot.shape);
+                taken++;
+            }
+            if (touch != null) touch.Refresh();
+            if (flow != null) yield return Open(UiScreen.Playing);
+
+            // 6. A restart leaves nothing behind. Last, because it wipes what the HUD was showing.
+            if (hud != null) yield return CheckReset();
+        }
+
+        // ─── structure ───────────────────────────────────────────────────────────
+
+        void CheckStructure()
+        {
+            var scaler = canvas.GetComponent<CanvasScaler>();
+            Check(scaler != null && scaler.uiScaleMode == CanvasScaler.ScaleMode.ScaleWithScreenSize,
+                "the Canvas scales with the screen size",
+                scaler == null ? "the root Canvas has no CanvasScaler" : $"its CanvasScaler is set to {scaler.uiScaleMode}, so sizes are fixed pixels");
+            Info("canvas", $"{canvas.renderMode}, {UiUtil.All<Canvas>().Count} canvas(es), scale {Num(canvas.scaleFactor)}");
+
+            var systems = UiUtil.All<EventSystem>();
+            if (Check(systems.Count == 1, "there is exactly one EventSystem", $"found {systems.Count}"))
+            {
+                var module = systems[0].GetComponent<BaseInputModule>();
+                var name = module != null ? module.GetType().Name : "none";
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+                Check(name == "InputSystemUIInputModule", "the EventSystem's input module matches the Input System package",
+                    $"it has {name}; with only the Input System active, buttons need InputSystemUIInputModule");
+#elif ENABLE_LEGACY_INPUT_MANAGER && !ENABLE_INPUT_SYSTEM
+                Check(name == "StandaloneInputModule", "the EventSystem's input module matches the old Input Manager",
+                    $"it has {name}; with only the Input Manager active, buttons need StandaloneInputModule");
+#else
+                Check(module != null, "the EventSystem has an input module", "none on it");
+#endif
+            }
+
+            // A see-through graphic that still takes raycasts swallows the drags and clicks meant for the game.
+            problems.Clear();
+            var screenArea = (float)Screen.width * Screen.height;
+            foreach (var graphic in canvas.GetComponentsInChildren<Graphic>(false))
+            {
+                if (!graphic.raycastTarget || graphic.GetComponentInParent<Selectable>() != null) continue;
+                if (graphic.GetComponentInParent<TouchStick>() != null || graphic.GetComponentInParent<TouchButton>() != null) continue;
+                if (hud == null || !graphic.transform.IsChildOf(hud.transform)) continue;
+                var rect = UiUtil.ScreenRect(graphic.rectTransform);
+                if (rect.width * rect.height > screenArea * 0.02f) problems.Add(graphic.name);
+            }
+            Check(problems.Count == 0, "HUD graphics leave clicks and drags to the game",
+                $"Raycast Target is on for: {Some(problems)} — turn it off on everything in the HUD that is not a control");
+        }
+
+        // ─── on screen, in the safe area ─────────────────────────────────────────
+
+        void CheckOnScreen(string what)
+        {
+            problems.Clear();
+            var screen = new Rect(-1.5f, -1.5f, Screen.width + 3f, Screen.height + 3f);
+            foreach (var graphic in canvas.GetComponentsInChildren<Graphic>(false))
+            {
+                if (!UiUtil.Visible(graphic) || Exempt(graphic.transform) || Clipped(graphic.transform)) continue;
+                var rect = UiUtil.ScreenRect(graphic.rectTransform);
+                if (rect.width < 0.5f || rect.height < 0.5f) continue;
+                if (rect.xMin < screen.xMin || rect.yMin < screen.yMin || rect.xMax > screen.xMax || rect.yMax > screen.yMax)
+                    problems.Add($"{graphic.name} ({rect.xMin:0},{rect.yMin:0} to {rect.xMax:0},{rect.yMax:0})");
+            }
+            Check(problems.Count == 0, $"{what}: everything is on screen", $"partly or wholly off the {Screen.width}×{Screen.height} screen: {Some(problems)}");
+        }
+
+        IEnumerator CheckSafeArea(string what)
+        {
+            if (simulateInsets)
+            {
+                SafeAreaFitter.Simulate(simulatedSafeArea);
+                yield return Frames(2);
+                Canvas.ForceUpdateCanvases();
+            }
+            problems.Clear();
+            var safe = SafeAreaFitter.Pixels();
+            safe = Rect.MinMaxRect(safe.xMin - 1.5f, safe.yMin - 1.5f, safe.xMax + 1.5f, safe.yMax + 1.5f);
+            foreach (var graphic in canvas.GetComponentsInChildren<Graphic>(false))
+            {
+                if (!UiUtil.Visible(graphic) || Exempt(graphic.transform) || Clipped(graphic.transform)) continue;
+                // What a player reads or presses; frames and backgrounds may run under a notch.
+                var matters = graphic is Label || graphic.GetComponentInParent<Selectable>() != null ||
+                              graphic.GetComponentInParent<TouchButton>() != null;
+                if (!matters) continue;
+                var rect = UiUtil.ScreenRect(graphic.rectTransform);
+                if (rect.xMin < safe.xMin || rect.yMin < safe.yMin || rect.xMax > safe.xMax || rect.yMax > safe.yMax)
+                    problems.Add(graphic.name);
+            }
+            Check(problems.Count == 0, $"{what}: text and controls are inside the safe area{(simulateInsets ? " (simulated notch and home bar)" : "")}",
+                $"under a notch, a rounded corner or the home bar: {Some(problems)} — build them inside an object with the SafeAreaFitter component");
+            if (simulateInsets)
+            {
+                SafeAreaFitter.StopSimulating();
+                yield return Frames(2);
+                Canvas.ForceUpdateCanvases();
+            }
+        }
+
+        // ─── clusters ────────────────────────────────────────────────────────────
+
+        void CheckZones(string what, bool overlapOnly = false)
+        {
+            if (zones.Length + passingZones.Length == 0)
+            {
+                if (!overlapOnly) Info("No HUD zones were given, so overlap between clusters is not checked.");
+                return;
+            }
+            var all = new List<RectTransform>(zones);
+            all.AddRange(passingZones);
+            var bounds = new List<Rect>();
+            var names = new List<string>();
+            var lasting = new List<bool>();
+            for (var i = 0; i < all.Count; i++)
+            {
+                if (all[i] == null || !Content(all[i], out var rect)) continue;
+                bounds.Add(rect);
+                names.Add(all[i].name);
+                lasting.Add(i < zones.Length);
+            }
+
+            problems.Clear();
+            for (var a = 0; a < bounds.Count; a++)
+                for (var b = a + 1; b < bounds.Count; b++)
+                    if (UiUtil.Overlap(bounds[a], bounds[b]))
+                        problems.Add($"{names[a]} and {names[b]}");
+            Check(problems.Count == 0, $"{what}: no two overlap", $"overlapping: {Some(problems)}");
+            if (overlapOnly) return;
+
+            problems.Clear();
+            var play = new Rect(playArea.x * Screen.width, playArea.y * Screen.height, playArea.width * Screen.width, playArea.height * Screen.height);
+            var covered = 0f;
+            for (var i = 0; i < bounds.Count; i++)
+            {
+                if (!lasting[i]) continue;
+                covered += bounds[i].width * bounds[i].height;
+                if (UiUtil.Overlap(bounds[i], play)) problems.Add(names[i]);
+            }
+            Check(problems.Count == 0, $"{what}: the play area is clear", $"reaching into the middle of the screen: {Some(problems)}");
+            Info("hudCoverage", $"{covered / Mathf.Max(1f, (float)Screen.width * Screen.height) * 100f:0.#}% of the screen");
+
+            // The player itself must never sit under a lasting cluster.
+            var player = GameObject.FindWithTag("Player");
+            var camera = Camera.main;
+            if (player != null && camera != null)
+            {
+                var point = camera.WorldToScreenPoint(player.transform.position);
+                if (point.z > 0f)
+                {
+                    problems.Clear();
+                    for (var i = 0; i < bounds.Count; i++)
+                        if (lasting[i] && bounds[i].Contains(new Vector2(point.x, point.y)))
+                            problems.Add(names[i]);
+                    Check(problems.Count == 0, $"{what}: the player is not under the HUD", $"the player is behind: {Some(problems)}");
+                }
+            }
+        }
+
+        // ─── other screen shapes ─────────────────────────────────────────────────
+
+        /// <summary>
+        /// The clusters again, with the canvas laid out for other screen shapes. A test cannot resize the Game view,
+        /// so for a few frames the canvas stops following the screen and is given the size its CanvasScaler would
+        /// give it on a screen of that shape with the same longer side. Only overlap is checked this way: pixels, the
+        /// safe area and what the camera shows belong to the real screen.
+        /// </summary>
+        IEnumerator CheckShapes()
+        {
+            if (otherShapes.Length == 0 || zones.Length + passingZones.Length == 0) yield break;
+            var scaler = canvas.GetComponent<CanvasScaler>();
+            if (canvas.renderMode == RenderMode.WorldSpace || scaler == null || scaler.uiScaleMode != CanvasScaler.ScaleMode.ScaleWithScreenSize)
+            {
+                Info("Other screen shapes were not checked: that needs a screen-space Canvas with a CanvasScaler set to Scale With Screen Size.");
+                yield break;
+            }
+
+            var root = (RectTransform)canvas.transform;
+            var mode = canvas.renderMode;
+            var longSide = (float)Mathf.Max(Screen.width, Screen.height);
+            var own = (float)Screen.width / Mathf.Max(1, Screen.height);
+            foreach (var shape in otherShapes)
+            {
+                if (!Aspect(shape, out var aspect))
+                {
+                    Info($"\"{shape}\" is not a screen shape like 9x16: skipped.");
+                    continue;
+                }
+                if (Mathf.Abs(aspect - own) < 0.03f) continue; // the checks above were on this shape
+
+                var screen = aspect >= 1f ? new Vector2(longSide, longSide / aspect) : new Vector2(longSide * aspect, longSide);
+                var units = screen / ScaleOn(scaler, screen);
+                scaler.enabled = false;
+                canvas.renderMode = RenderMode.WorldSpace;
+                root.sizeDelta = units;
+                UiUtil.MeasureIn = root;
+                if (hud != null)
+                {
+                    hud.ShowBanner(LongestFor(hud.bannerLabel, "Banner"), UiRole.Objective, 30f);
+                    hud.ShowPrompt(LongestFor(hud.promptLabel, "Prompt"));
+                }
+                // Layout groups, text fitting and anything that answers a new screen size follow over these frames.
+                yield return RealSeconds(0.4f);
+                Canvas.ForceUpdateCanvases();
+                CheckZones($"HUD clusters on a {shape} screen ({units.x:0}×{units.y:0} canvas units), banner and prompt up", true);
+                UiUtil.MeasureIn = null;
+                canvas.renderMode = mode;
+                scaler.enabled = true;
+                yield return Frames(2);
+            }
+            if (hud != null)
+            {
+                hud.HideBanner();
+                hud.HidePrompt();
+            }
+            yield return RealSeconds(0.3f);
+            Canvas.ForceUpdateCanvases();
+        }
+
+        void OnDisable()
+        {
+            // A run cut short in the middle of a shape must not leave rectangles measured in canvas units.
+            UiUtil.MeasureIn = null;
+        }
+
+        static bool Aspect(string shape, out float aspect)
+        {
+            aspect = 0f;
+            var parts = (shape ?? "").ToLowerInvariant().Split('x', ':');
+            if (parts.Length != 2) return false;
+            if (!float.TryParse(parts[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var w) ||
+                !float.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var h) || w <= 0f || h <= 0f)
+                return false;
+            aspect = Mathf.Clamp(w / h, 0.4f, 2.5f);
+            return true;
+        }
+
+        /// <summary>The scale factor a Scale With Screen Size CanvasScaler chooses on a screen of this size.</summary>
+        static float ScaleOn(CanvasScaler scaler, Vector2 screen)
+        {
+            var reference = scaler.referenceResolution;
+            if (reference.x <= 0f || reference.y <= 0f) return 1f;
+            switch (scaler.screenMatchMode)
+            {
+                case CanvasScaler.ScreenMatchMode.Expand:
+                    return Mathf.Min(screen.x / reference.x, screen.y / reference.y);
+                case CanvasScaler.ScreenMatchMode.Shrink:
+                    return Mathf.Max(screen.x / reference.x, screen.y / reference.y);
+                default:
+                    // Unity blends the two ratios in log space, so 0.5 is their geometric mean.
+                    var width = Mathf.Log(screen.x / reference.x, 2f);
+                    var height = Mathf.Log(screen.y / reference.y, 2f);
+                    return Mathf.Pow(2f, Mathf.Lerp(width, height, scaler.matchWidthOrHeight));
+            }
+        }
+
+        /// <summary>The screen rectangle the visible graphics under a zone cover together.</summary>
+        static bool Content(RectTransform zone, out Rect rect)
+        {
+            rect = default;
+            var any = false;
+            foreach (var graphic in zone.GetComponentsInChildren<Graphic>(false))
+            {
+                if (!UiUtil.Visible(graphic)) continue;
+                var r = UiUtil.ScreenRect(graphic.rectTransform);
+                if (r.width < 0.5f || r.height < 0.5f) continue;
+                rect = any ? Rect.MinMaxRect(Mathf.Min(rect.xMin, r.xMin), Mathf.Min(rect.yMin, r.yMin), Mathf.Max(rect.xMax, r.xMax), Mathf.Max(rect.yMax, r.yMax)) : r;
+                any = true;
+            }
+            return any;
+        }
+
+        // ─── text ────────────────────────────────────────────────────────────────
+
+        void CheckText(string when)
+        {
+            problems.Clear();
+            var seen = new HashSet<Label>();
+            foreach (var label in canvas.GetComponentsInChildren<Label>(false))
+                if (UiUtil.Visible(label))
+                    seen.Add(label);
+            // The labels with a longest value are checked even while their cluster is faded out.
+            foreach (var value in longestValues)
+                if (value.label != null)
+                    seen.Add(value.label);
+            foreach (var label in seen)
+                if (TextFit.Overflows(label, out var why))
+                    problems.Add($"{label.name} {why}");
+            Check(problems.Count == 0, $"text fits its box {when}", Some(problems));
+        }
+
+        /// <summary>Sets a label's text the way the game would: through its TextFit when it has one.</summary>
+        static void Write(Label label, string text)
+        {
+            var fit = label.GetComponent<TextFit>();
+            if (fit != null && fit.isActiveAndEnabled) fit.SetText(text);
+            else label.text = text;
+        }
+
+        string LongestFor(Label label, string fallback)
+        {
+            foreach (var value in longestValues)
+                if (value.label == label && label != null && !string.IsNullOrEmpty(value.text))
+                    return value.text;
+            return fallback;
+        }
+
+        Dictionary<RectTransform, Rect> Snapshot()
+        {
+            var rects = new Dictionary<RectTransform, Rect>();
+            var roots = new List<RectTransform>(zones);
+            roots.AddRange(passingZones);
+            foreach (var root in roots)
+            {
+                if (root == null) continue;
+                foreach (var child in root.GetComponentsInChildren<RectTransform>(false))
+                    rects[child] = UiUtil.ScreenRect(child);
+            }
+            return rects;
+        }
+
+        void CheckMoved(Dictionary<RectTransform, Rect> before)
+        {
+            problems.Clear();
+            foreach (var pair in before)
+            {
+                if (pair.Key == null || !pair.Key.gameObject.activeInHierarchy) continue;
+                var now = UiUtil.ScreenRect(pair.Key);
+                var moved = Mathf.Max(
+                    Mathf.Max(Mathf.Abs(now.xMin - pair.Value.xMin), Mathf.Abs(now.xMax - pair.Value.xMax)),
+                    Mathf.Max(Mathf.Abs(now.yMin - pair.Value.yMin), Mathf.Abs(now.yMax - pair.Value.yMax)));
+                if (moved > 0.75f) problems.Add($"{pair.Key.name} by {moved:0.#} px");
+            }
+            Check(problems.Count == 0, "nothing moves or resizes when values grow",
+                $"shifted: {Some(problems)} — give changing values a fixed-size box (no Content Size Fitter) and align inside it");
+        }
+
+        // ─── touch ───────────────────────────────────────────────────────────────
+
+        void CheckTouch()
+        {
+            var longSide = Mathf.Max(Screen.width, Screen.height);
+            var rects = new List<Rect>();
+            var names = new List<string>();
+            foreach (var button in touch.GetComponentsInChildren<TouchButton>(false))
+            {
+                rects.Add(UiUtil.ScreenRect((RectTransform)button.transform));
+                names.Add(button.name);
+            }
+            foreach (var stick in touch.GetComponentsInChildren<TouchStick>(false))
+            {
+                rects.Add(UiUtil.ScreenRect((RectTransform)stick.transform));
+                names.Add(stick.name);
+            }
+            // The HUD's own buttons (pause) are pressed by the same thumbs.
+            if (hud != null)
+                foreach (var selectable in hud.GetComponentsInChildren<Selectable>(false))
+                {
+                    rects.Add(UiUtil.ScreenRect((RectTransform)selectable.transform));
+                    names.Add(selectable.name);
+                }
+            if (rects.Count == 0)
+            {
+                Fail("the touch controls have controls", "TouchControls has no TouchStick or TouchButton under it");
+                return;
+            }
+
+            problems.Clear();
+            for (var i = 0; i < rects.Count; i++)
+            {
+                var side = Mathf.Min(rects[i].width, rects[i].height);
+                if (side < minTouchSize * longSide) problems.Add($"{names[i]} ({side / longSide * 100f:0.#}% of the long side)");
+            }
+            Check(problems.Count == 0, "touch targets are big enough for a thumb",
+                $"under {minTouchSize * 100f:0.#}% of the screen's long side (about 44 points on a phone): {Some(problems)}");
+
+            problems.Clear();
+            for (var a = 0; a < rects.Count; a++)
+                for (var b = a + 1; b < rects.Count; b++)
+                    if (UiUtil.Separation(rects[a], rects[b]) < minTouchGap * longSide)
+                        problems.Add($"{names[a]} and {names[b]}");
+            Check(problems.Count == 0, "touch targets are far enough apart", $"touching or nearly: {Some(problems)}");
+
+            var events = EventSystem.current;
+            if (events == null)
+            {
+                Fail("touch controls can be pressed", "there is no EventSystem");
+                return;
+            }
+
+            // Drive each control with the pointer events a finger would cause, and read what the game would read.
+            if (touch.moveStick != null && touch.moveStick.isActiveAndEnabled)
+            {
+                var stick = touch.moveStick;
+                var rect = UiUtil.ScreenRect((RectTransform)stick.transform);
+                var reach = stick.Radius * stick.transform.lossyScale.x;
+                var data = new PointerEventData(events) { pointerId = 91, position = rect.center, button = PointerEventData.InputButton.Left };
+                ExecuteEvents.Execute(stick.gameObject, data, ExecuteEvents.pointerDownHandler);
+                data.position = rect.center + new Vector2(reach * 1.2f, 0f);
+                ExecuteEvents.Execute(stick.gameObject, data, ExecuteEvents.dragHandler);
+                Check(stick.Value.x > 0.9f && touch.Move.x > 0.9f, "the move stick sends a direction when dragged",
+                    $"dragged fully right, TouchControls.Move is {touch.Move}");
+                ExecuteEvents.Execute(stick.gameObject, data, ExecuteEvents.pointerUpHandler);
+                Check(stick.Value == Vector2.zero && !stick.Held, "the move stick returns to zero on release", $"it still reads {stick.Value}");
+
+                // A control switched off under a finger never gets its pointer-up.
+                ExecuteEvents.Execute(stick.gameObject, data, ExecuteEvents.pointerDownHandler);
+                ExecuteEvents.Execute(stick.gameObject, data, ExecuteEvents.dragHandler);
+                stick.gameObject.SetActive(false);
+                stick.gameObject.SetActive(true);
+                Check(stick.Value == Vector2.zero && !stick.Held, "the move stick is not left stuck when it is disabled mid-drag", $"it still reads {stick.Value}");
+            }
+            foreach (var button in touch.buttons)
+            {
+                if (button == null || !button.isActiveAndEnabled) continue;
+                var rect = UiUtil.ScreenRect((RectTransform)button.transform);
+                var data = new PointerEventData(events) { pointerId = 92, position = rect.center, button = PointerEventData.InputButton.Left };
+                ExecuteEvents.Execute(button.gameObject, data, ExecuteEvents.pointerDownHandler);
+                var held = touch.Held(button.id);
+                var pressed = touch.ConsumePress(button.id);
+                var again = touch.ConsumePress(button.id);
+                ExecuteEvents.Execute(button.gameObject, data, ExecuteEvents.pointerUpHandler);
+                Check(held && pressed && !again && !touch.Held(button.id), $"the {button.id} button presses once and releases",
+                    $"held {held}, pressed {pressed}, pressed again {again}, held after release {touch.Held(button.id)}");
+            }
+        }
+
+        // ─── restart ─────────────────────────────────────────────────────────────
+
+        IEnumerator CheckReset()
+        {
+            hud.SetScore(98765);
+            hud.SetHealth(12f, 100f);
+            hud.SetCombo(9);
+            hud.ShowPrompt("Hold to interact");
+            hud.ShowBanner("Wave 12");
+            yield return RealSeconds(0.3f);
+            hud.ResetAll();
+            yield return Frames(2);
+            var clean = hud.Score == 0 && Mathf.Approximately(hud.Health01, 1f) && !hud.BannerShowing && !hud.PromptShowing &&
+                        (hud.comboRoot == null || !hud.comboRoot.activeSelf) &&
+                        (hud.scoreLabel == null || hud.scoreLabel.text.Trim('0').Length == 0);
+            Check(clean, "the HUD shows nothing from the last run after a restart",
+                $"after ResetAll: score {hud.Score}, health {Num(hud.Health01)}, banner {hud.BannerShowing}, prompt {hud.PromptShowing}");
+        }
+
+        // ─── screens ─────────────────────────────────────────────────────────────
+
+        IEnumerator CheckFlow()
+        {
+            yield return Open(UiScreen.Playing);
+            var events = EventSystem.current;
+            Check(events == null || events.currentSelectedGameObject == null, "nothing is selected during play",
+                events != null && events.currentSelectedGameObject != null ? $"{events.currentSelectedGameObject.name} is selected, so Submit would press it" : null);
+
+            if (Has(UiScreen.Paused))
+            {
+                var running = Time.timeScale;
+                yield return Open(UiScreen.Paused);
+                if (flow.pauseStopsTime) Check(Time.timeScale == 0f, "pause stops time", $"Time.timeScale is {Num(Time.timeScale)}");
+                yield return Open(UiScreen.Playing);
+                Check(Mathf.Approximately(Time.timeScale, running), "resume gives time back", $"Time.timeScale is {Num(Time.timeScale)}, it was {Num(running)}");
+            }
+
+            foreach (var entry in flow.screens)
+            {
+                if (entry.group == null || entry.screen == UiScreen.Playing || entry.screen == UiScreen.None) continue;
+                yield return Open(entry.screen);
+                var name = entry.screen.ToString();
+                Check(entry.group.gameObject.activeInHierarchy && entry.group.alpha > 0.99f && entry.group.interactable, $"{name}: the screen is up and takes input");
+                if (entry.firstSelected != null)
+                    Check(events != null && events.currentSelectedGameObject == entry.firstSelected.gameObject,
+                        $"{name}: its first button is selected for keyboard and gamepad",
+                        events == null ? "no EventSystem" : $"selected: {(events.currentSelectedGameObject != null ? events.currentSelectedGameObject.name : "nothing")}");
+                else
+                    Check(entry.group.GetComponentsInChildren<Selectable>(false).Length == 0, $"{name}: a first button is set", "the screen has buttons but no First Selected, so a gamepad has nowhere to start");
+                CheckOnScreen(name);
+                CheckText($"on the {name} screen");
+                if (touch != null)
+                {
+                    problems.Clear();
+                    var longSide = Mathf.Max(Screen.width, Screen.height);
+                    foreach (var selectable in entry.group.GetComponentsInChildren<Selectable>(false))
+                    {
+                        var rect = UiUtil.ScreenRect((RectTransform)selectable.transform);
+                        if (Mathf.Min(rect.width, rect.height) < minTouchSize * longSide) problems.Add(selectable.name);
+                    }
+                    Check(problems.Count == 0, $"{name}: its controls are big enough for a thumb",
+                        $"under {minTouchSize * 100f:0.#}% of the screen's long side: {Some(problems)}");
+                }
+
+                problems.Clear();
+                foreach (var other in flow.screens)
+                    if (other != entry && other.group != null && other.group.gameObject.activeInHierarchy && (other.group.blocksRaycasts || other.group.interactable))
+                        problems.Add(other.screen.ToString());
+                if (flow.hud != null && flow.hud.blocksRaycasts) problems.Add("the HUD");
+                Check(problems.Count == 0, $"{name}: no other screen takes input behind it", Some(problems));
+            }
+            yield return Open(UiScreen.Playing);
+        }
+
+        bool Has(UiScreen screen)
+        {
+            foreach (var entry in flow.screens)
+                if (entry.screen == screen && entry.group != null)
+                    return true;
+            return false;
+        }
+
+        IEnumerator Open(UiScreen screen)
+        {
+            flow.Show(screen);
+            yield return RealSeconds(flow.fadeSeconds + 0.1f);
+            Canvas.ForceUpdateCanvases();
+        }
+
+        // ─── helpers ─────────────────────────────────────────────────────────────
+
+        bool Exempt(Transform transform)
+        {
+            foreach (var root in fullBleed)
+                if (root != null && transform.IsChildOf(root))
+                    return true;
+            return false;
+        }
+
+        /// <summary>Inside a mask or a scroll view: what is outside the mask is cut on purpose.</summary>
+        static bool Clipped(Transform transform)
+        {
+            return transform.GetComponentInParent<RectMask2D>() != null || transform.GetComponentInParent<Mask>() != null;
+        }
+
+        static T First<T>(List<T> items, Predicate<T> match) where T : class
+        {
+            foreach (var item in items)
+                if (match == null || match(item))
+                    return item;
+            return null;
+        }
+
+        static string Some(List<string> items)
+        {
+            if (items.Count == 0) return null;
+            var shown = items.Count > 5 ? items.GetRange(0, 5) : items;
+            return string.Join(", ", shown) + (items.Count > 5 ? $" and {items.Count - 5} more" : "");
+        }
+    }
+}

@@ -1,0 +1,209 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace Game.Rendering.EditorTools
+{
+    /// <summary>
+    /// Material assets from menu items: the game's material kit (one material per role, plus the MaterialKit asset
+    /// that code reads them from), a set of reference PBR recipes, and a report on the materials the scene uses.
+    /// Existing materials are never overwritten, so a tuned kit survives a second run.
+    /// </summary>
+    public static class MaterialKitBuilder
+    {
+        const string Menu = "Tools/Game/Graphics/Materials/";
+        const string Tag = "[GameLook]";
+        public const string KitFolder = "Assets/Art/Materials/Kit";
+        public const string KitPath = KitFolder + "/MaterialKit.asset";
+        public const string RecipeFolder = "Assets/Art/Materials/Recipes";
+
+        /// <summary>One material per role under Assets/Art/Materials/Kit and the MaterialKit asset that lists them.</summary>
+        [MenuItem(Menu + "Create Material Kit")]
+        public static void CreateMaterialKit()
+        {
+            var kit = LoadOrCreateKit(out var created, out var kept);
+            Selection.activeObject = kit;
+            Debug.Log($"{Tag} Material kit at {KitPath}: {created} material(s) created, {kept} already there and left alone. " +
+                      "Tune the colours to the game's palette, keep the contrasts between roles, and take every world and HUD signal colour from this one set.");
+        }
+
+        /// <summary>The kit asset, with any missing role filled in. Editor code that builds models calls this.</summary>
+        public static MaterialKit LoadOrCreateKit() => LoadOrCreateKit(out _, out _);
+
+        static MaterialKit LoadOrCreateKit(out int created, out int kept)
+        {
+            created = 0;
+            kept = 0;
+            LookSetup.EnsureFolder(KitFolder);
+            var kit = AssetDatabase.LoadAssetAtPath<MaterialKit>(KitPath);
+            if (kit == null)
+            {
+                kit = ScriptableObject.CreateInstance<MaterialKit>();
+                AssetDatabase.CreateAsset(kit, KitPath);
+            }
+            foreach (MaterialRole role in Enum.GetValues(typeof(MaterialRole)))
+            {
+                var material = kit.Get(role);
+                if (material == null)
+                {
+                    var fresh = LitMaterial.ForRole(role);
+                    material = Save(fresh, $"{KitFolder}/{fresh.name}.mat", ref created, ref kept);
+                    kit.Set(role, material);
+                }
+                else kept++;
+            }
+            EditorUtility.SetDirty(kit);
+            AssetDatabase.SaveAssets();
+            return kit;
+        }
+
+        /// <summary>
+        /// Reference surfaces under Assets/Art/Materials/Recipes: painted metal, brushed metal, rubber, matte plastic,
+        /// glossy ceramic, emissive signal, cloth and two kinds of glass. Copy one and re-colour it rather than
+        /// starting from the default material.
+        /// </summary>
+        [MenuItem(Menu + "Create PBR Recipe Set")]
+        public static void CreateRecipeSet()
+        {
+            LookSetup.EnsureFolder(RecipeFolder);
+            int created = 0, kept = 0;
+            var notes = new List<string>();
+
+            // Smoothness is 1 - roughness.
+            Save(ClearCoated("PaintedMetal", Hex(0x1f6feb), 0f, 0.5f, 0.9f, 0.85f, notes), Recipe("PaintedMetal"), ref created, ref kept);
+            Save(LitMaterial.Create("BrushedMetal", Hex(0xaeb4bd), 1f, 0.6f), Recipe("BrushedMetal"), ref created, ref kept);
+            Save(LitMaterial.Create("Rubber", Hex(0x0a0a0b), 0f, 0.08f), Recipe("Rubber"), ref created, ref kept);
+            Save(LitMaterial.Create("MattePlastic", Hex(0xd23b3b), 0f, 0.38f), Recipe("MattePlastic"), ref created, ref kept);
+            Save(ClearCoated("GlossyCeramic", Hex(0xf5f5f5), 0f, 0.88f, 1f, 0.95f, notes), Recipe("GlossyCeramic"), ref created, ref kept);
+
+            var signal = LitMaterial.Create("EmissiveSignal", Hex(0x101010), 0f, 0.6f);
+            LitMaterial.SetEmission(signal, Hex(0x18e0ff), 2.5f);
+            Save(signal, Recipe("EmissiveSignal"), ref created, ref kept);
+
+            // Cloth has no sheen lobe in the Lit shader: a soft grazing rim stands in for it.
+            var rimShader = Shader.Find("Game/Signal Lit");
+            Material cloth;
+            if (rimShader != null)
+            {
+                cloth = new Material(rimShader) { name = "Cloth", enableInstancing = true };
+                cloth.SetColor("_BaseColor", Hex(0x3a4a6b));
+                cloth.SetFloat("_Metallic", 0f);
+                cloth.SetFloat("_Smoothness", 0.1f);
+                cloth.SetColor("_RimColor", Hex(0x8899bb).linear);
+                cloth.SetFloat("_RimPower", 2f);
+                cloth.SetFloat("_RimStrength", 0.35f);
+            }
+            else
+            {
+                cloth = LitMaterial.Create("Cloth", Hex(0x3a4a6b), 0f, 0.1f);
+                notes.Add("Cloth is plain Lit (add the Game/Signal Lit shader for the sheen-like rim)");
+            }
+            Save(cloth, Recipe("Cloth"), ref created, ref kept);
+
+            var cheapGlass = LitMaterial.Create("GlassCheap", Hex(0x88ccff), 0f, 0.9f);
+            LitMaterial.MakeTransparent(cheapGlass, 0.25f);
+            Save(cheapGlass, Recipe("GlassCheap"), ref created, ref kept);
+
+            var glassShader = Shader.Find("Game/Refractive Glass");
+            if (glassShader != null)
+                Save(new Material(glassShader) { name = "GlassRefractive" }, Recipe("GlassRefractive"), ref created, ref kept);
+            else notes.Add("GlassRefractive skipped (the Game/Refractive Glass shader is not in the project)");
+
+            AssetDatabase.SaveAssets();
+            Debug.Log($"{Tag} PBR recipes in {RecipeFolder}: {created} created, {kept} already there and left alone." +
+                      (notes.Count > 0 ? " Notes: " + string.Join("; ", notes) + "." : "") +
+                      " Metals and glossy surfaces need something to reflect: run Tools/Game/Graphics/Look/Bake Reflection Probe.");
+        }
+
+        static string Recipe(string name) => $"{RecipeFolder}/{name}.mat";
+
+        static Color Hex(int rgb) => new Color32((byte)((rgb >> 16) & 255), (byte)((rgb >> 8) & 255), (byte)(rgb & 255), 255);
+
+        /// <summary>A lacquer layer over the base: URP's Complex Lit where it exists, a glossier base elsewhere.</summary>
+        static Material ClearCoated(string name, Color color, float metallic, float smoothness, float coat, float coatSmoothness, List<string> notes)
+        {
+            var shader = Shader.Find("Universal Render Pipeline/Complex Lit");
+            if (shader == null)
+            {
+                notes.Add($"{name} has no clear coat on this pipeline, so its base is glossier instead");
+                return LitMaterial.Create(name, color, metallic, Mathf.Lerp(smoothness, coatSmoothness, coat * 0.6f));
+            }
+            var material = new Material(shader) { name = name, enableInstancing = true };
+            LitMaterial.SetBase(material, color);
+            LitMaterial.SetSurface(material, metallic, smoothness);
+            material.SetFloat("_ClearCoat", 1f);
+            material.SetFloat("_ClearCoatMask", coat);
+            material.SetFloat("_ClearCoatSmoothness", coatSmoothness);
+            material.EnableKeyword("_CLEARCOAT");
+            return material;
+        }
+
+        static Material Save(Material material, string path, ref int created, ref int kept)
+        {
+            var existing = AssetDatabase.LoadAssetAtPath<Material>(path);
+            if (existing != null)
+            {
+                UnityEngine.Object.DestroyImmediate(material);
+                kept++;
+                return existing;
+            }
+            AssetDatabase.CreateAsset(material, path);
+            created++;
+            return material;
+        }
+
+        /// <summary>
+        /// What the open scene is made of: how many materials and shaders, and which renderers still wear a default
+        /// or missing material — the first thing to fix before scoring Materials above 1.
+        /// </summary>
+        [MenuItem(Menu + "Report Scene Materials")]
+        public static void ReportSceneMaterials()
+        {
+            var materials = new Dictionary<Material, int>();
+            var shaders = new Dictionary<string, int>();
+            var untouched = new List<string>();
+            var renderers = 0;
+            foreach (var root in SceneManager.GetActiveScene().GetRootGameObjects())
+            {
+                foreach (var renderer in root.GetComponentsInChildren<Renderer>())
+                {
+                    if (renderer is ParticleSystemRenderer || renderer is TrailRenderer || renderer is LineRenderer) continue;
+                    renderers++;
+                    foreach (var material in renderer.sharedMaterials)
+                    {
+                        if (material == null || material.shader == null || material.shader.name == "Hidden/InternalErrorShader")
+                        {
+                            if (untouched.Count < 12) untouched.Add($"{renderer.name} (missing or broken material)");
+                            continue;
+                        }
+                        materials.TryGetValue(material, out var uses);
+                        materials[material] = uses + 1;
+                        if (uses == 0)
+                        {
+                            shaders.TryGetValue(material.shader.name, out var count);
+                            shaders[material.shader.name] = count + 1;
+                        }
+                        var builtIn = !AssetDatabase.Contains(material) || AssetDatabase.GetAssetPath(material).StartsWith("Packages/") ||
+                                      AssetDatabase.GetAssetPath(material).StartsWith("Resources/unity_builtin");
+                        var isDefault = builtIn && (material.name.StartsWith("Default") || material.name == "Lit");
+                        if (isDefault && untouched.Count < 12) untouched.Add($"{renderer.name} ({material.name})");
+                    }
+                }
+            }
+            var sb = new StringBuilder();
+            sb.AppendLine($"{Tag} Scene materials: {renderers} mesh renderer(s), {materials.Count} material(s), {shaders.Count} shader(s)");
+            foreach (var pair in shaders) sb.AppendLine($"shader {pair.Key}: {pair.Value} material(s)");
+            var noInstancing = 0;
+            foreach (var pair in materials)
+                if (!pair.Key.enableInstancing && pair.Value >= 8) noInstancing++;
+            if (noInstancing > 0) sb.AppendLine($"{noInstancing} material(s) used by 8 or more renderers have GPU instancing off");
+            sb.Append(untouched.Count == 0
+                ? "no renderer wears a default or missing material"
+                : "default or missing materials on: " + string.Join(", ", untouched) + (untouched.Count == 12 ? ", …" : ""));
+            Debug.Log(sb.ToString());
+        }
+    }
+}

@@ -1,0 +1,279 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using UnityEngine;
+
+namespace Game.Testing
+{
+    [Serializable]
+    public class BotStep
+    {
+        [Tooltip("Move held for this step, each axis -1 to 1.")]
+        public Vector2 move;
+
+        [Tooltip("Look held for this step, each axis -1 to 1.")]
+        public Vector2 look;
+
+        [Tooltip("Actions held for the whole step: jump, fire, dash, interact…")]
+        public string[] hold = new string[0];
+
+        [Tooltip("Actions tapped once as the step starts.")]
+        public string[] tap = new string[0];
+
+        [Tooltip("Real seconds the step lasts.")]
+        public float seconds = 1f;
+
+        public BotStep() { }
+
+        public BotStep(float x, float y, float seconds)
+        {
+            move = new Vector2(x, y);
+            this.seconds = seconds;
+        }
+    }
+
+    /// <summary>
+    /// A scripted player: it holds real input for each step of a script and measures whether the game plays —
+    /// the loop keeps running, the player answers input, the objective moves, nothing soft-locks, nothing errors.
+    /// Pictures prove a game renders; this proves it can be played.
+    ///
+    /// Change the script to the game's controls and level: a runner holds forward and switches lanes on a cadence, an
+    /// arena game sweeps the play space. Keep the progress check: a bot that cannot move the objective is evidence
+    /// the game is unclear or broken. Run it twice for difficulty (reactionDelay 0 and 0.3) and once reckless
+    /// (expectFail) for games that can be lost.
+    /// </summary>
+    public class PlaytestBot : TestRun
+    {
+        [Header("Start")]
+        [Tooltip("The IQaHooks state the bot starts in. Empty: it plays the scene as it is.")]
+        public string startState = "active-play";
+        public int seed = 12345;
+
+        [Header("Script")]
+        [Tooltip("The sweep. The default covers a small arena: forward, then left and right in rows.")]
+        public List<BotStep> script = new List<BotStep>
+        {
+            new BotStep(0f, 1f, 1.0f),
+            new BotStep(-1f, 0f, 1.9f),
+            new BotStep(1f, 0f, 3.4f),
+            new BotStep(0f, 1f, 0.35f),
+            new BotStep(-1f, 0f, 3.4f),
+            new BotStep(0f, -1f, 1.7f),
+            new BotStep(1f, 0f, 3.4f),
+            new BotStep(0f, -1f, 0.35f),
+            new BotStep(-1f, 0f, 3.4f),
+        };
+
+        [Tooltip("Real seconds of doing nothing between steps: 0 is a sharp player, 0.3 a slow one.")]
+        public float reactionDelay;
+
+        [Tooltip("Label for this run in the report, e.g. fast, slow, reckless.")]
+        public string runLabel = "fast";
+
+        [Header("What counts as playing")]
+        [Tooltip("Frames the game must advance during the run. A run too short to reach it is held to 4 frames a second instead.")]
+        public int minFrames = 100;
+
+        [Tooltip("Distance the player must cover under held input.")]
+        public float minDistance = 5f;
+
+        [Tooltip("A step that moved the player less than this and progressed nothing is a soft-lock window.")]
+        public float softlockDistance = 0.2f;
+
+        [Tooltip("Soft-lock windows allowed.")]
+        public int maxSoftlockWindows = 2;
+
+        [Tooltip("The score must be higher after the run than before.")]
+        public bool requireProgress = true;
+
+        [Tooltip("A player this many metres below where the run began has fallen out of the level. 0: not checked.")]
+        public float maxFall = 20f;
+
+        [Header("Failing and retrying")]
+        [Tooltip("A reckless run: the game must be lost within failWithin seconds, then recover through retryAction.")]
+        public bool expectFail;
+        public float failWithin = 30f;
+
+        [Tooltip("The action that retries after a loss (tapped through the real controls). Empty: retry is not checked.")]
+        public string retryAction = "confirm";
+
+        [Tooltip("Real seconds the retry may take to restore play.")]
+        public float retryWithin = 6f;
+
+        struct Snapshot
+        {
+            public int frame;
+            public float score;
+            public bool complete;
+            public bool failed;
+            public Vector3 position;
+        }
+
+        IBotControls controls;
+        IBotProbe probe;
+        QaErrors errors;
+
+        Snapshot Sample() => new Snapshot
+        {
+            frame = Time.frameCount,
+            score = probe.Score,
+            complete = probe.Complete,
+            failed = probe.Failed,
+            position = probe.Position,
+        };
+
+        void OnDisable()
+        {
+            controls?.ReleaseAll();
+            errors?.Dispose();
+            errors = null;
+        }
+
+        protected override IEnumerator Run()
+        {
+            // Hands and eyes first: without them there is nothing to measure.
+            controls = QaRig.Controls(gameObject, out var problem);
+            if (!Check(controls != null, "bot has controls", problem)) yield break;
+            probe = QaRig.Probe(out var defaultProbe);
+            if (defaultProbe)
+            {
+                var tagged = ((TagBotProbe)probe).HasPlayer;
+                Info(tagged
+                    ? "no IBotProbe in the scene: following the object tagged \"Player\"; score and win/lose cannot be read"
+                    : "no IBotProbe in the scene and nothing is tagged \"Player\": the bot is blind");
+            }
+
+            yield return Until(() => Time.frameCount > 10, 5f);
+            errors = new QaErrors();
+
+            if (!string.IsNullOrEmpty(startState))
+            {
+                var result = new StateResult();
+                yield return QaRig.Apply(QaLocator.Find<IQaHooks>(), startState, seed, 10f, result);
+                if (!Check(result.Ok, $"bot starts in {startState}", result.Problem)) yield break;
+                yield return Frames(2);
+            }
+
+            var before = Sample();
+            var previous = before;
+            var began = Time.realtimeSinceStartup;
+            var softlockWindows = 0;
+            var distance = 0f;
+            var stepOfFirstScore = -1;
+            var stepsRun = 0;
+            var firstFailAt = -1f;
+            var lowest = before.position.y;
+
+            for (var index = 0; index < script.Count; index++)
+            {
+                var step = script[index];
+                controls.SetMove(step.move);
+                controls.SetLook(step.look);
+                foreach (var action in step.hold) controls.SetHeld(action, true);
+                foreach (var action in step.tap) controls.Press(action);
+
+                // Sample every frame of the step: a loss in the middle of it is timed when it happens.
+                var end = Time.realtimeSinceStartup + Mathf.Max(0.05f, step.seconds);
+                while (Time.realtimeSinceStartup < end)
+                {
+                    yield return null;
+                    lowest = Mathf.Min(lowest, probe.Position.y);
+                    if (firstFailAt < 0f && probe.Failed) firstFailAt = Time.realtimeSinceStartup - began;
+                    if (probe.Failed || probe.Complete) break;
+                }
+                foreach (var action in step.hold) controls.SetHeld(action, false);
+                stepsRun++;
+
+                var now = Sample();
+                var moved = Vector3.Distance(now.position, previous.position);
+                distance += moved;
+                var progressed = now.score > previous.score || (now.complete && !previous.complete);
+                if (progressed && stepOfFirstScore < 0) stepOfFirstScore = index;
+                // The signature of a soft-lock: frames advance while held input neither moves the player nor
+                // progresses the objective.
+                if (now.frame > previous.frame && moved < softlockDistance && !progressed && !now.failed && !now.complete)
+                    softlockWindows++;
+                previous = now;
+                if (now.failed || now.complete) break;
+
+                if (reactionDelay > 0f)
+                {
+                    controls.SetMove(Vector2.zero);
+                    controls.SetLook(Vector2.zero);
+                    yield return RealSeconds(reactionDelay);
+                }
+            }
+            controls.ReleaseAll();
+            yield return Frames(2);
+
+            var after = Sample();
+            var survived = firstFailAt >= 0f ? firstFailAt : Time.realtimeSinceStartup - began;
+            var frames = after.frame - before.frame;
+            var hasScore = !float.IsNaN(before.score) && !float.IsNaN(after.score);
+
+            Info(string.Format(CultureInfo.InvariantCulture,
+                "bot {0}: seed={1} reactionDelay={2:0.##} steps={3}/{4} framesAdvanced={5} distanceTravelled={6:0.00} " +
+                "scoreBefore={7} scoreAfter={8} stepOfFirstScore={9} softlockWindows={10} complete={11} failed={12} " +
+                "survivedSeconds={13:0.0} lowestBelowStart={15:0.0} errors={14}",
+                runLabel, seed, reactionDelay, stepsRun, script.Count, frames, distance,
+                hasScore ? Num(before.score) : "n/a", hasScore ? Num(after.score) : "n/a", stepOfFirstScore, softlockWindows,
+                after.complete, after.failed, survived, errors.Count, before.position.y - lowest));
+
+            Check(errors.Count == 0, $"bot {runLabel}: no errors during play", $"{errors.Count} logged, first: {errors.First}");
+            // A short run cannot reach the full count, so it is held to the same idea as a rate: under about 4 frames a
+            // second the loop is stalling. A slow Editor (hidden window, sleeping display) still passes, and says so.
+            var ran = Time.realtimeSinceStartup - began;
+            CheckAtLeast(frames, Mathf.Min(minFrames, Mathf.CeilToInt(ran * 4f)) + 1, $"bot {runLabel}: the game loop keeps running");
+            if (ran > 1f && frames / ran < 10f)
+                Info($"bot {runLabel}: only {frames} frames in {Num(ran)} s — Unity ran slowly (a hidden window, a sleeping " +
+                     "display or a heavy scene); run it again with Unity in front before trusting any timing");
+            if (!after.failed || !expectFail)
+                CheckAtLeast(distance, minDistance, $"bot {runLabel}: the player answers scripted input");
+            CheckAtMost(softlockWindows, maxSoftlockWindows, $"bot {runLabel}: held input does not soft-lock");
+            // Falling for ever moves the player a long way: it passes every check above.
+            if (maxFall > 0f)
+                Check(before.position.y - lowest <= maxFall, $"bot {runLabel}: the player stays in the level",
+                    $"it went {Num(before.position.y - lowest)} m below where the run began — a gap in the level's edge, a wall it can climb or jump, or a floor with no collider");
+            if (requireProgress && !expectFail)
+            {
+                if (!hasScore)
+                    Fail($"bot {runLabel}: the sweep progresses the objective", "no IBotProbe reports a score — implement one on the game's real state");
+                else
+                    Check(after.score > before.score || after.complete, $"bot {runLabel}: the sweep progresses the objective",
+                        $"score stayed at {Num(after.score)} — tune the script to the level, or the objective is unreachable or unreadable");
+            }
+
+            if (expectFail) yield return CheckFailAndRetry(firstFailAt, began);
+        }
+
+        /// <summary>A game that cannot be lost has no pressure; a loss that cannot be retried is a release blocker.</summary>
+        IEnumerator CheckFailAndRetry(float firstFailAt, float began)
+        {
+            if (firstFailAt < 0f)
+            {
+                // The script ended without a loss: keep the last input held until the time is up.
+                yield return Until(() => probe.Failed, Mathf.Max(0f, failWithin - (Time.realtimeSinceStartup - began)));
+                if (Held) firstFailAt = Time.realtimeSinceStartup - began;
+            }
+            if (!Check(firstFailAt >= 0f && firstFailAt <= failWithin, $"bot {runLabel}: the game can be lost",
+                    firstFailAt < 0f ? $"no fail state within {Num(failWithin)} s of reckless play" : $"first fail at {Num(firstFailAt)} s"))
+                yield break;
+            Info($"bot {runLabel}: timeToFirstFail={Num(firstFailAt)}");
+
+            if (string.IsNullOrEmpty(retryAction)) yield break;
+            yield return RealSeconds(0.5f);
+            var frame = Time.frameCount;
+            controls.Press(retryAction);
+            yield return Until(() => !probe.Failed && Time.frameCount > frame + 2, retryWithin);
+            if (!Check(Held, $"bot {runLabel}: retry restores play", $"still failed {Num(retryWithin)} s after \"{retryAction}\"")) yield break;
+
+            // Restored means playable, not just a cleared flag.
+            var from = probe.Position;
+            controls.SetMove(new Vector2(0f, 1f));
+            yield return RealSeconds(1f);
+            controls.ReleaseAll();
+            CheckAtLeast(Vector3.Distance(from, probe.Position), softlockDistance, $"bot {runLabel}: the player moves again after retry");
+        }
+    }
+}

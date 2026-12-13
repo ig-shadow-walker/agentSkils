@@ -1,0 +1,395 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Game.Vfx
+{
+    /// <summary>Easing and envelope curves. Every one clamps its input, so no curve can return NaN.</summary>
+    public static class VfxMath
+    {
+        public static float Remap(float x, float inMin, float inMax) =>
+            Mathf.Approximately(inMax, inMin) ? (x >= inMax ? 1f : 0f) : Mathf.Clamp01((x - inMin) / (inMax - inMin));
+
+        public static float Smoothstep(float e0, float e1, float x)
+        {
+            var t = Remap(x, e0, e1);
+            return t * t * (3f - 2f * t);
+        }
+
+        public static float EaseInQuad(float t)
+        {
+            var c = Mathf.Clamp01(t);
+            return c * c;
+        }
+
+        public static float EaseOutQuad(float t)
+        {
+            var c = 1f - Mathf.Clamp01(t);
+            return 1f - c * c;
+        }
+
+        /// <summary>Implosion pull-ins.</summary>
+        public static float EaseInCubic(float t)
+        {
+            var c = Mathf.Clamp01(t);
+            return c * c * c;
+        }
+
+        public static float EaseOutCubic(float t)
+        {
+            var c = 1f - Mathf.Clamp01(t);
+            return 1f - c * c * c;
+        }
+
+        /// <summary>Bursts: fast attack, long settle.</summary>
+        public static float EaseOutExpo(float t)
+        {
+            var c = Mathf.Clamp01(t);
+            return c >= 1f ? 1f : 1f - Mathf.Pow(2f, -10f * c);
+        }
+
+        public static float EaseInExpo(float t)
+        {
+            var c = Mathf.Clamp01(t);
+            return c <= 0f ? 0f : Mathf.Pow(2f, 10f * c - 10f);
+        }
+
+        /// <summary>Bursts that overshoot and settle back.</summary>
+        public static float EaseOutBack(float t)
+        {
+            const float c1 = 1.70158f;
+            const float c3 = c1 + 1f;
+            var x = Mathf.Clamp01(t) - 1f;
+            return 1f + c3 * x * x * x + c1 * x * x;
+        }
+
+        /// <summary>Attack, hold, decay: 0 outside [start, end], 1 between peakStart and peakEnd.</summary>
+        public static float Pulse(float t, float start, float peakStart, float peakEnd, float end)
+        {
+            if (t <= start || t >= end) return 0f;
+            if (t < peakStart) return Smoothstep(start, peakStart, t);
+            if (t <= peakEnd) return 1f;
+            return 1f - Smoothstep(peakEnd, end, t);
+        }
+
+        /// <summary>An impact: snaps open over <paramref name="attack"/> seconds, decays over <paramref name="decay"/>. Never a symmetric fade.</summary>
+        public static float Impact(float age, float attack, float decay)
+        {
+            if (age <= 0f) return 0f;
+            if (age < attack) return EaseOutExpo(age / Mathf.Max(attack, 1e-4f));
+            return 1f - EaseOutCubic((age - attack) / Mathf.Max(decay, 1e-4f));
+        }
+
+        public static bool IsFinite(float v) => !float.IsNaN(v) && !float.IsInfinity(v);
+
+        public static bool IsFinite(Vector3 v) => IsFinite(v.x) && IsFinite(v.y) && IsFinite(v.z);
+    }
+
+    /// <summary>
+    /// A seeded random stream. Effects take every "random" number from one of these and never from
+    /// UnityEngine.Random, so the same seed draws the same effect: pictures, scrubbing and replays agree.
+    /// A struct: copy it to branch a stream, pass it by ref to continue one.
+    /// </summary>
+    public struct VfxRng
+    {
+        int state;
+
+        public VfxRng(int seed)
+        {
+            state = seed;
+        }
+
+        /// <summary>[0, 1).</summary>
+        public float Next()
+        {
+            unchecked
+            {
+                state = state * 1664525 + 1013904223;
+                return ((uint)state % 1000000u) / 1000000f;
+            }
+        }
+
+        public float Range(float min, float max) => min + (max - min) * Next();
+
+        /// <summary>[-1, 1).</summary>
+        public float Signed() => Next() * 2f - 1f;
+
+        /// <summary>A point on the unit sphere.</summary>
+        public Vector3 Direction()
+        {
+            var y = Signed();
+            var a = Next() * Mathf.PI * 2f;
+            var r = Mathf.Sqrt(Mathf.Max(0f, 1f - y * y));
+            return new Vector3(Mathf.Cos(a) * r, y, Mathf.Sin(a) * r);
+        }
+    }
+
+    public enum VfxBeat
+    {
+        Anticipation,
+        Telegraph,
+        Hold,
+        Climax,
+        Payload,
+        Aftermath,
+        Done,
+    }
+
+    /// <summary>
+    /// The five-beat grammar of a signature effect, in seconds: anticipation → telegraph → hold and climax → sustained
+    /// payload → cooling aftermath. The third beat is a short dip toward nothing (<see cref="hold"/>, 50–110 ms)
+    /// followed by a one-to-three-frame peak (<see cref="climax"/>).
+    /// </summary>
+    [Serializable]
+    public struct VfxBeatPlan
+    {
+        [Tooltip("Who is acting, energy gathering. 15–25% of the whole.")]
+        public float anticipation;
+
+        [Tooltip("Where it will land and in what shape. 10–20%.")]
+        public float telegraph;
+
+        [Tooltip("The dip before the hit: everything drops toward zero. 0.05–0.11 s.")]
+        public float hold;
+
+        [Tooltip("The peak: one to three frames, 0.016–0.05 s. Hold + climax is 5–12% of the whole.")]
+        public float climax;
+
+        [Tooltip("The signature shape doing its job. 30–45%.")]
+        public float payload;
+
+        [Tooltip("Cooling off: erosion, scorch, embers. 15–25%.")]
+        public float aftermath;
+
+        public float Duration => anticipation + telegraph + hold + climax + payload + aftermath;
+
+        /// <summary>A plan of <paramref name="duration"/> seconds in the middle of every range.</summary>
+        public static VfxBeatPlan Standard(float duration = 1.6f)
+        {
+            const float hold = 0.08f;
+            const float climax = 0.034f;
+            var rest = Mathf.Max(0.2f, duration - hold - climax);
+            // 20 : 15 : 38 : 20 of what is left, which keeps hold + climax between 5% and 12% for 1–2.2 s effects.
+            return new VfxBeatPlan
+            {
+                anticipation = rest * (20f / 93f),
+                telegraph = rest * (15f / 93f),
+                hold = hold,
+                climax = climax,
+                payload = rest * (38f / 93f),
+                aftermath = rest * (20f / 93f),
+            };
+        }
+
+        public float StartOf(VfxBeat beat)
+        {
+            switch (beat)
+            {
+                case VfxBeat.Anticipation: return 0f;
+                case VfxBeat.Telegraph: return anticipation;
+                case VfxBeat.Hold: return anticipation + telegraph;
+                case VfxBeat.Climax: return anticipation + telegraph + hold;
+                case VfxBeat.Payload: return anticipation + telegraph + hold + climax;
+                case VfxBeat.Aftermath: return anticipation + telegraph + hold + climax + payload;
+                default: return Duration;
+            }
+        }
+
+        public float LengthOf(VfxBeat beat)
+        {
+            switch (beat)
+            {
+                case VfxBeat.Anticipation: return anticipation;
+                case VfxBeat.Telegraph: return telegraph;
+                case VfxBeat.Hold: return hold;
+                case VfxBeat.Climax: return climax;
+                case VfxBeat.Payload: return payload;
+                case VfxBeat.Aftermath: return aftermath;
+                default: return 0f;
+            }
+        }
+
+        public float EndOf(VfxBeat beat) => StartOf(beat) + LengthOf(beat);
+
+        public float MiddleOf(VfxBeat beat) => StartOf(beat) + LengthOf(beat) * 0.5f;
+
+        public VfxBeat BeatAt(float t)
+        {
+            if (t < StartOf(VfxBeat.Telegraph)) return VfxBeat.Anticipation;
+            if (t < StartOf(VfxBeat.Hold)) return VfxBeat.Telegraph;
+            if (t < StartOf(VfxBeat.Climax)) return VfxBeat.Hold;
+            if (t < StartOf(VfxBeat.Payload)) return VfxBeat.Climax;
+            if (t < StartOf(VfxBeat.Aftermath)) return VfxBeat.Payload;
+            return t < Duration ? VfxBeat.Aftermath : VfxBeat.Done;
+        }
+
+        /// <summary>0 → 1 through one beat; 0 before it, 1 after it.</summary>
+        public float Progress(VfxBeat beat, float t) => VfxMath.Remap(t, StartOf(beat), EndOf(beat));
+
+        /// <summary>
+        /// The effect's one intensity curve — light, bloom, camera and sound all follow it. It gathers through the
+        /// anticipation, holds through the telegraph, drops toward zero in the hold, spikes to
+        /// <paramref name="peak"/> (2.5–3× the payload) in the climax, carries at 1 through the payload and decays to
+        /// zero through the aftermath. A pure function of time: scrub it anywhere.
+        /// </summary>
+        public float Intensity(float t, float peak = 2.75f)
+        {
+            switch (BeatAt(t))
+            {
+                case VfxBeat.Anticipation: return 0.6f * VfxMath.EaseInCubic(Progress(VfxBeat.Anticipation, t));
+                case VfxBeat.Telegraph: return Mathf.Lerp(0.6f, 0.7f, Progress(VfxBeat.Telegraph, t));
+                case VfxBeat.Hold: return 0.7f * (1f - VfxMath.EaseOutExpo(Progress(VfxBeat.Hold, t)));
+                case VfxBeat.Climax: return peak;
+                case VfxBeat.Payload: return Mathf.Lerp(peak, 1f, VfxMath.EaseOutExpo(Progress(VfxBeat.Payload, t) * 4f));
+                case VfxBeat.Aftermath: return 1f - VfxMath.EaseOutCubic(Progress(VfxBeat.Aftermath, t));
+                default: return 0f;
+            }
+        }
+
+        /// <summary>What is outside the grammar, or null when the plan is inside it. Use it in a test.</summary>
+        public string Problems()
+        {
+            var d = Duration;
+            if (d <= 0f) return "the plan has no length";
+            string problems = null;
+            void Share(string name, float value, float min, float max)
+            {
+                var share = value / d;
+                if (share < min - 0.005f || share > max + 0.005f)
+                    problems = (problems == null ? "" : problems + "; ") + $"{name} is {share * 100f:0}% of the effect (want {min * 100f:0}–{max * 100f:0}%)";
+            }
+
+            Share("anticipation", anticipation, 0.15f, 0.25f);
+            Share("telegraph", telegraph, 0.10f, 0.20f);
+            Share("hold + climax", hold + climax, 0.05f, 0.12f);
+            Share("payload", payload, 0.30f, 0.45f);
+            Share("aftermath", aftermath, 0.15f, 0.25f);
+            if (hold < 0.049f || hold > 0.111f)
+                problems = (problems == null ? "" : problems + "; ") + $"the hold is {hold * 1000f:0} ms (want 50–110 ms)";
+            if (climax < 0.015f || climax > 0.051f)
+                problems = (problems == null ? "" : problems + "; ") + $"the climax peak is {climax * 1000f:0} ms (want one to three frames, 16–50 ms)";
+            return problems;
+        }
+    }
+
+    /// <summary>A moment on an effect's timeline that something else answers: a sound, a hitstop, a camera kick.</summary>
+    [Serializable]
+    public struct VfxCue
+    {
+        public string id;
+
+        [Tooltip("Seconds from the effect's start.")]
+        public float at;
+
+        [Range(0f, 1f)] public float volume;
+
+        [Tooltip("Random pitch spread for the sound, e.g. 0.06 for ±6%.")]
+        public float pitchJitter;
+
+        public VfxCue(string id, float at, float volume = 1f, float pitchJitter = 0f)
+        {
+            this.id = id;
+            this.at = at;
+            this.volume = volume;
+            this.pitchJitter = pitchJitter;
+        }
+    }
+
+    /// <summary>
+    /// An effect's clock. The effect is drawn from <see cref="Time"/> alone, so it can be paused, hit-stopped, slowed,
+    /// scrubbed to any moment and pictured there, and it always looks the same for the same seed.
+    /// </summary>
+    public sealed class VfxTimeline
+    {
+        /// <summary>A step longer than this is a jump (a scrub, a hitch), not play: no cue fires across it.</summary>
+        public const float MaxCueStep = 0.25f;
+
+        public float Time { get; private set; }
+        public float Previous { get; private set; }
+        public float Duration { get; set; }
+        public bool Playing { get; private set; }
+        public bool Finished => Time >= Duration;
+
+        public VfxTimeline(float duration)
+        {
+            Duration = duration;
+        }
+
+        public void Play()
+        {
+            Time = 0f;
+            Previous = 0f;
+            Playing = true;
+        }
+
+        public void Stop()
+        {
+            Playing = false;
+        }
+
+        /// <summary>Moves the clock on by <paramref name="deltaTime"/> while playing. False once the effect is over.</summary>
+        public bool Advance(float deltaTime)
+        {
+            if (!Playing) return false;
+            Previous = Time;
+            if (deltaTime > 0f) Time += deltaTime; // a negative or NaN step moves nothing
+            if (Time < Duration) return true;
+            Time = Duration;
+            Playing = false;
+            return false;
+        }
+
+        /// <summary>Jumps to a moment without playing through it: for scrubbing and pictures. No cue fires.</summary>
+        public void Scrub(float time)
+        {
+            Time = float.IsNaN(time) ? 0f : Mathf.Clamp(time, 0f, Duration);
+            Previous = Time;
+            Playing = false;
+        }
+
+        /// <summary>
+        /// Calls <paramref name="fire"/> for every cue the last <see cref="Advance"/> crossed — once each, and none
+        /// after a pause, a backwards scrub or a jump, so sounds never stack. Pass a cached delegate: no allocation.
+        /// </summary>
+        public int FireCrossedCues(IReadOnlyList<VfxCue> cues, Action<VfxCue> fire)
+        {
+            if (cues == null || fire == null) return 0;
+            if (Time <= Previous || Time - Previous > MaxCueStep) return 0;
+            var fired = 0;
+            for (var i = 0; i < cues.Count; i++)
+            {
+                var cue = cues[i];
+                if (Previous < cue.at && Time >= cue.at)
+                {
+                    fire(cue);
+                    fired++;
+                }
+            }
+            return fired;
+        }
+    }
+
+    /// <summary>
+    /// What an effect built on this kit offers the game and the tests: trigger it, scrub it, switch flashing off.
+    /// </summary>
+    public interface IVfxEffect
+    {
+        VfxBeatPlan Plan { get; }
+        bool Playing { get; }
+
+        /// <summary>Plays the effect at a place, from a seed.</summary>
+        void Trigger(Vector3 position, int seed);
+
+        /// <summary>Draws the effect as it is <paramref name="time"/> seconds in, without playing: for pictures and cutscenes.</summary>
+        void Evaluate(float time);
+
+        /// <summary>Hides everything and lets go of pooled lights and the screen pass.</summary>
+        void Stop();
+
+        /// <summary>Flashing off: no impact frames, no chromatic fringe, no screen kick; shapes and telegraphs stay.</summary>
+        void SetReducedMotion(bool on);
+
+        /// <summary>A number made from the effect's current state: equal for the same seed and time, different otherwise.</summary>
+        int Checksum();
+    }
+}

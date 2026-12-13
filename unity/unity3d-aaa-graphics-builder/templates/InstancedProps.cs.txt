@@ -1,0 +1,125 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace Game.Rendering
+{
+    /// <summary>
+    /// Many copies of one mesh and one material, drawn with GPU instancing: windows, bolts, lane markers, city
+    /// lights, debris, stars, crowd cards, track panels, repeated pickups, background modules. A thousand copies
+    /// cost one or two draw calls instead of a thousand objects. The copies have no colliders and no GameObjects:
+    /// collision stays separate from instanced detail. Different materials, or transforms that change every
+    /// frame, erase the win.
+    /// </summary>
+    [ExecuteAlways]
+    public sealed class InstancedProps : MonoBehaviour
+    {
+        const int BatchSize = 1023;
+
+        public Mesh mesh;
+        public Material material;
+        public ShadowCastingMode shadows = ShadowCastingMode.Off;
+        public bool receiveShadows = true;
+
+        [SerializeField, Tooltip("Each copy's position, rotation and scale, relative to this object.")]
+        List<Matrix4x4> instances = new List<Matrix4x4>();
+
+        readonly List<Matrix4x4[]> batches = new List<Matrix4x4[]>();
+        readonly List<int> batchCounts = new List<int>();
+        bool dirty = true;
+
+        public int Count => instances.Count;
+
+        /// <summary>Replaces every copy. Call once after a batch of changes, not once per copy.</summary>
+        public void SetInstances(IList<Matrix4x4> matrices)
+        {
+            instances.Clear();
+            instances.AddRange(matrices);
+            dirty = true;
+        }
+
+        void OnEnable() => dirty = true;
+
+        void OnValidate() => dirty = true;
+
+        void Rebuild()
+        {
+            batches.Clear();
+            batchCounts.Clear();
+            var world = transform.localToWorldMatrix;
+            for (var start = 0; start < instances.Count; start += BatchSize)
+            {
+                var count = Mathf.Min(BatchSize, instances.Count - start);
+                var batch = new Matrix4x4[count];
+                for (var i = 0; i < count; i++) batch[i] = world * instances[start + i];
+                batches.Add(batch);
+                batchCounts.Add(count);
+            }
+            transform.hasChanged = false;
+            dirty = false;
+        }
+
+        void LateUpdate()
+        {
+            if (mesh == null || material == null || instances.Count == 0) return;
+            if (!material.enableInstancing) material.enableInstancing = true;
+            if (dirty || transform.hasChanged) Rebuild();
+            for (var b = 0; b < batches.Count; b++)
+                Graphics.DrawMeshInstanced(mesh, 0, material, batches[b], batchCounts[b], null, shadows, receiveShadows, gameObject.layer);
+        }
+
+        // ─── layouts ─────────────────────────────────────────────────────────────
+
+        /// <summary>Copies in a line: lane markers, rail posts, window strips.</summary>
+        public static List<Matrix4x4> Row(int count, Vector3 start, Vector3 step, Quaternion rotation, Vector3 scale)
+        {
+            var result = new List<Matrix4x4>(count);
+            for (var i = 0; i < count; i++) result.Add(Matrix4x4.TRS(start + step * i, rotation, scale));
+            return result;
+        }
+
+        /// <summary>Copies around a circle, each facing outwards: bolts on a flange, lights on a boundary ring.</summary>
+        public static List<Matrix4x4> Circle(int count, float radius, float y, Vector3 scale)
+        {
+            var result = new List<Matrix4x4>(count);
+            for (var i = 0; i < count; i++)
+            {
+                var angle = 360f * i / Mathf.Max(1, count);
+                var rotation = Quaternion.Euler(0f, angle, 0f);
+                result.Add(Matrix4x4.TRS(rotation * new Vector3(0f, y, radius), rotation, scale));
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Copies strewn over a rectangle, the same for the same seed: rocks, debris, grass cards. keep(x, z) can
+        /// refuse a spot (the play path, a building footprint) and height(x, z) puts each copy on the ground.
+        /// </summary>
+        public static List<Matrix4x4> Scatter(int seed, int count, Vector2 area, Vector2 scaleRange, Func<float, float, float> height = null, Func<float, float, bool> keep = null)
+        {
+            var result = new List<Matrix4x4>(count);
+            var state = (uint)seed * 747796405u + 2891336453u;
+            float Next()
+            {
+                unchecked
+                {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                }
+                return (state & 0xFFFFFF) / 16777216f;
+            }
+            var tries = count * 8;
+            while (result.Count < count && tries-- > 0)
+            {
+                float x = (Next() - 0.5f) * area.x, z = (Next() - 0.5f) * area.y;
+                float turn = Next() * 360f, size = Mathf.Lerp(scaleRange.x, scaleRange.y, Next());
+                if (keep != null && !keep(x, z)) continue;
+                var y = height != null ? height(x, z) : 0f;
+                result.Add(Matrix4x4.TRS(new Vector3(x, y, z), Quaternion.Euler(0f, turn, 0f), Vector3.one * size));
+            }
+            return result;
+        }
+    }
+}

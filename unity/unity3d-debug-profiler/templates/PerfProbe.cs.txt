@@ -1,0 +1,165 @@
+using System;
+using System.Collections;
+using System.Globalization;
+using Game.Testing;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace Game.Diagnostics
+{
+    /// <summary>
+    /// Measures one fixed scenario for play_test: warm up, sample for a few seconds, and report frame time, garbage,
+    /// render counters, memory and object counts as "[ZettaTest] INFO" lines, with PASS/FAIL against the budgets set
+    /// here. Run it before a change and after it, same scene, same camera, same Game view size, and compare the two
+    /// reports. Give the run a <see cref="label"/> ("baseline", "after pooling") so the reports tell themselves apart.
+    ///
+    /// To measure a particular moment (a boss fight, 200 enemies on screen) subclass it and override
+    /// <see cref="Scenario"/> to bring the game there before sampling starts.
+    ///
+    /// Numbers from the Editor are a guide: the Editor itself costs frame time and allocates, and an open Scene view
+    /// adds its own draw calls. Compare like with like, and measure a Development build on the target device before
+    /// calling a frame-time problem solved.
+    /// </summary>
+    public class PerfProbe : TestRun
+    {
+        public enum Budget
+        {
+            ReportOnly,
+            Desktop,
+            Mobile,
+            Custom,
+        }
+
+        [Tooltip("Names this run in the report: \"baseline\", \"after instancing\".")]
+        public string label = "baseline";
+
+        [Tooltip("Real seconds to let loading, shader warm-up and the first spawns pass before sampling.")]
+        public float warmupSeconds = 2f;
+
+        [Tooltip("Real seconds sampled.")]
+        public float sampleSeconds = 5f;
+
+        [Header("Budgets (0 = report only)")]
+        [Tooltip("Desktop: 300 draw calls, 750k triangles. Mobile: 150 draw calls, 300k triangles. Custom: the numbers below.")]
+        public Budget budget = Budget.ReportOnly;
+        public int maxDrawCalls;
+        public int maxSetPassCalls;
+        public int maxTriangles;
+        [Tooltip("Average frame time. 16.7 ms is 60 fps, 33.3 ms is 30 fps. Only meaningful in a build, or as a before/after comparison in the Editor.")]
+        public float maxAverageFrameMs;
+        [Tooltip("95th percentile frame time: what the player feels as stutter.")]
+        public float maxP95FrameMs;
+        [Tooltip("Managed bytes allocated per frame, averaged. Steady gameplay should be at or near 0.")]
+        public int maxGcBytesPerFrame;
+
+        const int MaxSamples = 8192;
+        readonly float[] frames = new float[MaxSamples];
+        PerfCounters counters;
+
+        // Not OnDestroy: TestRun has its own, and Unity calls only the most derived one.
+        void OnDisable()
+        {
+            if (counters != null) counters.Dispose();
+        }
+
+        /// <summary>Brings the game to the state to measure. Runs before the warm-up. The default does nothing.</summary>
+        protected virtual IEnumerator Scenario()
+        {
+            yield break;
+        }
+
+        protected override IEnumerator Run()
+        {
+            counters = new PerfCounters();
+            counters.Start();
+            try
+            {
+                yield return Scenario();
+                yield return RealSeconds(warmupSeconds);
+
+                int count = 0, collectionsBefore = GC.CollectionCount(0);
+                long drawSum = 0, drawMax = 0, batchSum = 0, setPassSum = 0, setPassMax = 0, triSum = 0, triMax = 0, vertSum = 0, shadowSum = 0;
+                long gcSum = 0, gcMax = 0;
+                double mainSum = 0;
+                var end = Time.realtimeSinceStartup + sampleSeconds;
+                while (Time.realtimeSinceStartup < end && count < MaxSamples)
+                {
+                    yield return null;
+                    frames[count++] = Time.unscaledDeltaTime * 1000f;
+                    drawSum += Math.Max(0, counters.DrawCalls);
+                    drawMax = Math.Max(drawMax, counters.DrawCalls);
+                    batchSum += Math.Max(0, counters.Batches);
+                    setPassSum += Math.Max(0, counters.SetPassCalls);
+                    setPassMax = Math.Max(setPassMax, counters.SetPassCalls);
+                    triSum += Math.Max(0, counters.Triangles);
+                    triMax = Math.Max(triMax, counters.Triangles);
+                    vertSum += Math.Max(0, counters.Vertices);
+                    shadowSum += Math.Max(0, counters.ShadowCasters);
+                    var gc = Math.Max(0, counters.GcAllocatedInFrame);
+                    gcSum += gc;
+                    gcMax = Math.Max(gcMax, gc);
+                    mainSum += Math.Max(0f, counters.MainThreadMs);
+                }
+                var collections = GC.CollectionCount(0) - collectionsBefore;
+
+                if (!Check(count >= 10, "enough frames were sampled", $"only {count} in {Num(sampleSeconds)} s"))
+                    yield break;
+
+                // Frame time: average, 95th percentile, worst.
+                float total = 0f, worst = 0f;
+                for (var i = 0; i < count; i++)
+                {
+                    total += frames[i];
+                    worst = Mathf.Max(worst, frames[i]);
+                }
+                var average = total / count;
+                Array.Sort(frames, 0, count);
+                var p95 = frames[Mathf.Clamp(Mathf.CeilToInt(count * 0.95f) - 1, 0, count - 1)];
+                var spikes = 0;
+                for (var i = 0; i < count; i++)
+                    if (frames[i] > average * 2f && frames[i] > 20f)
+                        spikes++;
+
+                var tag = "perf[" + label + "]";
+                Info($"{tag} frame ms: avg {Num(average)} ({Num(1000f / Mathf.Max(0.0001f, average))} fps), p95 {Num(p95)}, worst {Num(worst)}, " +
+                     $"spikes {spikes} of {count} frames, main thread avg {(mainSum > 0 ? Num((float)(mainSum / count)) : "n/a")}");
+                Info($"{tag} garbage: {gcSum / count} B/frame avg, {gcMax} B worst frame, {collections} collection(s) in {Num(sampleSeconds)} s");
+                if (counters.HasRenderCounters)
+                    Info($"{tag} render: draw calls avg {drawSum / count} max {drawMax}, batches avg {(counters.Batches < 0 ? "n/a" : (batchSum / count).ToString())}, set-pass avg {setPassSum / count} max {setPassMax}, " +
+                         $"triangles avg {triSum / count} max {triMax}, vertices avg {vertSum / count}, shadow casters avg {shadowSum / count}");
+                else
+                    Info($"{tag} render: counters are not available here (a release build); use a Development build");
+                Info($"{tag} memory MB: used {PerfCounters.Megabytes(counters.UsedMemory)}, reserved {PerfCounters.Megabytes(counters.ReservedMemory)}, " +
+                     $"managed {PerfCounters.Megabytes(counters.GcUsedMemory)}, textures {PerfCounters.Megabytes(counters.TextureMemory)}, meshes {PerfCounters.Megabytes(counters.MeshMemory)}");
+                Info($"{tag} objects: game objects {counters.GameObjects}, materials {counters.Materials}, textures {counters.Textures}, meshes {counters.Meshes}");
+                var pipeline = GraphicsSettings.currentRenderPipeline;
+                Info($"{tag} where: {(Application.isEditor ? "Editor" : Debug.isDebugBuild ? "Development build" : "release build")}, " +
+                     $"{Screen.width}x{Screen.height}, quality {QualitySettings.names[QualitySettings.GetQualityLevel()]}, vsync {QualitySettings.vSyncCount}, " +
+                     $"target fps {Application.targetFrameRate}, pipeline {(pipeline != null ? pipeline.GetType().Name : "Built-in")}, {SystemInfo.graphicsDeviceName}");
+
+                // Budgets.
+                int draws = maxDrawCalls, passes = maxSetPassCalls, tris = maxTriangles;
+                if (budget == Budget.Desktop) { draws = 300; tris = 750000; }
+                else if (budget == Budget.Mobile) { draws = 150; tris = 300000; }
+                if (budget != Budget.ReportOnly)
+                {
+                    if (counters.HasRenderCounters)
+                    {
+                        if (draws > 0) CheckAtMost(drawMax, draws, $"{label}: draw calls within budget");
+                        if (passes > 0) CheckAtMost(setPassMax, passes, $"{label}: set-pass calls within budget");
+                        if (tris > 0) CheckAtMost(triMax, tris, $"{label}: triangles within budget");
+                    }
+                    if (maxAverageFrameMs > 0f) CheckAtMost(average, maxAverageFrameMs, $"{label}: average frame time within budget");
+                    if (maxP95FrameMs > 0f) CheckAtMost(p95, maxP95FrameMs, $"{label}: 95th percentile frame time within budget");
+                    if (maxGcBytesPerFrame > 0) CheckAtMost(gcSum / (float)count, maxGcBytesPerFrame, $"{label}: garbage per frame within budget");
+                }
+                else
+                    Pass($"{label}: measured {count} frames (report only, no budget set)");
+            }
+            finally
+            {
+                counters.Dispose();
+            }
+        }
+    }
+}

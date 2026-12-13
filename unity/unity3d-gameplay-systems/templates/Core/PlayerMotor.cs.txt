@@ -1,0 +1,162 @@
+using UnityEngine;
+
+namespace Game.Core
+{
+    /// <summary>
+    /// A character the player moves: camera-relative running with eased acceleration, a dash, and a jump that
+    /// forgives (coyote time, a buffered press, a short hop when the button is let go). Kinematic — the motion is
+    /// authored, the CharacterController only keeps it out of walls and on the ground.
+    /// Reads InputReader's intent, so keyboard, gamepad, touch and bots all drive it.
+    /// </summary>
+    [RequireComponent(typeof(CharacterController))]
+    public sealed class PlayerMotor : MonoBehaviour
+    {
+        [Header("Run")]
+        public float speed = 5.8f;
+        public float dashMultiplier = 1.75f;
+
+        [Tooltip("How fast the velocity reaches what the stick asks for. Higher = snappier; 10–16 feels responsive.")]
+        public float acceleration = 13f;
+
+        [Tooltip("Degrees per second the character turns to face where it is going.")]
+        public float turnSpeed = 900f;
+
+        [Tooltip("Move relative to this camera's view. Empty = world axes.")]
+        public Transform viewCamera;
+
+        [Header("Jump")]
+        public bool canJump = true;
+        public float jumpHeight = 1.4f;
+        public float gravity = -28f;
+
+        [Tooltip("Seconds after walking off a ledge during which a jump still counts.")]
+        public float coyoteTime = 0.1f;
+
+        [Tooltip("Seconds a jump pressed just before landing is remembered.")]
+        public float jumpBuffer = 0.12f;
+
+        [Tooltip("Upward speed kept when the jump button is let go early (a short hop).")]
+        [Range(0f, 1f)] public float shortHop = 0.5f;
+
+        [Header("Feel")]
+        [Tooltip("The mesh to squash and stretch. Never the root: the collider must not change shape.")]
+        public Transform visual;
+
+        [Header("Safety")]
+        [Tooltip("Metres below where the run began at which the character has fallen out of the level. It is put back at the start and a Custom event tagged \"fell\" is raised. 0 = never.")]
+        public float fallDepth = 25f;
+
+        public Vector3 Velocity => velocity;
+        public bool Grounded { get; private set; }
+
+        CharacterController controller;
+        Vector3 velocity;
+        Vector3 spawnPosition;
+        Quaternion spawnRotation;
+        float lastGrounded = -10f;
+        float lastJumpPressed = -10f;
+        bool wasDashing;
+        bool jumping;
+
+        void Awake()
+        {
+            controller = GetComponent<CharacterController>();
+            // The default (0.001) drops any move shorter than a millimetre — which is every move once the frame rate
+            // is in the thousands, as it can be in the Editor with an empty scene. The character then crawls or stalls.
+            controller.minMoveDistance = 0f;
+            spawnPosition = transform.position;
+            spawnRotation = transform.rotation;
+            if (viewCamera == null && Camera.main != null) viewCamera = Camera.main.transform;
+        }
+
+        void OnEnable()
+        {
+            if (GameFlow.Instance != null) GameFlow.Instance.RunStarted += Respawn;
+        }
+
+        void OnDisable()
+        {
+            if (GameFlow.Instance != null) GameFlow.Instance.RunStarted -= Respawn;
+        }
+
+        public void Respawn()
+        {
+            // A CharacterController overrides a position set while it is enabled.
+            controller.enabled = false;
+            transform.SetPositionAndRotation(spawnPosition, spawnRotation);
+            controller.enabled = true;
+            velocity = Vector3.zero;
+            jumping = false;
+        }
+
+        void Update()
+        {
+            var playing = GameFlow.Instance == null || GameFlow.Instance.State == GameState.Playing;
+            var intent = playing && InputReader.Instance != null ? InputReader.Instance.Intent : default;
+            var dt = Time.deltaTime; // game time: the character holds still in a hit-stop and a pause
+            if (dt <= 0f) return;
+
+            // Run: ease the velocity toward what the stick asks for. Exponential, so it is the same at any frame rate.
+            var wish = new Vector3(intent.Move.x, 0f, intent.Move.y);
+            if (viewCamera != null)
+            {
+                var forward = Vector3.ProjectOnPlane(viewCamera.forward, Vector3.up).normalized;
+                var right = Vector3.Cross(Vector3.up, forward);
+                wish = right * intent.Move.x + forward * intent.Move.y;
+            }
+            var dashing = intent.Dash && wish.sqrMagnitude > 0.01f;
+            var target = wish * (speed * (dashing ? dashMultiplier : 1f));
+            var blend = 1f - Mathf.Exp(-acceleration * dt);
+            velocity.x = Mathf.Lerp(velocity.x, target.x, blend);
+            velocity.z = Mathf.Lerp(velocity.z, target.z, blend);
+            if (dashing && !wasDashing) GameEvents.Raise(GameEventType.Boost, transform.position, 1f, gameObject);
+            wasDashing = dashing;
+
+            // Jump.
+            if (Grounded) lastGrounded = Time.time;
+            if (intent.Jump) lastJumpPressed = Time.time;
+            if (canJump && !jumping && Time.time - lastJumpPressed <= jumpBuffer && Time.time - lastGrounded <= coyoteTime)
+            {
+                velocity.y = Mathf.Sqrt(2f * -gravity * jumpHeight);
+                jumping = true;
+                lastJumpPressed = -10f;
+                lastGrounded = -10f;
+                GameEvents.Raise(GameEventType.Jump, transform.position, 1f, gameObject);
+                if (visual != null) Feel.Squash(visual, 1.15f);
+            }
+            if (jumping && !intent.JumpHeld && velocity.y > 0f)
+            {
+                velocity.y *= shortHop;
+                jumping = false;
+            }
+            velocity.y += gravity * dt;
+
+            var wasGrounded = Grounded;
+            var fallSpeed = -velocity.y;
+            controller.Move(velocity * dt);
+            Grounded = controller.isGrounded;
+            if (Grounded && velocity.y < 0f)
+            {
+                velocity.y = -2f; // a little push down keeps isGrounded steady on slopes and steps
+                jumping = false;
+            }
+            if (Grounded && !wasGrounded && fallSpeed > 4f)
+            {
+                GameEvents.Raise(GameEventType.Land, transform.position, Mathf.InverseLerp(4f, 20f, fallSpeed), gameObject);
+                if (visual != null) Feel.Squash(visual, 0.9f);
+            }
+
+            // A gap in the level's edge must not become an endless fall.
+            if (fallDepth > 0f && transform.position.y < spawnPosition.y - fallDepth)
+            {
+                GameEvents.Raise(GameEventType.Custom, transform.position, 1f, gameObject, "fell");
+                Respawn();
+                return;
+            }
+
+            var planar = new Vector3(velocity.x, 0f, velocity.z);
+            if (planar.sqrMagnitude > 0.05f)
+                transform.rotation = Quaternion.RotateTowards(transform.rotation, Quaternion.LookRotation(planar), turnSpeed * dt);
+        }
+    }
+}

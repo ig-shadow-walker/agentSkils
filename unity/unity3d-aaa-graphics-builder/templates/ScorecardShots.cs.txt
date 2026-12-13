@@ -1,0 +1,186 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using Game.Testing;
+using UnityEngine;
+
+namespace Game.Rendering
+{
+    /// <summary>What a frame measures like. Advisory: a low value needs an explanation, not a higher score.</summary>
+    public struct FrameStats
+    {
+        /// <summary>Colours seen, in 16 steps per channel.</summary>
+        public int ColorBuckets;
+
+        /// <summary>Under about 3.0: a sparse, flat scene.</summary>
+        public float ColorEntropyBits;
+
+        /// <summary>The share of the frame the single most common colour takes. Over about 0.6: mostly one colour.</summary>
+        public float DominantColorShare;
+
+        /// <summary>The share of neighbouring samples with a clear step in brightness. Under about 0.04: primitives or emptiness.</summary>
+        public float EdgeDensity;
+
+        public float LuminanceMean;
+        public float LuminanceP5;
+        public float LuminanceP95;
+
+        /// <summary>P95 - P5, on a 0–255 scale. Under about 60: fog or darkness is compressing the picture.</summary>
+        public float LuminanceContrast;
+    }
+
+    /// <summary>Objective numbers about what the game camera draws, as measured evidence beside the scorecard.</summary>
+    public static class FrameMetrics
+    {
+        /// <summary>
+        /// Renders the camera into a small texture (the world as the camera draws it, with post-processing, without
+        /// overlay HUD canvases) and measures it on a 160 × 90 grid. Call from a coroutine or Update, not from inside
+        /// a render callback.
+        /// </summary>
+        public static bool Measure(Camera camera, out FrameStats stats)
+        {
+            stats = default;
+            if (camera == null) return false;
+            const int cols = 160, rows = 90;
+            var rt = RenderTexture.GetTemporary(cols, rows, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+            var previousTarget = camera.targetTexture;
+            var previousActive = RenderTexture.active;
+            Texture2D texture = null;
+            try
+            {
+                camera.targetTexture = rt;
+                camera.Render();
+                RenderTexture.active = rt;
+                texture = new Texture2D(cols, rows, TextureFormat.RGB24, false);
+                texture.ReadPixels(new Rect(0, 0, cols, rows), 0, 0);
+                texture.Apply();
+                stats = Measure(texture.GetPixels32(), cols, rows);
+                return true;
+            }
+            finally
+            {
+                camera.targetTexture = previousTarget;
+                RenderTexture.active = previousActive;
+                RenderTexture.ReleaseTemporary(rt);
+                if (texture != null) UnityEngine.Object.Destroy(texture);
+            }
+        }
+
+        /// <summary>The same measurement on any pixels, in display (sRGB) values, row by row.</summary>
+        public static FrameStats Measure(Color32[] pixels, int cols, int rows)
+        {
+            var stats = new FrameStats();
+            var samples = cols * rows;
+            if (pixels == null || samples == 0 || pixels.Length < samples) return stats;
+            var luminance = new float[samples];
+            var buckets = new Dictionary<int, int>();
+            double mean = 0;
+            for (var i = 0; i < samples; i++)
+            {
+                var p = pixels[i];
+                luminance[i] = 0.2126f * p.r + 0.7152f * p.g + 0.0722f * p.b;
+                mean += luminance[i];
+                var key = ((p.r >> 4) << 8) | ((p.g >> 4) << 4) | (p.b >> 4);
+                buckets.TryGetValue(key, out var count);
+                buckets[key] = count + 1;
+            }
+
+            double entropy = 0;
+            var dominant = 0;
+            foreach (var count in buckets.Values)
+            {
+                var share = (double)count / samples;
+                entropy -= share * Math.Log(share, 2.0);
+                if (count > dominant) dominant = count;
+            }
+
+            int edges = 0, compared = 0;
+            for (var y = 0; y < rows - 1; y++)
+            {
+                for (var x = 0; x < cols - 1; x++)
+                {
+                    var i = y * cols + x;
+                    var dx = Mathf.Abs(luminance[i] - luminance[i + 1]);
+                    var dy = Mathf.Abs(luminance[i] - luminance[i + cols]);
+                    if (Mathf.Max(dx, dy) > 12f) edges++;
+                    compared++;
+                }
+            }
+
+            var sorted = (float[])luminance.Clone();
+            Array.Sort(sorted);
+            stats.ColorBuckets = buckets.Count;
+            stats.ColorEntropyBits = (float)entropy;
+            stats.DominantColorShare = (float)dominant / samples;
+            stats.EdgeDensity = compared > 0 ? (float)edges / compared : 0f;
+            stats.LuminanceMean = (float)(mean / samples);
+            stats.LuminanceP5 = sorted[Mathf.FloorToInt(samples * 0.05f)];
+            stats.LuminanceP95 = sorted[Mathf.Min(samples - 1, Mathf.FloorToInt(samples * 0.95f))];
+            stats.LuminanceContrast = stats.LuminanceP95 - stats.LuminanceP5;
+            return stats;
+        }
+    }
+
+    /// <summary>
+    /// Evidence for the visual scorecard: named pictures of the game being played, at the moments you choose, with
+    /// each one's measured numbers beside it. Put it on an object in the scene the game plays in and run play_test
+    /// with captures: 0. play_test returns four pictures a run; for more moments or shapes, run it again with other
+    /// shots. Score active play — not a title screen and not a model on its own.
+    /// </summary>
+    public sealed class ScorecardShots : TestRun
+    {
+        [Serializable]
+        public struct Shot
+        {
+            [Tooltip("What the picture shows: \"wave 2, three enemies\", \"boost\", \"phone, mid-run\".")]
+            public string name;
+
+            [Tooltip("Real seconds after the scene starts.")]
+            public float atSeconds;
+
+            [Tooltip("Another screen shape, as 9x16 or 16x9. Empty: the Game view's own.")]
+            public string shape;
+        }
+
+        public Shot[] shots =
+        {
+            new Shot { name = "active play, early", atSeconds = 2f },
+            new Shot { name = "active play, busiest moment", atSeconds = 6f },
+            new Shot { name = "active play, late", atSeconds = 10f },
+            new Shot { name = "active play on a phone", atSeconds = 10.5f, shape = "9x16" },
+        };
+
+        [Tooltip("Measure each frame and log the numbers with the advisory thresholds.")]
+        public bool measure = true;
+
+        protected override IEnumerator Run()
+        {
+            var ordered = new List<Shot>(shots ?? new Shot[0]);
+            ordered.Sort((a, b) => a.atSeconds.CompareTo(b.atSeconds));
+            Check(ordered.Count > 0 && ordered.Count <= 4, "one to four shots are declared",
+                ordered.Count == 0 ? "no shots" : $"{ordered.Count} shots: play_test returns four pictures a run, so split them over two runs");
+            var began = Time.realtimeSinceStartup;
+            var taken = 0;
+            foreach (var shot in ordered)
+            {
+                yield return RealSeconds(Mathf.Max(0f, shot.atSeconds - (Time.realtimeSinceStartup - began)));
+                var camera = Camera.main;
+                if (!Check(camera != null, $"a main camera is drawing \"{shot.name}\"", "no camera tagged MainCamera")) continue;
+                if (measure && FrameMetrics.Measure(camera, out var stats))
+                {
+                    Info($"{shot.name}: colorEntropyBits={Num(stats.ColorEntropyBits)} dominantColorShare={Num(stats.DominantColorShare)} " +
+                         $"edgeDensity={Num(stats.EdgeDensity)} luminanceContrast={Num(stats.LuminanceContrast)} luminanceMean={Num(stats.LuminanceMean)}");
+                    if (stats.ColorEntropyBits < 3f || stats.DominantColorShare > 0.6f)
+                        Info($"{shot.name}: measures sparse and flat — evidence against World or Materials above 2 unless the emptiness is the design");
+                    if (stats.EdgeDensity < 0.04f)
+                        Info($"{shot.name}: few edges — primitive or empty framing, evidence against World and Hero above 2");
+                    if (stats.LuminanceContrast < 60f)
+                        Info($"{shot.name}: low contrast — fog or darkness is compressing the picture, evidence against Lighting above 2");
+                }
+                yield return Capture(shot.name, string.IsNullOrWhiteSpace(shot.shape) ? null : shot.shape.Trim());
+                taken++;
+            }
+            Check(taken == ordered.Count && taken > 0, "every declared shot was taken");
+        }
+    }
+}

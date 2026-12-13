@@ -1,0 +1,892 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Game.Rendering
+{
+    /// <summary>
+    /// Collects vertices and triangles and turns them into a Mesh. Shapes from <see cref="ProcMesh"/> come back as
+    /// builders so several can be joined with <see cref="Append"/> into one mesh (one draw call) before ToMesh.
+    /// Unity's front face is clockwise: Triangle(a, b, c) faces the side that Cross(b - a, c - a) points to.
+    /// </summary>
+    public sealed class MeshBuilder
+    {
+        public readonly List<Vector3> Vertices = new List<Vector3>();
+        public readonly List<Vector3> Normals = new List<Vector3>();
+        public readonly List<Vector2> Uvs = new List<Vector2>();
+        public readonly List<int> Triangles = new List<int>();
+
+        /// <summary>Empty until <see cref="BakeVertexAO"/> or <see cref="Paint"/> fills it; then one per vertex.</summary>
+        public readonly List<Color> Colors = new List<Color>();
+
+        public int TriangleCount => Triangles.Count / 3;
+
+        public int Add(Vector3 position, Vector3 normal, Vector2 uv)
+        {
+            Vertices.Add(position);
+            Normals.Add(normal);
+            Uvs.Add(uv);
+            return Vertices.Count - 1;
+        }
+
+        public void Triangle(int a, int b, int c)
+        {
+            Triangles.Add(a);
+            Triangles.Add(b);
+            Triangles.Add(c);
+        }
+
+        public void Quad(int a, int b, int c, int d)
+        {
+            Triangle(a, b, c);
+            Triangle(a, c, d);
+        }
+
+        static Vector3 FaceNormal(Vector3 a, Vector3 b, Vector3 c)
+        {
+            var n = Vector3.Cross(b - a, c - a);
+            return n.sqrMagnitude > 1e-14f ? n.normalized : Vector3.up;
+        }
+
+        /// <summary>A hard-edged triangle with its own three vertices.</summary>
+        public void FlatTriangle(Vector3 a, Vector3 b, Vector3 c)
+        {
+            var n = FaceNormal(a, b, c);
+            var i = Add(a, n, new Vector2(0f, 0f));
+            Add(b, n, new Vector2(0f, 1f));
+            Add(c, n, new Vector2(1f, 1f));
+            Triangle(i, i + 1, i + 2);
+        }
+
+        /// <summary>A hard-edged quad, corners in clockwise order seen from the front.</summary>
+        public void FlatQuad(Vector3 a, Vector3 b, Vector3 c, Vector3 d)
+        {
+            var n = Vector3.Cross(b - a, c - a);
+            if (n.sqrMagnitude < 1e-14f) n = Vector3.Cross(c - a, d - a);
+            n = n.sqrMagnitude > 1e-14f ? n.normalized : Vector3.up;
+            var i = Add(a, n, new Vector2(0f, 0f));
+            Add(b, n, new Vector2(0f, 1f));
+            Add(c, n, new Vector2(1f, 1f));
+            Add(d, n, new Vector2(1f, 0f));
+            Quad(i, i + 1, i + 2, i + 3);
+        }
+
+        /// <summary>
+        /// A sheet of cellsU × cellsV quads; point(i, j) gives each corner. The front is the side that
+        /// Cross(dP/dj, dP/di) points to; <paramref name="flip"/> turns the sheet over.
+        /// </summary>
+        public void Grid(int cellsU, int cellsV, Func<int, int, (Vector3 position, Vector3 normal, Vector2 uv)> point, bool flip = false)
+        {
+            var first = Vertices.Count;
+            for (var j = 0; j <= cellsV; j++)
+            {
+                for (var i = 0; i <= cellsU; i++)
+                {
+                    var p = point(i, j);
+                    Add(p.position, p.normal, p.uv);
+                }
+            }
+            var stride = cellsU + 1;
+            for (var j = 0; j < cellsV; j++)
+            {
+                for (var i = 0; i < cellsU; i++)
+                {
+                    var a = first + j * stride + i;
+                    var b = a + stride;
+                    var c = b + 1;
+                    var d = a + 1;
+                    if (flip) Quad(a, d, c, b);
+                    else Quad(a, b, c, d);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Adds another builder's geometry, moved by <paramref name="matrix"/>. A mirroring matrix (negative scale)
+        /// is handled: the winding is turned so the faces still point out.
+        /// </summary>
+        public MeshBuilder Append(MeshBuilder other, Matrix4x4 matrix)
+        {
+            // Normals go through the cofactor matrix (the inverse transpose without the division), so squashed
+            // and mirrored copies keep correct lighting.
+            var c0 = new Vector3(matrix.m00, matrix.m10, matrix.m20);
+            var c1 = new Vector3(matrix.m01, matrix.m11, matrix.m21);
+            var c2 = new Vector3(matrix.m02, matrix.m12, matrix.m22);
+            var k0 = Vector3.Cross(c1, c2);
+            var k1 = Vector3.Cross(c2, c0);
+            var k2 = Vector3.Cross(c0, c1);
+            var mirrored = Vector3.Dot(c0, k0) < 0f;
+            var sign = mirrored ? -1f : 1f;
+
+            var first = Vertices.Count;
+            var hadColors = Colors.Count == Vertices.Count && Vertices.Count > 0;
+            var otherHasColors = other.Colors.Count == other.Vertices.Count && other.Vertices.Count > 0;
+            if (otherHasColors && !hadColors)
+            {
+                Colors.Clear();
+                for (var i = 0; i < Vertices.Count; i++) Colors.Add(Color.white);
+            }
+            for (var i = 0; i < other.Vertices.Count; i++)
+            {
+                var n = other.Normals[i];
+                var normal = (k0 * n.x + k1 * n.y + k2 * n.z) * sign;
+                Add(matrix.MultiplyPoint3x4(other.Vertices[i]), normal.sqrMagnitude > 1e-14f ? normal.normalized : Vector3.up, other.Uvs[i]);
+                if (otherHasColors) Colors.Add(other.Colors[i]);
+                else if (hadColors) Colors.Add(Color.white);
+            }
+            for (var t = 0; t < other.Triangles.Count; t += 3)
+            {
+                if (mirrored) Triangle(first + other.Triangles[t], first + other.Triangles[t + 2], first + other.Triangles[t + 1]);
+                else Triangle(first + other.Triangles[t], first + other.Triangles[t + 1], first + other.Triangles[t + 2]);
+            }
+            return this;
+        }
+
+        public MeshBuilder Append(MeshBuilder other) => Append(other, Matrix4x4.identity);
+
+        public MeshBuilder Append(MeshBuilder other, Vector3 position, Quaternion rotation, Vector3 scale) =>
+            Append(other, Matrix4x4.TRS(position, rotation, scale));
+
+        /// <summary>A copy where every triangle has its own vertices and a flat normal: the low-poly, faceted look.</summary>
+        public MeshBuilder Faceted()
+        {
+            var result = new MeshBuilder();
+            var colored = Colors.Count == Vertices.Count && Vertices.Count > 0;
+            for (var t = 0; t < Triangles.Count; t += 3)
+            {
+                int a = Triangles[t], b = Triangles[t + 1], c = Triangles[t + 2];
+                var n = Vector3.Cross(Vertices[b] - Vertices[a], Vertices[c] - Vertices[a]);
+                if (n.sqrMagnitude < 1e-14f) continue; // a collapsed triangle (a pole) draws nothing
+                n = n.normalized;
+                var i = result.Add(Vertices[a], n, Uvs[a]);
+                result.Add(Vertices[b], n, Uvs[b]);
+                result.Add(Vertices[c], n, Uvs[c]);
+                result.Triangle(i, i + 1, i + 2);
+                if (!colored) continue;
+                result.Colors.Add(Colors[a]);
+                result.Colors.Add(Colors[b]);
+                result.Colors.Add(Colors[c]);
+            }
+            return result;
+        }
+
+        public Bounds Bounds()
+        {
+            if (Vertices.Count == 0) return new Bounds(Vector3.zero, Vector3.zero);
+            var bounds = new Bounds(Vertices[0], Vector3.zero);
+            for (var i = 1; i < Vertices.Count; i++) bounds.Encapsulate(Vertices[i]);
+            return bounds;
+        }
+
+        /// <summary>
+        /// Occlusion baked into vertex colours: darker towards the bottom (contact with the ground) and on faces that
+        /// look down. Costs one attribute and no draw calls. Shown by a shader that multiplies by vertex colour
+        /// (Game/Signal Lit does); URP Lit ignores vertex colours.
+        /// </summary>
+        public MeshBuilder BakeVertexAO(float floorDarkness = 0.45f, float undersideDarkness = 0.25f)
+        {
+            var bounds = Bounds();
+            var height = Mathf.Max(1e-5f, bounds.size.y);
+            Colors.Clear();
+            for (var i = 0; i < Vertices.Count; i++)
+            {
+                var t = Mathf.Clamp01((Vertices[i].y - bounds.min.y) / height);
+                var rise = t * (2f - t); // quick near the ground, flat above
+                var facing = Mathf.Clamp01(Normals[i].y * 0.5f + 0.5f);
+                var ao = Mathf.Lerp(1f - floorDarkness, 1f, rise) * Mathf.Lerp(1f - undersideDarkness, 1f, facing);
+                Colors.Add(new Color(ao, ao, ao, 1f));
+            }
+            return this;
+        }
+
+        /// <summary>Multiplies every vertex colour (white where none was baked) by <paramref name="tint"/>.</summary>
+        public MeshBuilder Paint(Color tint)
+        {
+            var colored = Colors.Count == Vertices.Count;
+            if (!colored) Colors.Clear();
+            for (var i = 0; i < Vertices.Count; i++)
+            {
+                if (colored) Colors[i] *= tint;
+                else Colors.Add(tint);
+            }
+            return this;
+        }
+
+        public Mesh ToMesh(string name)
+        {
+            var mesh = new Mesh { name = name };
+            if (Vertices.Count > 65535) mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
+            mesh.SetVertices(Vertices);
+            mesh.SetNormals(Normals);
+            mesh.SetUVs(0, Uvs);
+            if (Colors.Count == Vertices.Count && Vertices.Count > 0) mesh.SetColors(Colors);
+            mesh.SetTriangles(Triangles, 0);
+            mesh.RecalculateBounds();
+            mesh.RecalculateTangents();
+            return mesh;
+        }
+    }
+
+    /// <summary>One cross-section of a <see cref="ProcMesh.Hull"/>: a rounded box outline at a point along Z.</summary>
+    public struct HullStation
+    {
+        public float Z;
+        public float HalfWidth;
+        public float HalfHeight;
+        public float Y;
+
+        public HullStation(float z, float halfWidth, float halfHeight, float y = 0f)
+        {
+            Z = z;
+            HalfWidth = halfWidth;
+            HalfHeight = halfHeight;
+            Y = y;
+        }
+    }
+
+    /// <summary>Repeatable noise with no engine state behind it: the same seed gives the same shape on every machine.</summary>
+    public static class ProcNoise
+    {
+        static uint Hash(int x, int y, int z, int seed)
+        {
+            unchecked
+            {
+                var h = (uint)seed * 0x9E3779B1u + 0x7F4A7C15u;
+                h ^= (uint)x * 0x85EBCA6Bu;
+                h = (h << 13) | (h >> 19);
+                h ^= (uint)y * 0xC2B2AE35u;
+                h = (h << 11) | (h >> 21);
+                h ^= (uint)z * 0x27D4EB2Fu;
+                h ^= h >> 15;
+                h *= 0x2C1B3C6Du;
+                h ^= h >> 12;
+                h *= 0x297A2D39u;
+                h ^= h >> 15;
+                return h;
+            }
+        }
+
+        /// <summary>0..1 for a whole-number cell.</summary>
+        public static float Hash01(int x, int y, int z, int seed) => (Hash(x, y, z, seed) & 0xFFFFFF) / 16777216f;
+
+        static float Smooth(float t) => t * t * (3f - 2f * t);
+
+        /// <summary>Smooth value noise, 0..1.</summary>
+        public static float Value(Vector3 p, int seed)
+        {
+            int x = Mathf.FloorToInt(p.x), y = Mathf.FloorToInt(p.y), z = Mathf.FloorToInt(p.z);
+            float fx = Smooth(p.x - x), fy = Smooth(p.y - y), fz = Smooth(p.z - z);
+            var x00 = Mathf.Lerp(Hash01(x, y, z, seed), Hash01(x + 1, y, z, seed), fx);
+            var x10 = Mathf.Lerp(Hash01(x, y + 1, z, seed), Hash01(x + 1, y + 1, z, seed), fx);
+            var x01 = Mathf.Lerp(Hash01(x, y, z + 1, seed), Hash01(x + 1, y, z + 1, seed), fx);
+            var x11 = Mathf.Lerp(Hash01(x, y + 1, z + 1, seed), Hash01(x + 1, y + 1, z + 1, seed), fx);
+            return Mathf.Lerp(Mathf.Lerp(x00, x10, fy), Mathf.Lerp(x01, x11, fy), fz);
+        }
+
+        /// <summary>Layered noise over a plane, 0..1: hills, wear, scatter density.</summary>
+        public static float Fbm(float x, float z, int seed, int octaves = 4, float frequency = 1f, float gain = 0.5f)
+        {
+            float sum = 0f, amplitude = 1f, total = 0f;
+            for (var o = 0; o < Mathf.Max(1, octaves); o++)
+            {
+                sum += Value(new Vector3(x * frequency, o * 17.3f, z * frequency), seed + o) * amplitude;
+                total += amplitude;
+                amplitude *= gain;
+                frequency *= 2f;
+            }
+            return sum / total;
+        }
+    }
+
+    /// <summary>
+    /// Authored shapes from code, for models that should not read as cubes and spheres. Each returns a
+    /// <see cref="MeshBuilder"/>: join parts that share a material with Append, then ToMesh once.
+    /// </summary>
+    public static class ProcMesh
+    {
+        // ─── boxes and panels ────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A box whose edges and corners are rounded off by <paramref name="bevel"/>: the edge catches a highlight,
+        /// which is most of what separates a made object from a primitive. bevelSegments 1 is a chamfer, 2–3 is round.
+        /// </summary>
+        public static MeshBuilder BevelBox(Vector3 size, float bevel, int bevelSegments = 2)
+        {
+            var half = size * 0.5f;
+            bevel = Mathf.Clamp(bevel, 0f, Mathf.Min(half.x, Mathf.Min(half.y, half.z)));
+            bevelSegments = Mathf.Max(1, bevelSegments);
+            var builder = new MeshBuilder();
+            var faces = new[]
+            {
+                (Vector3.right, Vector3.up), (Vector3.left, Vector3.up),
+                (Vector3.up, Vector3.forward), (Vector3.down, Vector3.forward),
+                (Vector3.forward, Vector3.up), (Vector3.back, Vector3.up),
+            };
+            foreach (var (n, v) in faces)
+            {
+                var u = Vector3.Cross(n, v);
+                float hn = Mathf.Abs(Vector3.Dot(half, n)), hu = Mathf.Abs(Vector3.Dot(half, u)), hv = Mathf.Abs(Vector3.Dot(half, v));
+                var linesU = BevelLines(hu, bevel, bevelSegments);
+                var linesV = BevelLines(hv, bevel, bevelSegments);
+                builder.Grid(linesU.Count - 1, linesV.Count - 1, (i, j) =>
+                {
+                    float cu = linesU[i], cv = linesV[j];
+                    // The point on the box's hard corner is pulled back to a core box, then pushed out by the bevel.
+                    float iu = Mathf.Clamp(cu, -(hu - bevel), hu - bevel), iv = Mathf.Clamp(cv, -(hv - bevel), hv - bevel);
+                    var offset = n * bevel + u * (cu - iu) + v * (cv - iv);
+                    var normal = offset.sqrMagnitude > 1e-14f ? offset.normalized : n;
+                    var position = n * (hn - bevel) + u * iu + v * iv + normal * bevel;
+                    var uv = new Vector2(hu > 0f ? (cu + hu) / (2f * hu) : 0f, hv > 0f ? (cv + hv) / (2f * hv) : 0f);
+                    return (position, normal, uv);
+                });
+            }
+            return builder;
+        }
+
+        /// <summary>Grid lines across a face: the flat middle, and the bevel zone cut at even angles.</summary>
+        static List<float> BevelLines(float half, float bevel, int segments)
+        {
+            var lines = new List<float>();
+            if (bevel <= 1e-6f)
+            {
+                lines.Add(-half);
+                lines.Add(half);
+                return lines;
+            }
+            var core = half - bevel;
+            for (var k = 0; k <= segments; k++)
+                lines.Add(-core - bevel * Mathf.Tan(Mathf.PI * 0.25f * (segments - k) / segments));
+            if (core > 1e-6f)
+            {
+                for (var k = 0; k <= segments; k++)
+                    lines.Add(core + bevel * Mathf.Tan(Mathf.PI * 0.25f * k / segments));
+            }
+            else
+            {
+                for (var k = 1; k <= segments; k++)
+                    lines.Add(bevel * Mathf.Tan(Mathf.PI * 0.25f * k / segments));
+            }
+            return lines;
+        }
+
+        /// <summary>A rounded-rectangle outline, counter-clockwise, for <see cref="Extrude"/>.</summary>
+        public static List<Vector2> RoundedRect(float width, float height, float radius, int cornerSegments = 4)
+        {
+            radius = Mathf.Clamp(radius, 0f, Mathf.Min(width, height) * 0.5f);
+            cornerSegments = Mathf.Max(1, cornerSegments);
+            var outline = new List<Vector2>();
+            var centers = new[]
+            {
+                new Vector2(width * 0.5f - radius, -height * 0.5f + radius),
+                new Vector2(width * 0.5f - radius, height * 0.5f - radius),
+                new Vector2(-width * 0.5f + radius, height * 0.5f - radius),
+                new Vector2(-width * 0.5f + radius, -height * 0.5f + radius),
+            };
+            for (var corner = 0; corner < 4; corner++)
+            {
+                var start = -90f + corner * 90f;
+                for (var k = 0; k <= cornerSegments; k++)
+                {
+                    if (radius <= 1e-6f && k > 0) break;
+                    var angle = (start + 90f * k / cornerSegments) * Mathf.Deg2Rad;
+                    outline.Add(centers[corner] + new Vector2(Mathf.Cos(angle), Mathf.Sin(angle)) * radius);
+                }
+            }
+            return outline;
+        }
+
+        /// <summary>A panel with rounded corners and a bevelled rim: screens, hatches, signs, tiles, badges.</summary>
+        public static MeshBuilder RoundedPanel(float width, float height, float radius, float depth, float bevel = 0f, int cornerSegments = 4) =>
+            Extrude(RoundedRect(width, height, radius, cornerSegments), depth, bevel);
+
+        // ─── extrusion ───────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A flat outline in XY pushed through Z, centred on Z = 0, with hard side walls and an optional chamfer on
+        /// both rims: fins, wings, panels, glyphs, brackets. The outline may be concave but must not cross itself;
+        /// either winding is accepted. Keep the bevel small next to the outline's narrowest part.
+        /// </summary>
+        public static MeshBuilder Extrude(IList<Vector2> outline, float depth, float bevel = 0f)
+        {
+            var builder = new MeshBuilder();
+            if (outline == null || outline.Count < 3) return builder;
+            var outer = new List<Vector2>(outline);
+            if (SignedArea(outer) < 0f) outer.Reverse();
+            depth = Mathf.Max(1e-5f, depth);
+            bevel = Mathf.Clamp(bevel, 0f, depth * 0.5f);
+            float z0 = -depth * 0.5f, z1 = depth * 0.5f;
+            var cap = bevel > 1e-6f ? Inset(outer, bevel) : outer;
+            var count = outer.Count;
+
+            var min = outer[0];
+            var max = outer[0];
+            foreach (var p in outer)
+            {
+                min = Vector2.Min(min, p);
+                max = Vector2.Max(max, p);
+            }
+            var span = new Vector2(Mathf.Max(1e-5f, max.x - min.x), Mathf.Max(1e-5f, max.y - min.y));
+
+            var ears = Triangulate(cap);
+            var front = builder.Vertices.Count;
+            foreach (var p in cap) builder.Add(new Vector3(p.x, p.y, z0), Vector3.back, new Vector2((p.x - min.x) / span.x, (p.y - min.y) / span.y));
+            for (var t = 0; t < ears.Count; t += 3) builder.Triangle(front + ears[t], front + ears[t + 2], front + ears[t + 1]);
+            var back = builder.Vertices.Count;
+            foreach (var p in cap) builder.Add(new Vector3(p.x, p.y, z1), Vector3.forward, new Vector2(1f - (p.x - min.x) / span.x, (p.y - min.y) / span.y));
+            for (var t = 0; t < ears.Count; t += 3) builder.Triangle(back + ears[t], back + ears[t + 1], back + ears[t + 2]);
+
+            for (var i = 0; i < count; i++)
+            {
+                var j = (i + 1) % count;
+                builder.FlatQuad(V(outer[i], z0 + bevel), V(outer[j], z0 + bevel), V(outer[j], z1 - bevel), V(outer[i], z1 - bevel));
+                if (bevel <= 1e-6f) continue;
+                builder.FlatQuad(V(cap[i], z0), V(cap[j], z0), V(outer[j], z0 + bevel), V(outer[i], z0 + bevel));
+                builder.FlatQuad(V(outer[i], z1 - bevel), V(outer[j], z1 - bevel), V(cap[j], z1), V(cap[i], z1));
+            }
+            return builder;
+        }
+
+        static Vector3 V(Vector2 p, float z) => new Vector3(p.x, p.y, z);
+
+        static float SignedArea(IList<Vector2> polygon)
+        {
+            var area = 0f;
+            for (var i = 0; i < polygon.Count; i++)
+            {
+                var a = polygon[i];
+                var b = polygon[(i + 1) % polygon.Count];
+                area += a.x * b.y - b.x * a.y;
+            }
+            return area * 0.5f;
+        }
+
+        /// <summary>A counter-clockwise outline moved inwards by <paramref name="distance"/> (mitred corners).</summary>
+        static List<Vector2> Inset(IList<Vector2> polygon, float distance)
+        {
+            var result = new List<Vector2>(polygon.Count);
+            for (var i = 0; i < polygon.Count; i++)
+            {
+                var previous = polygon[(i + polygon.Count - 1) % polygon.Count];
+                var next = polygon[(i + 1) % polygon.Count];
+                var e0 = polygon[i] - previous;
+                var e1 = next - polygon[i];
+                e0 = e0.sqrMagnitude > 1e-12f ? e0.normalized : Vector2.right;
+                e1 = e1.sqrMagnitude > 1e-12f ? e1.normalized : e0;
+                var n0 = new Vector2(-e0.y, e0.x);
+                var n1 = new Vector2(-e1.y, e1.x);
+                var miter = n0 + n1;
+                miter = miter.sqrMagnitude > 1e-8f ? miter.normalized : n0;
+                result.Add(polygon[i] + miter * (distance / Mathf.Max(0.3f, Vector2.Dot(miter, n0))));
+            }
+            return result;
+        }
+
+        /// <summary>Ear clipping: triangle indices for a counter-clockwise outline that does not cross itself.</summary>
+        public static List<int> Triangulate(IList<Vector2> polygon)
+        {
+            var triangles = new List<int>();
+            var remaining = new List<int>(polygon.Count);
+            for (var i = 0; i < polygon.Count; i++) remaining.Add(i);
+            var guard = polygon.Count * polygon.Count + 8;
+            while (remaining.Count > 3 && guard-- > 0)
+            {
+                var clipped = false;
+                for (var k = 0; k < remaining.Count; k++)
+                {
+                    int ia = remaining[(k + remaining.Count - 1) % remaining.Count], ib = remaining[k], ic = remaining[(k + 1) % remaining.Count];
+                    Vector2 a = polygon[ia], b = polygon[ib], c = polygon[ic];
+                    if (Cross(b - a, c - a) <= 1e-9f) continue; // a reflex or flat corner is not an ear
+                    var empty = true;
+                    for (var m = 0; m < remaining.Count && empty; m++)
+                    {
+                        var other = remaining[m];
+                        if (other == ia || other == ib || other == ic) continue;
+                        if (InTriangle(polygon[other], a, b, c)) empty = false;
+                    }
+                    if (!empty) continue;
+                    triangles.Add(ia);
+                    triangles.Add(ib);
+                    triangles.Add(ic);
+                    remaining.RemoveAt(k);
+                    clipped = true;
+                    break;
+                }
+                if (!clipped) remaining.RemoveAt(0); // a degenerate outline: drop a point rather than loop for ever
+            }
+            if (remaining.Count == 3)
+            {
+                triangles.Add(remaining[0]);
+                triangles.Add(remaining[1]);
+                triangles.Add(remaining[2]);
+            }
+            return triangles;
+        }
+
+        static float Cross(Vector2 a, Vector2 b) => a.x * b.y - a.y * b.x;
+
+        static bool InTriangle(Vector2 p, Vector2 a, Vector2 b, Vector2 c)
+        {
+            float d0 = Cross(b - a, p - a), d1 = Cross(c - b, p - b), d2 = Cross(a - c, p - c);
+            return d0 >= 0f && d1 >= 0f && d2 >= 0f;
+        }
+
+        // ─── revolved and swept shapes ───────────────────────────────────────────
+
+        /// <summary>
+        /// A profile turned around the Y axis: domes, nozzles, engines, turret bases, capsules, bottles, pipes.
+        /// Profile points are (radius, height), listed from the bottom up for a surface that faces outwards; start
+        /// and end at radius 0 to close the shape. smooth: false keeps a hard edge at every profile point.
+        /// </summary>
+        public static MeshBuilder Lathe(IList<Vector2> profile, int segments = 24, bool smooth = true, float arcDegrees = 360f)
+        {
+            var builder = new MeshBuilder();
+            if (profile == null || profile.Count < 2) return builder;
+            segments = Mathf.Max(3, segments);
+            var arc = arcDegrees * Mathf.Deg2Rad;
+
+            var lengths = new float[profile.Count];
+            for (var k = 1; k < profile.Count; k++) lengths[k] = lengths[k - 1] + (profile[k] - profile[k - 1]).magnitude;
+            var total = Mathf.Max(1e-5f, lengths[profile.Count - 1]);
+
+            Vector2 SegmentNormal(int s)
+            {
+                var d = profile[s + 1] - profile[s];
+                var n = new Vector2(d.y, -d.x);
+                return n.sqrMagnitude > 1e-12f ? n.normalized : Vector2.right;
+            }
+
+            (Vector3, Vector3, Vector2) Point(int i, int k, Vector2 n2)
+            {
+                var angle = arc * i / segments;
+                float cos = Mathf.Cos(angle), sin = Mathf.Sin(angle);
+                var position = new Vector3(profile[k].x * cos, profile[k].y, profile[k].x * sin);
+                var normal = new Vector3(n2.x * cos, n2.y, n2.x * sin);
+                return (position, normal.sqrMagnitude > 1e-12f ? normal.normalized : Vector3.up, new Vector2((float)i / segments, lengths[k] / total));
+            }
+
+            if (smooth)
+            {
+                var normals = new Vector2[profile.Count];
+                for (var k = 0; k < profile.Count; k++)
+                {
+                    var sum = Vector2.zero;
+                    if (k > 0) sum += SegmentNormal(k - 1);
+                    if (k < profile.Count - 1) sum += SegmentNormal(k);
+                    normals[k] = sum.sqrMagnitude > 1e-12f ? sum.normalized : Vector2.right;
+                }
+                builder.Grid(segments, profile.Count - 1, (i, j) => Point(i, j, normals[j]));
+            }
+            else
+            {
+                for (var s = 0; s < profile.Count - 1; s++)
+                {
+                    var band = s;
+                    var normal = SegmentNormal(s);
+                    builder.Grid(segments, 1, (i, j) => Point(i, band + j, normal));
+                }
+            }
+            return builder;
+        }
+
+        /// <summary>A faceted crystal or shard: pickups, ore, spikes, hazard teeth.</summary>
+        public static MeshBuilder Crystal(int sides, float radius, float height, float tip = 0.3f)
+        {
+            tip = Mathf.Clamp(tip, 0.05f, 0.49f);
+            var profile = new List<Vector2>
+            {
+                new Vector2(0f, 0f), new Vector2(radius, height * tip), new Vector2(radius * 0.85f, height * (1f - tip)), new Vector2(0f, height),
+            };
+            return Lathe(profile, Mathf.Max(3, sides), false).Faceted();
+        }
+
+        /// <summary>A control polyline turned into a smooth curve (Catmull-Rom), for <see cref="Tube"/>.</summary>
+        public static List<Vector3> SmoothPath(IList<Vector3> points, int stepsPerSegment = 6, bool closed = false)
+        {
+            var result = new List<Vector3>();
+            if (points == null || points.Count < 2) return result;
+            stepsPerSegment = Mathf.Max(1, stepsPerSegment);
+            var count = points.Count;
+            var segments = closed ? count : count - 1;
+            for (var s = 0; s < segments; s++)
+            {
+                Vector3 p0 = points[Wrap(s - 1, count, closed)], p1 = points[Wrap(s, count, closed)];
+                Vector3 p2 = points[Wrap(s + 1, count, closed)], p3 = points[Wrap(s + 2, count, closed)];
+                for (var k = 0; k < stepsPerSegment; k++)
+                {
+                    var t = (float)k / stepsPerSegment;
+                    float t2 = t * t, t3 = t2 * t;
+                    result.Add(0.5f * (2f * p1 + (p2 - p0) * t + (2f * p0 - 5f * p1 + 4f * p2 - p3) * t2 + (3f * p1 - p0 - 3f * p2 + p3) * t3));
+                }
+            }
+            if (!closed) result.Add(points[count - 1]);
+            return result;
+        }
+
+        static int Wrap(int index, int count, bool closed) =>
+            closed ? ((index % count) + count) % count : Mathf.Clamp(index, 0, count - 1);
+
+        /// <summary>
+        /// A round section swept along a path: cables, rails, pipes, conduits, antennae, curved weapons.
+        /// radiusScale(t), t from 0 to 1 along the path, tapers it. A closed path joins its end to its start.
+        /// </summary>
+        public static MeshBuilder Tube(IList<Vector3> path, float radius, int sides = 8, bool closed = false, bool caps = true, Func<float, float> radiusScale = null)
+        {
+            var builder = new MeshBuilder();
+            if (path == null || path.Count < 2) return builder;
+            sides = Mathf.Max(3, sides);
+            var count = path.Count;
+
+            var tangents = new Vector3[count];
+            for (var k = 0; k < count; k++)
+            {
+                var d = path[Wrap(k + 1, count, closed)] - path[Wrap(k - 1, count, closed)];
+                tangents[k] = d.sqrMagnitude > 1e-12f ? d.normalized : Vector3.forward;
+            }
+
+            // One frame carried along the path, so the section does not spin at bends.
+            var normals = new Vector3[count];
+            var seed = Mathf.Abs(tangents[0].y) < 0.9f ? Vector3.up : Vector3.right;
+            normals[0] = (seed - tangents[0] * Vector3.Dot(seed, tangents[0])).normalized;
+            for (var k = 1; k < count; k++)
+            {
+                var carried = normals[k - 1] - tangents[k] * Vector3.Dot(normals[k - 1], tangents[k]);
+                normals[k] = carried.sqrMagnitude > 1e-10f ? carried.normalized : normals[k - 1];
+            }
+            if (closed)
+            {
+                // Whatever twist is left where the loop meets itself is spread over its length.
+                var back = normals[count - 1] - tangents[0] * Vector3.Dot(normals[count - 1], tangents[0]);
+                var twist = back.sqrMagnitude > 1e-10f ? Vector3.SignedAngle(back, normals[0], tangents[0]) * Mathf.Deg2Rad : 0f;
+                for (var k = 1; k < count; k++)
+                {
+                    var angle = twist * k / count;
+                    normals[k] = normals[k] * Mathf.Cos(angle) + Vector3.Cross(tangents[k], normals[k]) * Mathf.Sin(angle);
+                }
+            }
+
+            var lengths = new float[count + 1];
+            for (var k = 1; k <= count; k++) lengths[k] = lengths[k - 1] + (path[k % count] - path[k - 1]).magnitude;
+            var rows = closed ? count : count - 1;
+            var total = Mathf.Max(1e-5f, lengths[rows]);
+
+            builder.Grid(sides, rows, (i, j) =>
+            {
+                var k = j % count;
+                var along = lengths[j] / total;
+                var r = radius * (radiusScale != null ? Mathf.Max(0f, radiusScale(along)) : 1f);
+                var angle = Mathf.PI * 2f * i / sides;
+                var binormal = Vector3.Cross(normals[k], tangents[k]);
+                var radial = normals[k] * Mathf.Cos(angle) + binormal * Mathf.Sin(angle);
+                return (path[k] + radial * r, radial, new Vector2((float)i / sides, along * total / Mathf.Max(1e-5f, radius * Mathf.PI * 2f)));
+            });
+
+            if (closed || !caps) return builder;
+            for (var end = 0; end < 2; end++)
+            {
+                var k = end == 0 ? 0 : count - 1;
+                var r = radius * (radiusScale != null ? Mathf.Max(0f, radiusScale(end)) : 1f);
+                if (r <= 1e-6f) continue;
+                var facing = end == 0 ? -tangents[k] : tangents[k];
+                var binormal = Vector3.Cross(normals[k], tangents[k]);
+                var center = builder.Add(path[k], facing, new Vector2(0.5f, 0.5f));
+                for (var i = 0; i <= sides; i++)
+                {
+                    var angle = Mathf.PI * 2f * i / sides;
+                    var radial = normals[k] * Mathf.Cos(angle) + binormal * Mathf.Sin(angle);
+                    builder.Add(path[k] + radial * r, facing, new Vector2(0.5f + Mathf.Cos(angle) * 0.5f, 0.5f + Mathf.Sin(angle) * 0.5f));
+                }
+                for (var i = 0; i < sides; i++)
+                {
+                    if (end == 0) builder.Triangle(center, center + 1 + i, center + 2 + i);
+                    else builder.Triangle(center, center + 2 + i, center + 1 + i);
+                }
+            }
+            return builder;
+        }
+
+        /// <summary>A torus lying in the XZ plane: pickup rings, nozzle rims, boundary hoops, halos with real form.</summary>
+        public static MeshBuilder Ring(float radius, float thickness, int segments = 32, int sides = 8)
+        {
+            segments = Mathf.Max(3, segments);
+            var path = new List<Vector3>(segments);
+            for (var i = 0; i < segments; i++)
+            {
+                var angle = Mathf.PI * 2f * i / segments;
+                path.Add(new Vector3(Mathf.Cos(angle) * radius, 0f, Mathf.Sin(angle) * radius));
+            }
+            return Tube(path, thickness, sides, true);
+        }
+
+        /// <summary>
+        /// A tapered body lofted through cross-sections along Z: hulls, fuselages, noses, blades, limbs, tapered
+        /// housings. Stations are listed by rising Z. squareness 2 is an ellipse; 3–5 is a rounded box. A station
+        /// with no width or height closes the end to a point; otherwise an open end gets a flat cap.
+        /// </summary>
+        public static MeshBuilder Hull(IList<HullStation> stations, int sides = 16, float squareness = 2.6f, bool caps = true)
+        {
+            var builder = new MeshBuilder();
+            if (stations == null || stations.Count < 2) return builder;
+            sides = Mathf.Max(4, sides);
+            var exponent = 2f / Mathf.Max(1f, squareness);
+            var rows = stations.Count;
+
+            Vector3 P(int i, int j)
+            {
+                var s = stations[j];
+                var angle = Mathf.PI * 2f * (i % sides) / sides;
+                float cos = Mathf.Cos(angle), sin = Mathf.Sin(angle);
+                var x = s.HalfWidth * Mathf.Sign(cos) * Mathf.Pow(Mathf.Abs(cos), exponent);
+                var y = s.HalfHeight * Mathf.Sign(sin) * Mathf.Pow(Mathf.Abs(sin), exponent);
+                return new Vector3(x, y + s.Y, s.Z);
+            }
+
+            builder.Grid(sides, rows - 1, (i, j) =>
+            {
+                var du = P(i + 1, j) - P(i + sides - 1, j);
+                var dv = P(i, Mathf.Min(j + 1, rows - 1)) - P(i, Mathf.Max(j - 1, 0));
+                var normal = Vector3.Cross(du, dv);
+                if (normal.sqrMagnitude < 1e-12f) normal = j == 0 ? Vector3.back : Vector3.forward;
+                return (P(i, j), normal.normalized, new Vector2((float)i / sides, (float)j / (rows - 1)));
+            }, true);
+
+            if (!caps) return builder;
+            for (var end = 0; end < 2; end++)
+            {
+                var j = end == 0 ? 0 : rows - 1;
+                var s = stations[j];
+                if (s.HalfWidth <= 1e-6f || s.HalfHeight <= 1e-6f) continue;
+                var facing = end == 0 ? Vector3.back : Vector3.forward;
+                var center = builder.Add(new Vector3(0f, s.Y, s.Z), facing, new Vector2(0.5f, 0.5f));
+                for (var i = 0; i <= sides; i++)
+                {
+                    var p = P(i, j);
+                    builder.Add(p, facing, new Vector2(0.5f + p.x / (2f * s.HalfWidth) * 0.98f, 0.5f + (p.y - s.Y) / (2f * s.HalfHeight) * 0.98f));
+                }
+                for (var i = 0; i < sides; i++)
+                {
+                    if (end == 0) builder.Triangle(center, center + 2 + i, center + 1 + i);
+                    else builder.Triangle(center, center + 1 + i, center + 2 + i);
+                }
+            }
+            return builder;
+        }
+
+        // ─── rocks and ground ────────────────────────────────────────────────────
+
+        static readonly Vector3[] IcoVertices =
+        {
+            new Vector3(-1f, 1.618034f, 0f), new Vector3(1f, 1.618034f, 0f), new Vector3(-1f, -1.618034f, 0f), new Vector3(1f, -1.618034f, 0f),
+            new Vector3(0f, -1f, 1.618034f), new Vector3(0f, 1f, 1.618034f), new Vector3(0f, -1f, -1.618034f), new Vector3(0f, 1f, -1.618034f),
+            new Vector3(1.618034f, 0f, -1f), new Vector3(1.618034f, 0f, 1f), new Vector3(-1.618034f, 0f, -1f), new Vector3(-1.618034f, 0f, 1f),
+        };
+
+        static readonly int[] IcoTriangles =
+        {
+            0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8,
+            3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1,
+        };
+
+        /// <summary>
+        /// A faceted rock, the same for the same seed: boulders, asteroids, cliffs' loose pieces, debris, rubble.
+        /// detail 0 is 20 faces, 1 is 80, 2 is 320. squash flattens or stretches it (default a little flat).
+        /// </summary>
+        public static MeshBuilder Rock(int seed, float radius = 1f, int detail = 1, float roughness = 0.3f, Vector3? squash = null)
+        {
+            var points = new List<Vector3>();
+            foreach (var v in IcoVertices) points.Add(v.normalized);
+            var triangles = new List<int>(IcoTriangles);
+            for (var level = 0; level < Mathf.Clamp(detail, 0, 4); level++)
+            {
+                var midpoints = new Dictionary<long, int>();
+                int Mid(int a, int b)
+                {
+                    var key = a < b ? ((long)a << 32) | (uint)b : ((long)b << 32) | (uint)a;
+                    if (midpoints.TryGetValue(key, out var index)) return index;
+                    points.Add(((points[a] + points[b]) * 0.5f).normalized);
+                    midpoints[key] = points.Count - 1;
+                    return points.Count - 1;
+                }
+                var next = new List<int>(triangles.Count * 4);
+                for (var t = 0; t < triangles.Count; t += 3)
+                {
+                    int a = triangles[t], b = triangles[t + 1], c = triangles[t + 2];
+                    int ab = Mid(a, b), bc = Mid(b, c), ca = Mid(c, a);
+                    next.AddRange(new[] { a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca });
+                }
+                triangles = next;
+            }
+
+            var scale = squash ?? new Vector3(1f, 0.75f, 1f);
+            for (var i = 0; i < points.Count; i++)
+            {
+                var direction = points[i];
+                var lump = ProcNoise.Value(direction * 1.7f + new Vector3(31.4f, 15.9f, 26.5f), seed) * 2f - 1f;
+                var chip = ProcNoise.Value(direction * 4.3f + new Vector3(7.1f, 3.3f, 9.7f), seed + 101) * 2f - 1f;
+                var r = radius * Mathf.Max(0.2f, 1f + roughness * (lump * 0.75f + chip * 0.25f));
+                points[i] = Vector3.Scale(direction * r, scale);
+            }
+
+            var builder = new MeshBuilder();
+            for (var t = 0; t < triangles.Count; t += 3)
+            {
+                Vector3 a = points[triangles[t]], b = points[triangles[t + 1]], c = points[triangles[t + 2]];
+                // The table above is wound for a right-handed engine; face each triangle away from the middle.
+                if (Vector3.Dot(Vector3.Cross(b - a, c - a), a + b + c) < 0f) builder.FlatTriangle(a, c, b);
+                else builder.FlatTriangle(a, b, c);
+            }
+            return builder;
+        }
+
+        /// <summary>
+        /// A ground patch centred on the origin, height from <paramref name="height"/>(x, z): low-poly terrain,
+        /// dunes, arena floors with relief. faceted gives the hard low-poly look; false keeps it smooth.
+        /// </summary>
+        public static MeshBuilder TerrainPatch(int cellsX, int cellsZ, Vector2 size, Func<float, float, float> height, bool faceted = true)
+        {
+            cellsX = Mathf.Max(1, cellsX);
+            cellsZ = Mathf.Max(1, cellsZ);
+            var builder = new MeshBuilder();
+            float stepX = size.x / cellsX, stepZ = size.y / cellsZ;
+            builder.Grid(cellsX, cellsZ, (i, j) =>
+            {
+                float x = -size.x * 0.5f + i * stepX, z = -size.y * 0.5f + j * stepZ;
+                var h = height != null ? height(x, z) : 0f;
+                var slopeX = height != null ? (height(x + stepX, z) - height(x - stepX, z)) / (2f * stepX) : 0f;
+                var slopeZ = height != null ? (height(x, z + stepZ) - height(x, z - stepZ)) / (2f * stepZ) : 0f;
+                return (new Vector3(x, h, z), new Vector3(-slopeX, 1f, -slopeZ).normalized, new Vector2((float)i / cellsX, (float)j / cellsZ));
+            });
+            return faceted ? builder.Faceted() : builder;
+        }
+
+        // ─── flat pieces ─────────────────────────────────────────────────────────
+
+        /// <summary>A flat disc facing up (+Y): contact shadows, landing pads, ground decals, telegraph zones.</summary>
+        public static MeshBuilder Disc(float radius, int segments = 24)
+        {
+            segments = Mathf.Max(3, segments);
+            var builder = new MeshBuilder();
+            var center = builder.Add(Vector3.zero, Vector3.up, new Vector2(0.5f, 0.5f));
+            for (var i = 0; i <= segments; i++)
+            {
+                var angle = Mathf.PI * 2f * i / segments;
+                builder.Add(new Vector3(Mathf.Cos(angle) * radius, 0f, Mathf.Sin(angle) * radius), Vector3.up,
+                    new Vector2(0.5f + Mathf.Cos(angle) * 0.5f, 0.5f + Mathf.Sin(angle) * 0.5f));
+            }
+            for (var i = 0; i < segments; i++) builder.Triangle(center, center + 2 + i, center + 1 + i);
+            return builder;
+        }
+
+        /// <summary>A flat card facing -Z, like Unity's Quad: decals, light cards, grass and crowd cards.</summary>
+        public static MeshBuilder Card(float width, float height)
+        {
+            var builder = new MeshBuilder();
+            float x = width * 0.5f, y = height * 0.5f;
+            var a = builder.Add(new Vector3(-x, -y, 0f), Vector3.back, new Vector2(0f, 0f));
+            builder.Add(new Vector3(-x, y, 0f), Vector3.back, new Vector2(0f, 1f));
+            builder.Add(new Vector3(x, y, 0f), Vector3.back, new Vector2(1f, 1f));
+            builder.Add(new Vector3(x, -y, 0f), Vector3.back, new Vector2(1f, 0f));
+            builder.Quad(a, a + 1, a + 2, a + 3);
+            return builder;
+        }
+    }
+}

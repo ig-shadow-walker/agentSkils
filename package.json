@@ -1,0 +1,12 @@
+{
+  "name": "zetta-agent-skills",
+  "private": true,
+  "description": "Skills for the Zetta agents: playbooks the agent installs into a project and follows.",
+  "type": "module",
+  "scripts": {
+    "check": "node scripts/check.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

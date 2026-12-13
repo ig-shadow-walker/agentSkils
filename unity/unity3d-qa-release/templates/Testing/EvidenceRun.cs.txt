@@ -1,0 +1,327 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using UnityEngine;
+
+namespace Game.Testing
+{
+    [Serializable]
+    public class EvidenceCapture
+    {
+        [Tooltip("desktop or mobile: which render budget applies, and the picture's shape when 'shape' is empty.")]
+        public string mode = "desktop";
+
+        [Tooltip("A state of the game's IQaHooks, or empty for the view as it is (which proves no particular state).")]
+        public string state = "";
+
+        [Tooltip("The picture's screen shape, as 16x9 or 9x16. Empty: the Game view's own for desktop, 9x16 for mobile.")]
+        public string shape = "";
+
+        [Tooltip("The fingerprint of an accepted earlier run (the 'signature' this test logs). Empty: no comparison.")]
+        public string baseline = "";
+
+        [Tooltip("What the picture has to show, for whoever looks at it.")]
+        public string expect = "";
+    }
+
+    [Serializable]
+    public class EvidenceManifest
+    {
+        public int version;
+        public string runId;
+        public int seed = 12345;
+        public List<EvidenceCapture> captures = new List<EvidenceCapture>();
+        public List<string> artifacts = new List<string>();
+    }
+
+    /// <summary>
+    /// One verification pass, declared before it is run: every state × screen shape in the manifest is entered through
+    /// the game's IQaHooks, measured, pictured by name and logged PASS or FAIL under the manifest's run id — so a state
+    /// that was never reached shows up as a failure instead of going missing.
+    ///
+    /// play_test returns four pictures a run, so a manifest with more is covered in sets: set firstItem to 0, 4, 8…
+    /// and run again. Run play_test with captures: 0. It proves coverage and a non-blank, error-free frame, not that
+    /// the game looks good or plays well: look at the pictures.
+    /// </summary>
+    public class EvidenceRun : TestRun
+    {
+        [Tooltip("The manifest, from the project folder.")]
+        public string manifestPath = "Assets/QA/evidence-manifest.json";
+
+        [Tooltip("Index of the first declared capture this run covers.")]
+        public int firstItem;
+
+        [Tooltip("Captures a run covers. play_test returns at most four pictures.")]
+        [Range(1, 4)] public int picturesPerRun = 4;
+
+        [Tooltip("Real seconds a state may take to set up.")]
+        public float prepareTimeout = 10f;
+
+        [Tooltip("Also save a full-size screenshot of the Game view for the user, outside Assets.")]
+        public bool saveScreenshots = true;
+
+        [Tooltip("Folder for those screenshots, from the project folder. The run id is added.")]
+        public string screenshotFolder = "QAEvidence";
+
+        [Tooltip("Fingerprint cells (of 16) that may differ from a capture's baseline.")]
+        [Range(0, 16)] public int baselineCellsAllowed = 3;
+
+        [Tooltip("How far a cell's colour may move (of 255) before it counts as changed.")]
+        [Range(1, 128)] public int baselineTolerance = 24;
+
+        /// <summary>The smallest file that is evidence rather than an empty or cut-off write, by extension.</summary>
+        static readonly Dictionary<string, int> Floors = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+        {
+            { ".png", 1024 }, { ".jpg", 1024 }, { ".jpeg", 1024 }, { ".tga", 1024 }, { ".psd", 1024 }, { ".exr", 1024 },
+            { ".fbx", 1024 }, { ".glb", 1024 }, { ".gltf", 512 }, { ".obj", 512 }, { ".prefab", 64 }, { ".unity", 256 },
+            { ".mat", 64 }, { ".anim", 64 }, { ".controller", 64 }, { ".asset", 32 },
+            { ".wav", 512 }, { ".mp3", 512 }, { ".ogg", 512 }, { ".mp4", 1024 }, { ".webm", 1024 }, { ".json", 2 },
+        };
+
+        static string ProjectRoot => Directory.GetParent(Application.dataPath).FullName;
+
+        protected override IEnumerator Run()
+        {
+            var manifest = Load();
+            if (manifest == null) yield break;
+
+            var count = manifest.captures.Count;
+            var first = Mathf.Clamp(firstItem, 0, count - 1);
+            var last = Mathf.Min(count, first + picturesPerRun) - 1;
+            Info($"evidence run {manifest.runId}: captures {first + 1}–{last + 1} of {count}, seed {manifest.seed}");
+
+            var hooks = QaLocator.Find<IQaHooks>();
+            counters = new RenderCounters();
+            for (var i = first; i <= last; i++)
+                yield return CaptureItem(manifest, manifest.captures[i], hooks);
+            counters.Dispose();
+            counters = null;
+
+            if (first == 0) CheckArtifacts(manifest);
+
+            if (last + 1 < count)
+                Info($"evidence run {manifest.runId}: {count - last - 1} declared capture(s) not covered yet — set firstItem to {last + 1} and run again");
+            else
+                Info($"evidence run {manifest.runId}: this was the last set (the pass is complete once every set from firstItem 0 has passed)");
+        }
+
+        RenderCounters counters;
+        QaErrors errors;
+
+        void OnDisable()
+        {
+            // A run that is cut short never reaches the end of its routine.
+            counters?.Dispose();
+            errors?.Dispose();
+            counters = null;
+            errors = null;
+        }
+
+        // ─── the manifest ────────────────────────────────────────────────────────
+
+        EvidenceManifest Load()
+        {
+            var path = Path.Combine(ProjectRoot, manifestPath);
+            if (!File.Exists(path))
+            {
+                Fail("evidence manifest", $"no file at {manifestPath}; declare the captures first");
+                return null;
+            }
+            EvidenceManifest manifest;
+            try
+            {
+                manifest = JsonUtility.FromJson<EvidenceManifest>(File.ReadAllText(path));
+            }
+            catch (Exception e)
+            {
+                Fail("evidence manifest", $"{manifestPath} is not valid JSON ({e.Message})");
+                return null;
+            }
+
+            var problems = new List<string>();
+            if (manifest == null) problems.Add("empty file");
+            else
+            {
+                if (manifest.version != 1) problems.Add("version must be 1");
+                if (string.IsNullOrWhiteSpace(manifest.runId)) problems.Add("runId is required");
+                if (manifest.captures == null || manifest.captures.Count == 0) problems.Add("captures must not be empty");
+                else
+                {
+                    var seen = new HashSet<string>();
+                    for (var i = 0; i < manifest.captures.Count; i++)
+                    {
+                        var capture = manifest.captures[i];
+                        if (capture.mode != "desktop" && capture.mode != "mobile")
+                            problems.Add($"capture {i}: mode must be desktop or mobile");
+                        if (!seen.Add($"{capture.mode}/{capture.state}/{capture.shape}"))
+                            problems.Add($"capture {i}: {Name(capture)} is declared twice");
+                    }
+                }
+            }
+            if (problems.Count > 0)
+            {
+                Fail("evidence manifest", string.Join("; ", problems));
+                return null;
+            }
+            if (manifest.artifacts == null) manifest.artifacts = new List<string>();
+            Pass($"evidence manifest {manifest.runId}: {manifest.captures.Count} capture(s) declared");
+            return manifest;
+        }
+
+        static string Name(EvidenceCapture capture) =>
+            $"{capture.mode}/{(string.IsNullOrEmpty(capture.state) ? "current view" : capture.state)}" +
+            (string.IsNullOrEmpty(capture.shape) ? "" : $" {capture.shape}");
+
+        static string Shape(EvidenceCapture capture) =>
+            !string.IsNullOrEmpty(capture.shape) ? capture.shape : capture.mode == "mobile" ? "9x16" : null;
+
+        // ─── one declared capture ────────────────────────────────────────────────
+
+        IEnumerator CaptureItem(EvidenceManifest manifest, EvidenceCapture capture, IQaHooks hooks)
+        {
+            var name = $"evidence {manifest.runId} {Name(capture)}";
+            var problems = new List<string>();
+
+            errors = new QaErrors();
+            {
+                // Order matters: running, seeded, in the state, then held steady.
+                Time.timeScale = 1f;
+                if (hooks != null)
+                {
+                    hooks.SetReducedMotion(false);
+                    hooks.HideDebugUi(false);
+                }
+                if (!string.IsNullOrEmpty(capture.state))
+                {
+                    var result = new StateResult();
+                    yield return QaRig.Apply(hooks, capture.state, manifest.seed, prepareTimeout, result);
+                    if (!result.Ok) problems.Add(result.Problem);
+                }
+                else
+                    Info($"{name}: no state asked for — this pictures whatever is on screen and proves no particular state");
+
+                if (hooks != null)
+                {
+                    hooks.SetReducedMotion(true);
+                    hooks.HideDebugUi(true);
+                }
+
+                // A few frames in the state: the counters are per frame, and the first frame of a state is not typical.
+                counters.ResetFrames();
+                for (var frame = 0; frame < 6; frame++)
+                {
+                    yield return null;
+                    counters.Tick(Time.unscaledDeltaTime);
+                }
+
+                var camera = Camera.main;
+                if (camera == null) problems.Add("no camera tagged MainCamera");
+                else
+                {
+                    var frameMetrics = QaMetrics.MeasureFrame(camera);
+                    Info($"{name}: {frameMetrics}");
+                    Info($"{name}: signature={frameMetrics.signature}");
+                    if (!frameMetrics.ok) problems.Add($"the frame is blank ({frameMetrics.reason})");
+                    if (!string.IsNullOrEmpty(capture.baseline))
+                    {
+                        var changed = QaMetrics.ChangedCells(capture.baseline, frameMetrics.signature, baselineTolerance);
+                        if (changed < 0) problems.Add("the baseline is not a 96-digit signature");
+                        else
+                        {
+                            Info($"{name}: {changed} of 16 cells differ from the baseline");
+                            if (changed > baselineCellsAllowed)
+                                problems.Add($"{changed} of 16 cells differ from the baseline (allowed {baselineCellsAllowed})");
+                        }
+                    }
+                }
+
+                var meshes = QaMetrics.DistinctMeshes();
+                var textures = QaMetrics.DistinctTextures();
+                Info($"{name}: {counters.Summary(meshes, textures)} frameMs={Num(counters.MeanFrameMs)}");
+                Info($"{name}: {QaMetrics.PhysicsSummary()}");
+                var over = counters.Over(RenderBudget.For(capture.mode), meshes, textures);
+                if (over.Count > 0)
+                    Info($"{name}: over the {capture.mode} budget — {string.Join(", ", over)} (decide and write down the trade-off)");
+
+                if (saveScreenshots)
+                {
+                    var file = Screenshot(manifest.runId, capture);
+                    if (file != null)
+                    {
+                        yield return Frames(3);
+                        Info(File.Exists(file)
+                            ? $"{name}: saved {file}"
+                            : $"{name}: no screenshot file was written (the Game view tab has to be visible for that)");
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(capture.expect)) Info($"{name}: the picture must show — {capture.expect}");
+                yield return Capture($"{manifest.runId} {Name(capture)}", Shape(capture));
+
+                if (errors.Count > 0) problems.Add($"{errors.Count} error(s) logged in this state, first: {errors.First}");
+            }
+            errors.Dispose();
+            errors = null;
+
+            if (hooks != null)
+            {
+                hooks.SetReducedMotion(false);
+                hooks.HideDebugUi(false);
+            }
+            Check(problems.Count == 0, name, string.Join("; ", problems));
+        }
+
+        /// <summary>Asks Unity for a full-size screenshot of the Game view. Returns the file it will be, or null.</summary>
+        string Screenshot(string runId, EvidenceCapture capture)
+        {
+            try
+            {
+                var folder = Path.Combine(ProjectRoot, screenshotFolder, Safe(runId));
+                Directory.CreateDirectory(folder);
+                var file = Path.Combine(folder, Safe($"{capture.mode}-{(string.IsNullOrEmpty(capture.state) ? "current" : capture.state)}") + ".png");
+                if (File.Exists(file)) File.Delete(file);
+                ScreenCapture.CaptureScreenshot(file);
+                return file;
+            }
+            catch (Exception e)
+            {
+                Info($"screenshots are off for this run: {e.Message}");
+                saveScreenshots = false;
+                return null;
+            }
+        }
+
+        static string Safe(string text)
+        {
+            var chars = (text ?? "").ToCharArray();
+            for (var i = 0; i < chars.Length; i++)
+                if (!char.IsLetterOrDigit(chars[i]) && chars[i] != '-' && chars[i] != '_')
+                    chars[i] = '-';
+            return chars.Length == 0 ? "run" : new string(chars);
+        }
+
+        // ─── declared files ──────────────────────────────────────────────────────
+
+        void CheckArtifacts(EvidenceManifest manifest)
+        {
+            foreach (var declared in manifest.artifacts)
+            {
+                if (string.IsNullOrWhiteSpace(declared))
+                {
+                    Fail("artifact", "an empty path is declared");
+                    continue;
+                }
+                var path = Path.IsPathRooted(declared) ? declared : Path.Combine(ProjectRoot, declared);
+                if (!File.Exists(path))
+                {
+                    Fail($"artifact {declared}", "the file does not exist");
+                    continue;
+                }
+                var size = new FileInfo(path).Length;
+                var floor = Floors.TryGetValue(Path.GetExtension(path), out var bytes) ? bytes : 1;
+                Check(size >= floor, $"artifact {declared}", $"{size} bytes is a stub (expected at least {floor})");
+            }
+        }
+    }
+}

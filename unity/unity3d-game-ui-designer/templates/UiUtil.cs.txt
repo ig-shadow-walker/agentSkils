@@ -1,0 +1,111 @@
+using System.Collections.Generic;
+using System.Text;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+using UnityEngine.UI;
+
+namespace Game.UI
+{
+    /// <summary>Small helpers the interface scripts and the layout test share.</summary>
+    public static class UiUtil
+    {
+        static readonly Vector3[] Corners = new Vector3[4];
+
+        /// <summary>
+        /// Every component of a type in the loaded scenes and among the DontDestroyOnLoad objects. Walks the scenes
+        /// rather than calling Object.FindObjectsOfType / FindObjectsByType, whose signatures Unity keeps changing
+        /// (each is obsolete on some version between 2022.3 and Unity 6). Not for every frame.
+        /// </summary>
+        public static List<T> All<T>(bool includeInactive = false) where T : Component
+        {
+            var found = new List<T>();
+            for (var i = 0; i < SceneManager.sceneCount; i++) Collect(SceneManager.GetSceneAt(i), includeInactive, found);
+            if (Application.isPlaying)
+            {
+                // The DontDestroyOnLoad scene is not in SceneManager's list; an object moved into it knows it.
+                var probe = new GameObject("UiUtil probe");
+                Object.DontDestroyOnLoad(probe);
+                var kept = probe.scene;
+                Object.DestroyImmediate(probe);
+                Collect(kept, includeInactive, found);
+            }
+            return found;
+        }
+
+        static void Collect<T>(Scene scene, bool includeInactive, List<T> found) where T : Component
+        {
+            if (!scene.IsValid() || !scene.isLoaded) return;
+            foreach (var root in scene.GetRootGameObjects())
+                found.AddRange(root.GetComponentsInChildren<T>(includeInactive));
+        }
+
+        /// <summary>The camera a canvas is drawn through; null for a Screen Space - Overlay canvas.</summary>
+        public static Camera CameraOf(Canvas canvas)
+        {
+            if (canvas == null) return null;
+            var root = canvas.rootCanvas;
+            if (root.renderMode == RenderMode.ScreenSpaceOverlay) return null;
+            return root.worldCamera != null ? root.worldCamera : Camera.main;
+        }
+
+        /// <summary>
+        /// Set while a canvas is laid out at a shape the screen does not have: rectangles are then measured in this
+        /// object's own units instead of screen pixels. Null again as soon as that is over.
+        /// </summary>
+        public static RectTransform MeasureIn;
+
+        /// <summary>The rectangle a RectTransform covers on screen, in pixels from the bottom left.</summary>
+        public static Rect ScreenRect(RectTransform rect)
+        {
+            rect.GetWorldCorners(Corners);
+            var camera = MeasureIn != null ? null : CameraOf(rect.GetComponentInParent<Canvas>());
+            var min = new Vector2(float.MaxValue, float.MaxValue);
+            var max = new Vector2(float.MinValue, float.MinValue);
+            for (var i = 0; i < 4; i++)
+            {
+                var point = MeasureIn != null
+                    ? (Vector2)MeasureIn.InverseTransformPoint(Corners[i])
+                    : RectTransformUtility.WorldToScreenPoint(camera, Corners[i]);
+                min = Vector2.Min(min, point);
+                max = Vector2.Max(max, point);
+            }
+            return Rect.MinMaxRect(min.x, min.y, max.x, max.y);
+        }
+
+        /// <summary>Drawn and not faded out by its own colour or a CanvasGroup above it.</summary>
+        public static bool Visible(Graphic graphic)
+        {
+            return graphic != null && graphic.isActiveAndEnabled && graphic.color.a > 0.01f &&
+                   graphic.canvasRenderer.GetInheritedAlpha() > 0.01f;
+        }
+
+        /// <summary>The gap between two rectangles; 0 when they touch or overlap.</summary>
+        public static float Separation(Rect a, Rect b)
+        {
+            var dx = Mathf.Max(0f, Mathf.Max(a.xMin - b.xMax, b.xMin - a.xMax));
+            var dy = Mathf.Max(0f, Mathf.Max(a.yMin - b.yMax, b.yMin - a.yMax));
+            return Mathf.Sqrt(dx * dx + dy * dy);
+        }
+
+        /// <summary>True when the rectangles share more than a hair's width of area.</summary>
+        public static bool Overlap(Rect a, Rect b, float tolerance = 1f)
+        {
+            return a.xMin < b.xMax - tolerance && b.xMin < a.xMax - tolerance &&
+                   a.yMin < b.yMax - tolerance && b.yMin < a.yMax - tolerance;
+        }
+
+        /// <summary>"Game UI/Safe Area/HUD/Top Left/Score".</summary>
+        public static string Path(Transform transform)
+        {
+            if (transform == null) return "(none)";
+            var sb = new StringBuilder(transform.name);
+            for (var parent = transform.parent; parent != null; parent = parent.parent)
+                sb.Insert(0, parent.name + "/");
+            return sb.ToString();
+        }
+
+        // Play tests run with domain reload off: a static outlives a play session unless it is cleared here.
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics() => MeasureIn = null;
+    }
+}

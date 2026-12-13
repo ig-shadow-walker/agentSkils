@@ -1,0 +1,321 @@
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
+using UnityEngine.SceneManagement;
+
+namespace Game.Rendering.EditorTools
+{
+    /// <summary>
+    /// The Universal Render Pipeline half of the look: the post-processing Volume, the quality tier of the pipeline
+    /// asset, ambient occlusion, and a report. Write this file only into a project that uses URP (it does not
+    /// compile without the package). Every item logs what it changed on lines that start with "[GameLook]".
+    /// </summary>
+    public static class UrpLookSetup
+    {
+        const string Menu = "Tools/Game/Graphics/URP/";
+        const string Tag = "[GameLook]";
+        const string ProfilePath = LookSetup.Folder + "/PostProfile.asset";
+
+        // ─── art direction: change these, then run Create Post Volume again ──────
+        const float BloomThreshold = 1.05f;   // above 1: only HDR emissive and specular highlights bloom
+        const float BloomIntensity = 0.38f;   // keep within 0.25–0.5
+        const float BloomScatter = 0.55f;     // keep within 0.5–0.65; wider reads as haze
+        const float VignetteIntensity = 0.3f; // keep within 0.25–0.35
+        const float VignetteSmoothness = 0.45f;
+        const float Contrast = 8f;
+        const float Saturation = 6f;
+
+        static UniversalRenderPipelineAsset Pipeline(string what)
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                Debug.LogWarning($"{Tag} {what}: exit Play mode first.");
+                return null;
+            }
+            var asset = GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
+            if (asset == null)
+                Debug.LogError($"{Tag} {what}: the active quality level does not use a URP asset " +
+                               $"({(GraphicsSettings.currentRenderPipeline != null ? GraphicsSettings.currentRenderPipeline.GetType().Name : "Built-in pipeline")}).");
+            return asset;
+        }
+
+        // ─── post-processing ─────────────────────────────────────────────────────
+
+        /// <summary>
+        /// One global Volume with the whole post stack: ACES tone mapping, a restrained HDR bloom, a light grade and
+        /// a soft vignette. Running it again updates the same profile instead of adding a second Volume.
+        /// </summary>
+        [MenuItem(Menu + "Create Post Volume")]
+        public static void CreatePostVolume()
+        {
+            var asset = Pipeline("Create Post Volume");
+            if (asset == null) return;
+            LookSetup.EnsureFolder(LookSetup.Folder);
+            var profile = AssetDatabase.LoadAssetAtPath<VolumeProfile>(ProfilePath);
+            if (profile == null)
+            {
+                profile = ScriptableObject.CreateInstance<VolumeProfile>();
+                AssetDatabase.CreateAsset(profile, ProfilePath);
+            }
+
+            var tonemapping = Component<Tonemapping>(profile);
+            tonemapping.mode.Override(TonemappingMode.ACES);
+            var bloom = Component<Bloom>(profile);
+            bloom.threshold.Override(BloomThreshold);
+            bloom.intensity.Override(BloomIntensity);
+            bloom.scatter.Override(BloomScatter);
+            bloom.highQualityFiltering.Override(false);
+            var grade = Component<ColorAdjustments>(profile);
+            grade.postExposure.Override(0f);
+            grade.contrast.Override(Contrast);
+            grade.saturation.Override(Saturation);
+            var vignette = Component<Vignette>(profile);
+            vignette.intensity.Override(VignetteIntensity);
+            vignette.smoothness.Override(VignetteSmoothness);
+            vignette.color.Override(Color.black);
+            EditorUtility.SetDirty(profile);
+            AssetDatabase.SaveAssets();
+
+            var go = GameObject.Find("Post Volume");
+            if (go == null)
+            {
+                go = new GameObject("Post Volume");
+                Undo.RegisterCreatedObjectUndo(go, "Create Post Volume");
+            }
+            if (!go.TryGetComponent<Volume>(out var volume)) volume = go.AddComponent<Volume>();
+            volume.isGlobal = true;
+            volume.priority = 0f;
+            volume.weight = 1f;
+            volume.sharedProfile = profile;
+            EditorUtility.SetDirty(volume);
+
+            if (!asset.supportsHDR)
+            {
+                Undo.RecordObject(asset, "Create Post Volume");
+                asset.supportsHDR = true;
+                EditorUtility.SetDirty(asset);
+            }
+            var camera = Camera.main;
+            if (camera != null)
+            {
+                var data = camera.GetUniversalAdditionalCameraData();
+                Undo.RecordObject(data, "Create Post Volume");
+                data.renderPostProcessing = true;
+                EditorUtility.SetDirty(data);
+                Undo.RecordObject(camera, "Create Post Volume");
+                camera.allowHDR = true;
+            }
+            EditorSceneManager.MarkSceneDirty(SceneManager.GetActiveScene());
+            Debug.Log($"{Tag} Post Volume ready: profile {ProfilePath} with ACES tone mapping, bloom (threshold {BloomThreshold}, intensity {BloomIntensity}, " +
+                      $"scatter {BloomScatter}), colour adjustments and vignette ({VignetteIntensity}). HDR is on in {asset.name}. " +
+                      (camera != null ? $"Post-processing is on for {camera.name}." : "No camera is tagged MainCamera: turn Post Processing on for the game's camera.") +
+                      " Bloom counts as 1 heavy post pass (budget: 2 on desktop, 0–1 on mobile).");
+        }
+
+        static T Component<T>(VolumeProfile profile) where T : VolumeComponent
+        {
+            if (profile.TryGet<T>(out var component)) { component.active = true; return component; }
+            component = profile.Add<T>(true);
+            component.name = typeof(T).Name;
+            component.hideFlags = HideFlags.HideInInspector | HideFlags.HideInHierarchy;
+            AssetDatabase.AddObjectToAsset(component, profile);
+            return component;
+        }
+
+        // ─── quality tiers ───────────────────────────────────────────────────────
+
+        /// <summary>The pipeline asset of the active quality level, set to the desktop render budget.</summary>
+        [MenuItem(Menu + "Apply Desktop Tier")]
+        public static void ApplyDesktopTier() =>
+            ApplyTier("desktop", shadowMap: 2048, cascades: 4, shadowDistance: 80f, msaa: 4, renderScale: 1f, extraLights: 4, softShadows: true);
+
+        /// <summary>The pipeline asset of the active quality level, set to the mobile render budget.</summary>
+        [MenuItem(Menu + "Apply Mobile Tier")]
+        public static void ApplyMobileTier() =>
+            ApplyTier("mobile", shadowMap: 1024, cascades: 1, shadowDistance: 35f, msaa: 2, renderScale: 0.8f, extraLights: 2, softShadows: false);
+
+        static void ApplyTier(string tier, int shadowMap, int cascades, float shadowDistance, int msaa, float renderScale, int extraLights, bool softShadows)
+        {
+            var asset = Pipeline($"Apply {tier} tier");
+            if (asset == null) return;
+            Undo.RecordObject(asset, "Apply render tier");
+            asset.supportsHDR = true;
+            asset.msaaSampleCount = msaa;
+            asset.renderScale = renderScale;
+            asset.shadowDistance = shadowDistance;
+            asset.shadowCascadeCount = cascades;
+            asset.maxAdditionalLightsCount = extraLights;
+            asset.useSRPBatcher = true;
+            var serialized = new SerializedObject(asset);
+            SetInt(serialized, "m_MainLightShadowmapResolution", shadowMap);
+            SetInt(serialized, "m_AdditionalLightsShadowmapResolution", shadowMap / 2);
+            var soft = serialized.FindProperty("m_SoftShadowsSupported");
+            if (soft != null) soft.boolValue = softShadows;
+            serialized.ApplyModifiedProperties();
+            EditorUtility.SetDirty(asset);
+            AssetDatabase.SaveAssets();
+            Debug.Log($"{Tag} {asset.name} set to the {tier} tier: shadow map {shadowMap}, {cascades} cascade(s), shadow distance {shadowDistance}, MSAA {msaa}x, " +
+                      $"render scale {renderScale}, {extraLights} extra lights per object, soft shadows {(softShadows ? "on" : "off")}, HDR on, SRP Batcher on. " +
+                      $"This asset serves quality level \"{QualitySettings.names[QualitySettings.GetQualityLevel()]}\"; other levels may use another asset. " +
+                      "Pull the shadow distance in to the play space: a shorter distance is sharper shadows for free.");
+        }
+
+        static void SetInt(SerializedObject serialized, string property, int value)
+        {
+            var found = serialized.FindProperty(property);
+            if (found != null) found.intValue = value;
+        }
+
+        // ─── renderer features ───────────────────────────────────────────────────
+
+        /// <summary>
+        /// Screen Space Ambient Occlusion on the default renderer, tuned low: it grounds props and darkens creases.
+        /// One of the two heavy passes a desktop scene may spend; leave it out of a mobile build.
+        /// </summary>
+        [MenuItem(Menu + "Add Ambient Occlusion")]
+        public static void AddAmbientOcclusion()
+        {
+            var asset = Pipeline("Add Ambient Occlusion");
+            if (asset == null) return;
+            var data = DefaultRendererData(asset) as UniversalRendererData;
+            if (data == null)
+            {
+                Debug.LogError($"{Tag} Add Ambient Occlusion: the default renderer of {asset.name} is not a Universal Renderer.");
+                return;
+            }
+            ScriptableRendererFeature feature = null;
+            foreach (var existing in data.rendererFeatures)
+                if (existing != null && existing.GetType().Name == "ScreenSpaceAmbientOcclusion") feature = existing;
+            var added = feature == null;
+            if (added)
+            {
+                // The class is public only in newer URP versions, so it is found by name.
+                var type = typeof(UniversalRenderPipelineAsset).Assembly.GetType("UnityEngine.Rendering.Universal.ScreenSpaceAmbientOcclusion");
+                feature = type != null ? ScriptableObject.CreateInstance(type) as ScriptableRendererFeature : null;
+                if (feature == null)
+                {
+                    Debug.LogError($"{Tag} This URP version has no Screen Space Ambient Occlusion feature to add.");
+                    return;
+                }
+                feature.name = "ScreenSpaceAmbientOcclusion";
+                AssetDatabase.AddObjectToAsset(feature, data);
+                AssetDatabase.TryGetGUIDAndLocalFileIdentifier(feature, out _, out long localId);
+                var serializedData = new SerializedObject(data);
+                var features = serializedData.FindProperty("m_RendererFeatures");
+                var map = serializedData.FindProperty("m_RendererFeatureMap");
+                if (features == null || map == null)
+                {
+                    Object.DestroyImmediate(feature, true);
+                    Debug.LogError($"{Tag} This URP version stores renderer features differently: add Screen Space Ambient Occlusion on {data.name} in the Inspector.");
+                    return;
+                }
+                features.arraySize++;
+                features.GetArrayElementAtIndex(features.arraySize - 1).objectReferenceValue = feature;
+                map.arraySize++;
+                map.GetArrayElementAtIndex(map.arraySize - 1).longValue = localId;
+                serializedData.ApplyModifiedProperties();
+            }
+            feature.SetActive(true);
+            var serialized = new SerializedObject(feature);
+            var settings = serialized.FindProperty("m_Settings");
+            if (settings != null)
+            {
+                SetRelative(settings, "Intensity", 1.5f);
+                SetRelative(settings, "Radius", 0.3f);
+                SetRelative(settings, "DirectLightingStrength", 0.25f);
+                var downsample = settings.FindPropertyRelative("Downsample");
+                if (downsample != null) downsample.boolValue = true;
+                serialized.ApplyModifiedProperties();
+            }
+            EditorUtility.SetDirty(feature);
+            data.SetDirty();
+            AssetDatabase.SaveAssets();
+            Debug.Log($"{Tag} Screen Space Ambient Occlusion {(added ? "added to" : "updated on")} {data.name}: intensity 1.5, radius 0.3, half resolution. " +
+                      "It counts as 1 heavy post pass (budget: 2 on desktop, 0–1 on mobile).");
+        }
+
+        static void SetRelative(SerializedProperty parent, string name, float value)
+        {
+            var found = parent.FindPropertyRelative(name);
+            if (found != null) found.floatValue = value;
+        }
+
+        /// <summary>The camera opaque texture, which the Game/Refractive Glass shader samples. Costs one screen copy.</summary>
+        [MenuItem(Menu + "Enable Opaque Texture")]
+        public static void EnableOpaqueTexture()
+        {
+            var asset = Pipeline("Enable Opaque Texture");
+            if (asset == null) return;
+            Undo.RecordObject(asset, "Enable Opaque Texture");
+            asset.supportsCameraOpaqueTexture = true;
+            EditorUtility.SetDirty(asset);
+            AssetDatabase.SaveAssets();
+            Debug.Log($"{Tag} Opaque Texture is on in {asset.name}: refractive glass can now sample the scene behind it. It costs one screen copy per frame.");
+        }
+
+        static ScriptableRendererData DefaultRendererData(UniversalRenderPipelineAsset asset)
+        {
+            var serialized = new SerializedObject(asset);
+            var list = serialized.FindProperty("m_RendererDataList");
+            var index = serialized.FindProperty("m_DefaultRendererIndex");
+            if (list == null || !list.isArray || list.arraySize == 0) return null;
+            var at = index != null ? Mathf.Clamp(index.intValue, 0, list.arraySize - 1) : 0;
+            return list.GetArrayElementAtIndex(at).objectReferenceValue as ScriptableRendererData;
+        }
+
+        // ─── report ──────────────────────────────────────────────────────────────
+
+        /// <summary>The pipeline asset, its renderer features and the scene's Volumes in one log entry.</summary>
+        [MenuItem(Menu + "Report")]
+        public static void Report()
+        {
+            var asset = GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
+            if (asset == null)
+            {
+                Debug.Log($"{Tag} URP report: the active quality level does not use a URP asset.");
+                return;
+            }
+            var sb = new StringBuilder();
+            var serialized = new SerializedObject(asset);
+            var shadowMap = serialized.FindProperty("m_MainLightShadowmapResolution");
+            sb.AppendLine($"{Tag} URP report for {asset.name} (quality level \"{QualitySettings.names[QualitySettings.GetQualityLevel()]}\")");
+            sb.AppendLine($"HDR {(asset.supportsHDR ? "on" : "off")}, MSAA {asset.msaaSampleCount}x, render scale {asset.renderScale:0.##}, SRP Batcher {(asset.useSRPBatcher ? "on" : "off")}, " +
+                          $"depth texture {(asset.supportsCameraDepthTexture ? "on" : "off")}, opaque texture {(asset.supportsCameraOpaqueTexture ? "on" : "off")}");
+            sb.AppendLine($"shadows: main light map {(shadowMap != null ? shadowMap.intValue.ToString() : "?")} (budget: 2048 desktop, 1024 mobile), {asset.shadowCascadeCount} cascade(s), " +
+                          $"distance {asset.shadowDistance:0.#}; extra lights per object {asset.maxAdditionalLightsCount}");
+            var data = DefaultRendererData(asset);
+            if (data != null)
+            {
+                sb.Append($"renderer {data.name}: ");
+                if (data.rendererFeatures.Count == 0) sb.Append("no renderer features");
+                foreach (var feature in data.rendererFeatures)
+                    if (feature != null) sb.Append($"[{feature.name}{(feature.isActive ? "" : " (off)")}] ");
+                sb.AppendLine();
+            }
+            var volumes = 0;
+            foreach (var root in SceneManager.GetActiveScene().GetRootGameObjects())
+            {
+                foreach (var volume in root.GetComponentsInChildren<Volume>(true))
+                {
+                    volumes++;
+                    sb.Append($"volume {volume.name} ({(volume.isGlobal ? "global" : "local")}, priority {volume.priority:0.#}{(volume.isActiveAndEnabled ? "" : ", off")}): ");
+                    var profile = volume.sharedProfile;
+                    if (profile == null) sb.Append("no profile");
+                    else
+                        foreach (var component in profile.components)
+                            if (component != null) sb.Append($"[{component.GetType().Name}{(component.active ? "" : " (off)")}] ");
+                    sb.AppendLine();
+                }
+            }
+            if (volumes == 0) sb.AppendLine("volumes: none in the scene — no tone mapping or bloom is applied");
+            var camera = Camera.main;
+            sb.Append(camera != null
+                ? $"main camera {camera.name}: post-processing {(camera.GetUniversalAdditionalCameraData().renderPostProcessing ? "on" : "off")}, anti-aliasing {camera.GetUniversalAdditionalCameraData().antialiasing}"
+                : "main camera: none tagged MainCamera");
+            Debug.Log(sb.ToString());
+        }
+    }
+}

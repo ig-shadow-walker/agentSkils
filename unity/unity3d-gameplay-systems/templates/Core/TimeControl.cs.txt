@@ -1,0 +1,93 @@
+using UnityEngine;
+
+namespace Game.Core
+{
+    /// <summary>
+    /// The one place that writes Time.timeScale: pause, hit-stop and slow motion, the strongest winning.
+    /// Gameplay reads Time.deltaTime, so it stops and crawls with it; camera, feel, UI and audio read
+    /// Time.unscaledDeltaTime, so feedback stays alive while the world is held. Rendering never stops.
+    /// </summary>
+    public sealed class TimeControl : MonoBehaviour
+    {
+        static TimeControl runner;
+        static bool paused;
+        static float hitstopLeft;
+        static float hitstopScale = 1f;
+        static float slowLeft;
+        static float slowScale = 1f;
+        static float applied = -1f;
+
+        public static bool Paused
+        {
+            get => paused;
+            set
+            {
+                paused = value;
+                Apply();
+            }
+        }
+
+        public static bool InHitstop => hitstopLeft > 0f;
+
+        /// <summary>
+        /// Holds the world almost still for a moment, to give a heavy contact weight. 0.06–0.09 s at 0.05 on heavy
+        /// hits only; on every small hit the game just feels laggy.
+        /// </summary>
+        public static void Hitstop(float seconds, float scale = 0.05f)
+        {
+            Ensure();
+            hitstopLeft = Mathf.Max(hitstopLeft, seconds);
+            hitstopScale = Mathf.Clamp01(scale);
+            Apply();
+        }
+
+        public static void SlowMotion(float scale, float seconds)
+        {
+            Ensure();
+            slowLeft = Mathf.Max(slowLeft, seconds);
+            slowScale = Mathf.Clamp(scale, 0.01f, 1f);
+            Apply();
+        }
+
+        static float Wanted => paused ? 0f : hitstopLeft > 0f ? hitstopScale : slowLeft > 0f ? slowScale : 1f;
+
+        // Written only when the answer changes, so anything else that holds time for a moment (a test's picture) is
+        // not fought every frame.
+        static void Apply()
+        {
+            var wanted = Wanted;
+            if (Mathf.Approximately(wanted, applied)) return;
+            applied = wanted;
+            Time.timeScale = wanted;
+        }
+
+        static void Ensure()
+        {
+            if (runner != null) return;
+            var go = new GameObject("Time Control") { hideFlags = HideFlags.HideAndDontSave };
+            DontDestroyOnLoad(go);
+            runner = go.AddComponent<TimeControl>();
+        }
+
+        void Update()
+        {
+            // Real time: a hit-stop must end even though game time is nearly stopped. Clamped against a long frame.
+            var dt = Mathf.Min(Time.unscaledDeltaTime, 0.1f);
+            if (hitstopLeft > 0f) hitstopLeft -= dt;
+            if (slowLeft > 0f) slowLeft -= dt;
+            Apply();
+        }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics()
+        {
+            runner = null;
+            paused = false;
+            hitstopLeft = 0f;
+            slowLeft = 0f;
+            hitstopScale = 1f;
+            slowScale = 1f;
+            applied = -1f;
+        }
+    }
+}

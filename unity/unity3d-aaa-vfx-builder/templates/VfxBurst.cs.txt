@@ -1,0 +1,436 @@
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace Game.Vfx
+{
+    /// <summary>Scene objects for effect layers: one renderer each, no shadows, no probes.</summary>
+    public static class VfxObjects
+    {
+        public static MeshRenderer Create(string name, Transform parent, Mesh mesh, Material material, int layer = 0)
+        {
+            var go = new GameObject(name) { layer = layer };
+            go.transform.SetParent(parent, false);
+            go.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var renderer = go.AddComponent<MeshRenderer>();
+            renderer.sharedMaterial = material;
+            renderer.shadowCastingMode = ShadowCastingMode.Off;
+            renderer.receiveShadows = false;
+            renderer.lightProbeUsage = LightProbeUsage.Off;
+            renderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
+            renderer.enabled = false;
+            return renderer;
+        }
+
+        /// <summary>
+        /// A parent that stays at the world origin, for layers whose vertices are written in world space (quad
+        /// batches, lightning, trails). It has no parent of its own, so destroy it with the effect.
+        /// </summary>
+        public static Transform CreateWorldRoot(string name)
+        {
+            var go = new GameObject(name);
+            go.transform.SetPositionAndRotation(Vector3.zero, Quaternion.identity);
+            return go.transform;
+        }
+
+        public static void Kill(Object o)
+        {
+            if (o == null) return;
+            if (Application.isPlaying) Object.Destroy(o);
+            else Object.DestroyImmediate(o);
+        }
+
+        public static int Hash(int hash, float value)
+        {
+            unchecked
+            {
+                return hash * 31 + Mathf.RoundToInt(Mathf.Clamp(value, -1e5f, 1e5f) * 1000f);
+            }
+        }
+
+        public static int Hash(int hash, Vector3 v) => Hash(Hash(Hash(hash, v.x), v.y), v.z);
+    }
+
+    /// <summary>
+    /// Up to <see cref="Capacity"/> camera-facing quads in one mesh and one draw call: sparks, embers, motes, smoke
+    /// puffs. Allocated once; each frame call <see cref="Begin"/>, add the quads, <see cref="End"/>. Vertices are in
+    /// world space. The vertex colour tints each quad (its alpha is the quad's opacity); the third UV number is free
+    /// for the shader — the smoke shader reads it as that puff's own dissolve.
+    /// </summary>
+    public sealed class VfxQuadBatch
+    {
+        public Mesh Mesh { get; }
+        public int Capacity { get; }
+        public int Count { get; private set; }
+
+        readonly Vector3[] vertices;
+        readonly Color[] colors;
+        readonly Vector4[] uvs;
+        Vector3 cameraPosition;
+        Vector3 cameraRight;
+        Vector3 cameraUp;
+        Vector3 min;
+        Vector3 max;
+        int written;
+
+        public VfxQuadBatch(int capacity)
+        {
+            Capacity = Mathf.Clamp(capacity, 1, 4096);
+            vertices = new Vector3[Capacity * 4];
+            colors = new Color[Capacity * 4];
+            uvs = new Vector4[Capacity * 4];
+            var triangles = new int[Capacity * 6];
+            for (var i = 0; i < Capacity; i++)
+            {
+                var v = i * 4;
+                var t = i * 6;
+                triangles[t] = v;
+                triangles[t + 1] = v + 1;
+                triangles[t + 2] = v + 2;
+                triangles[t + 3] = v;
+                triangles[t + 4] = v + 2;
+                triangles[t + 5] = v + 3;
+            }
+            Mesh = new Mesh { name = "VFX Quad Batch", hideFlags = HideFlags.DontSave };
+            Mesh.MarkDynamic();
+            Mesh.vertices = vertices;
+            Mesh.SetUVs(0, uvs);
+            Mesh.colors = colors;
+            Mesh.triangles = triangles;
+        }
+
+        public void Begin(Camera camera)
+        {
+            var t = camera != null ? camera.transform : null;
+            Begin(t != null ? t.position : Vector3.back * 10f, t != null ? t.rotation : Quaternion.identity);
+        }
+
+        public void Begin(Vector3 cameraPosition, Quaternion cameraRotation)
+        {
+            this.cameraPosition = cameraPosition;
+            cameraRight = cameraRotation * Vector3.right;
+            cameraUp = cameraRotation * Vector3.up;
+            Count = 0;
+            min = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+            max = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+        }
+
+        /// <summary>A quad facing the camera, <paramref name="size"/> across, rolled by <paramref name="roll"/> radians.</summary>
+        public void Add(Vector3 position, float size, float roll, Color color, float extra = 0f)
+        {
+            if (Count >= Capacity || size <= 1e-5f || color.a <= 0.002f || !VfxMath.IsFinite(position)) return;
+            var c = Mathf.Cos(roll) * size * 0.5f;
+            var s = Mathf.Sin(roll) * size * 0.5f;
+            Write(position, cameraRight * c + cameraUp * s, cameraUp * c - cameraRight * s, color, extra);
+        }
+
+        /// <summary>A quad stretched along <paramref name="direction"/> and turned to the camera: a spark with speed.</summary>
+        public void AddStretched(Vector3 position, Vector3 direction, float width, float length, Color color, float extra = 0f)
+        {
+            if (Count >= Capacity || width <= 1e-5f || color.a <= 0.002f || !VfxMath.IsFinite(position)) return;
+            var along = direction.sqrMagnitude < 1e-8f ? cameraUp : direction.normalized;
+            var toCamera = cameraPosition - position;
+            var side = Vector3.Cross(along, toCamera.sqrMagnitude < 1e-8f ? Vector3.forward : toCamera);
+            side = side.sqrMagnitude < 1e-8f ? cameraRight : side.normalized;
+            Write(position, side * (width * 0.5f), along * (Mathf.Max(width, length) * 0.5f), color, extra);
+        }
+
+        void Write(Vector3 center, Vector3 right, Vector3 up, Color color, float extra)
+        {
+            var v = Count * 4;
+            vertices[v] = center - right - up;
+            vertices[v + 1] = center - right + up;
+            vertices[v + 2] = center + right + up;
+            vertices[v + 3] = center + right - up;
+            uvs[v] = new Vector4(0f, 0f, extra, 0f);
+            uvs[v + 1] = new Vector4(0f, 1f, extra, 0f);
+            uvs[v + 2] = new Vector4(1f, 1f, extra, 0f);
+            uvs[v + 3] = new Vector4(1f, 0f, extra, 0f);
+            colors[v] = colors[v + 1] = colors[v + 2] = colors[v + 3] = color;
+            var reach = right.magnitude + up.magnitude;
+            var pad = new Vector3(reach, reach, reach);
+            min = Vector3.Min(min, center - pad);
+            max = Vector3.Max(max, center + pad);
+            Count++;
+        }
+
+        public void End()
+        {
+            // Quads left over from the last frame collapse to nothing.
+            for (var i = Count * 4; i < written * 4; i++) vertices[i] = Vector3.zero;
+            written = Count;
+            Mesh.vertices = vertices;
+            Mesh.SetUVs(0, uvs);
+            Mesh.colors = colors;
+            Mesh.bounds = Count > 0 ? new Bounds((min + max) * 0.5f, max - min) : new Bounds(Vector3.zero, Vector3.zero);
+        }
+
+        public int Checksum()
+        {
+            var hash = Count;
+            for (var i = 0; i < Count * 4; i += 4) hash = VfxObjects.Hash(hash, vertices[i]);
+            return hash;
+        }
+
+        public void Dispose() => VfxObjects.Kill(Mesh);
+    }
+
+    /// <summary>
+    /// Up to <see cref="Capacity"/> copies of one small mesh — shards, rocks, links, darts — merged into a single mesh
+    /// and a single draw call, each with its own position, rotation and size. Allocated once. Vertices are in world
+    /// space.
+    /// </summary>
+    public sealed class VfxMeshBatch
+    {
+        public Mesh Mesh { get; }
+        public int Capacity { get; }
+        public int Count { get; private set; }
+
+        readonly Vector3[] sourceVertices;
+        readonly Vector3[] sourceNormals;
+        readonly Vector3[] vertices;
+        readonly Vector3[] normals;
+        readonly int perCopy;
+        Vector3 min;
+        Vector3 max;
+        int written;
+
+        public VfxMeshBatch(Mesh source, int capacity)
+        {
+            sourceVertices = source.vertices;
+            sourceNormals = source.normals;
+            perCopy = sourceVertices.Length;
+            Capacity = Mathf.Clamp(capacity, 1, Mathf.Max(1, 60000 / Mathf.Max(1, perCopy)));
+            vertices = new Vector3[Capacity * perCopy];
+            normals = new Vector3[Capacity * perCopy];
+            var sourceUv = source.uv;
+            var sourceTriangles = source.triangles;
+            var uv = new Vector2[Capacity * perCopy];
+            var triangles = new int[Capacity * sourceTriangles.Length];
+            for (var i = 0; i < Capacity; i++)
+            {
+                for (var v = 0; v < perCopy; v++)
+                    uv[i * perCopy + v] = v < sourceUv.Length ? sourceUv[v] : Vector2.zero;
+                for (var t = 0; t < sourceTriangles.Length; t++)
+                    triangles[i * sourceTriangles.Length + t] = sourceTriangles[t] + i * perCopy;
+            }
+            Mesh = new Mesh { name = source.name + " Batch", hideFlags = HideFlags.DontSave };
+            Mesh.MarkDynamic();
+            Mesh.vertices = vertices;
+            Mesh.normals = normals;
+            Mesh.uv = uv;
+            Mesh.triangles = triangles;
+        }
+
+        public void Begin()
+        {
+            Count = 0;
+            min = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+            max = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+        }
+
+        public void Add(Vector3 position, Quaternion rotation, Vector3 scale)
+        {
+            if (Count >= Capacity || !VfxMath.IsFinite(position) || scale.sqrMagnitude < 1e-10f) return;
+            var first = Count * perCopy;
+            for (var v = 0; v < perCopy; v++)
+            {
+                var p = position + rotation * Vector3.Scale(sourceVertices[v], scale);
+                vertices[first + v] = p;
+                normals[first + v] = v < sourceNormals.Length ? rotation * sourceNormals[v] : Vector3.up;
+                min = Vector3.Min(min, p);
+                max = Vector3.Max(max, p);
+            }
+            Count++;
+        }
+
+        public void End()
+        {
+            for (var i = Count * perCopy; i < written * perCopy; i++) vertices[i] = Vector3.zero;
+            written = Count;
+            Mesh.vertices = vertices;
+            Mesh.normals = normals;
+            Mesh.bounds = Count > 0 ? new Bounds((min + max) * 0.5f, max - min) : new Bounds(Vector3.zero, Vector3.zero);
+        }
+
+        public int Checksum()
+        {
+            var hash = Count;
+            for (var i = 0; i < Count * perCopy; i += perCopy) hash = VfxObjects.Hash(hash, vertices[i]);
+            return hash;
+        }
+
+        public void Dispose() => VfxObjects.Kill(Mesh);
+    }
+
+    /// <summary>
+    /// A family of particles whose every number — direction, speed, phase, size, spin — is rolled once from a seed.
+    /// Where each one is at any moment is then a formula of time, not the sum of past frames: the burst looks the
+    /// same paused, slowed, scrubbed or replayed, and costs no memory per frame.
+    /// </summary>
+    public sealed class VfxSparkField
+    {
+        struct Spark
+        {
+            public Vector3 Direction;
+            public Vector3 SpinAxis;
+            public float Angle;
+            public float Radius;
+            public float Speed;
+            public float Phase;
+            public float Scale;
+            public float Spin;
+        }
+
+        readonly Spark[] sparks;
+
+        public int Count => sparks.Length;
+
+        public VfxSparkField(int count, int seed)
+        {
+            sparks = new Spark[Mathf.Max(1, count)];
+            Seed(seed);
+        }
+
+        /// <summary>Rolls every particle again. <paramref name="upwardBias"/> lifts burst directions off the ground (0 a sphere, 1 a fountain).</summary>
+        public void Seed(int seed, float upwardBias = 0.35f)
+        {
+            var rng = new VfxRng(seed);
+            for (var i = 0; i < sparks.Length; i++)
+            {
+                var direction = rng.Direction();
+                direction.y = Mathf.Lerp(direction.y, Mathf.Abs(direction.y), upwardBias) + upwardBias * 0.5f;
+                sparks[i] = new Spark
+                {
+                    Direction = direction.normalized,
+                    SpinAxis = rng.Direction(),
+                    Angle = rng.Next() * Mathf.PI * 2f,
+                    Radius = rng.Range(0.55f, 1f),
+                    Speed = rng.Range(0.45f, 1f),
+                    Phase = rng.Next(),
+                    Scale = rng.Range(0.5f, 1f),
+                    Spin = rng.Range(0.6f, 1.6f) * (rng.Next() < 0.5f ? -1f : 1f),
+                };
+            }
+        }
+
+        /// <summary>
+        /// The anticipation beat: motes spiral inward from <paramref name="radius"/> to the socket at
+        /// <paramref name="center"/>, growing as they converge and vanishing at the core.
+        /// </summary>
+        public void Suction(VfxQuadBatch batch, Vector3 center, float time, float radius, float rate, float size, Color color, float strength)
+        {
+            if (strength <= 0.002f) return;
+            for (var i = 0; i < sparks.Length; i++)
+            {
+                var s = sparks[i];
+                var p = Mathf.Repeat(time * rate * s.Speed + s.Phase, 1f);
+                var pull = Mathf.Pow(Mathf.Max(0.0001f, 1f - p), 1.6f);
+                var distance = radius * s.Radius * pull;
+                var angle = s.Angle + p * s.Spin * 4f;
+                var offset = new Vector3(Mathf.Cos(angle) * distance, s.Direction.y * distance * 0.6f, Mathf.Sin(angle) * distance);
+                var fade = VfxMath.Smoothstep(0f, 0.15f, p) * (1f - VfxMath.Smoothstep(0.86f, 1f, p));
+                var tint = color;
+                tint.a *= fade * strength;
+                batch.Add(center + offset, size * s.Scale * (0.35f + 0.65f * p), angle, tint);
+            }
+        }
+
+        /// <summary>
+        /// The impact beat: each spark flies its own arc — origin + direction·speed·age + ½·gravity·age² — stretched
+        /// along its velocity, kept above <paramref name="groundY"/>, fading over <paramref name="life"/> seconds.
+        /// </summary>
+        public void Burst(VfxQuadBatch batch, Vector3 origin, float age, float speed, float gravity, float life, float size, Color color, float groundY)
+        {
+            if (age <= 0f || age >= life) return;
+            for (var i = 0; i < sparks.Length; i++)
+            {
+                var s = sparks[i];
+                var own = life * (0.55f + 0.45f * s.Phase);
+                if (age >= own) continue;
+                var velocity = s.Direction * (speed * s.Speed);
+                var position = origin + velocity * age;
+                position.y += 0.5f * gravity * age * age;
+                position.y = Mathf.Max(groundY + 0.05f, position.y);
+                velocity.y += gravity * age;
+                var fade = 1f - VfxMath.Smoothstep(own * 0.45f, own, age);
+                var tint = color;
+                tint.a *= fade;
+                var width = size * s.Scale * (0.4f + 0.6f * fade);
+                batch.AddStretched(position, velocity, width, width + velocity.magnitude * 0.035f, tint);
+            }
+        }
+
+        /// <summary>
+        /// The aftermath: embers drift up from around <paramref name="origin"/> and twinkle out over
+        /// <paramref name="life"/> seconds.
+        /// </summary>
+        public void Embers(VfxQuadBatch batch, Vector3 origin, float age, float radius, float rise, float life, float size, Color color)
+        {
+            if (age <= 0f || age >= life) return;
+            for (var i = 0; i < sparks.Length; i++)
+            {
+                var s = sparks[i];
+                var own = life * (0.6f + 0.4f * s.Phase);
+                if (age >= own) continue;
+                var k = age / own;
+                var sway = Mathf.Sin(age * 2.3f * s.Spin + s.Angle) * 0.18f;
+                var position = origin + new Vector3(
+                    Mathf.Cos(s.Angle) * radius * s.Radius + sway,
+                    rise * s.Speed * age,
+                    Mathf.Sin(s.Angle) * radius * s.Radius + sway * 0.6f);
+                var twinkle = 0.65f + 0.35f * Mathf.Sin(age * 14f * s.Speed + s.Phase * 20f);
+                var tint = color;
+                tint.a *= VfxMath.Smoothstep(0f, 0.12f, k) * (1f - VfxMath.Smoothstep(0.55f, 1f, k)) * twinkle;
+                batch.Add(position, size * s.Scale, s.Angle + age * s.Spin, tint);
+            }
+        }
+
+        /// <summary>
+        /// Smoke: puffs swell out and up from <paramref name="origin"/>, each eroding on its own clock. The batch's
+        /// material is the soft smoke shader, which reads the extra UV number as the puff's dissolve.
+        /// </summary>
+        public void Puffs(VfxQuadBatch batch, Vector3 origin, float age, float spread, float rise, float life, float size, Color color)
+        {
+            if (age <= 0f || age >= life) return;
+            for (var i = 0; i < sparks.Length; i++)
+            {
+                var s = sparks[i];
+                var own = life * (0.6f + 0.4f * s.Phase);
+                if (age >= own) continue;
+                var k = age / own;
+                var swell = VfxMath.EaseOutExpo(k * 1.6f);
+                var position = origin + new Vector3(
+                    Mathf.Cos(s.Angle) * spread * s.Radius * swell,
+                    0.15f + rise * s.Speed * VfxMath.EaseOutCubic(k),
+                    Mathf.Sin(s.Angle) * spread * s.Radius * swell);
+                var tint = color;
+                tint.a *= VfxMath.Smoothstep(0f, 0.08f, k);
+                batch.Add(position, size * s.Scale * (0.45f + 0.75f * swell), s.Angle + k * s.Spin * 0.6f, tint, Mathf.Lerp(0.05f, 1f, k * k));
+            }
+        }
+
+        /// <summary>
+        /// Solid debris: each piece tumbles along its arc, squashed and stretched along its velocity, lands on
+        /// <paramref name="groundY"/> and shrinks away at the end of <paramref name="life"/>.
+        /// </summary>
+        public void Shards(VfxMeshBatch batch, Vector3 origin, float age, float speed, float gravity, float life, float size, float groundY)
+        {
+            if (age <= 0f || age >= life) return;
+            for (var i = 0; i < sparks.Length; i++)
+            {
+                var s = sparks[i];
+                var velocity = s.Direction * (speed * s.Speed);
+                // Time of flight until this piece is back on the ground; after that it lies where it fell.
+                var landing = gravity < -1e-4f ? Mathf.Max(0.05f, -2f * velocity.y / gravity) : life;
+                var flight = Mathf.Min(age, landing);
+                var position = origin + velocity * flight;
+                position.y = Mathf.Max(groundY + 0.05f, position.y + 0.5f * gravity * flight * flight);
+                var shrink = 1f - VfxMath.Smoothstep(life * 0.7f, life, age);
+                var stretch = 1f + Mathf.Min(0.5f, (velocity.magnitude + Mathf.Abs(gravity) * flight) * 0.02f) * (age < landing ? 1f : 0f);
+                var scale = new Vector3(1f / Mathf.Sqrt(stretch), stretch, 1f / Mathf.Sqrt(stretch)) * (size * s.Scale * shrink);
+                var rotation = Quaternion.AngleAxis(Mathf.Rad2Deg * (s.Angle + flight * s.Spin * 5f), s.SpinAxis);
+                batch.Add(position, rotation, scale);
+            }
+        }
+    }
+}

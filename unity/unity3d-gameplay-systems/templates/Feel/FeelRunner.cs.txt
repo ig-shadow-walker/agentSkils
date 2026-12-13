@@ -1,0 +1,139 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+#if ENABLE_INPUT_SYSTEM
+using UnityEngine.InputSystem;
+#endif
+
+namespace Game.Core
+{
+    /// <summary>
+    /// The hidden object behind <see cref="Feel"/>: it steps the feedback tweens, draws the full-screen flash and stops
+    /// the gamepad's motors. All on real time, so feedback keeps playing while a hit-stop holds the world.
+    /// Made on first use; never add it to a scene.
+    /// </summary>
+    public sealed class FeelRunner : MonoBehaviour
+    {
+        struct Tween
+        {
+            public UnityEngine.Object Owner;
+            public bool Owned;
+            public float Elapsed;
+            public float Duration;
+            public Func<float, float> Ease;
+            public Action<float> Step;
+            public Action Done;
+        }
+
+        static FeelRunner instance;
+        readonly List<Tween> tweens = new List<Tween>(32);
+        Color flashColor;
+        float flashPeak;
+        float flashDuration;
+        float flashLeft;
+        float rumbleLeft;
+
+        public static FeelRunner Instance
+        {
+            get
+            {
+                if (instance == null)
+                {
+                    var go = new GameObject("Feel") { hideFlags = HideFlags.HideAndDontSave };
+                    DontDestroyOnLoad(go);
+                    instance = go.AddComponent<FeelRunner>();
+                }
+                return instance;
+            }
+        }
+
+        /// <summary>
+        /// Calls <paramref name="step"/> with 0 → 1 (through the easing) over <paramref name="seconds"/> of real time.
+        /// With an <paramref name="owner"/>, the tween is dropped when that object is destroyed, and can be stopped by it.
+        /// </summary>
+        public void Run(float seconds, Action<float> step, Func<float, float> ease = null, Action done = null, UnityEngine.Object owner = null)
+        {
+            tweens.Add(new Tween { Owner = owner, Owned = owner != null, Duration = Mathf.Max(0.0001f, seconds), Ease = ease ?? Ease.OutCubic, Step = step, Done = done });
+        }
+
+        /// <summary>Drops the owner's running tweens without finishing them.</summary>
+        public void Stop(UnityEngine.Object owner)
+        {
+            for (var i = tweens.Count - 1; i >= 0; i--)
+                if (tweens[i].Owned && tweens[i].Owner == owner) tweens.RemoveAt(i);
+        }
+
+        public void Flash(Color color, float seconds, float peakAlpha)
+        {
+            flashColor = color;
+            flashPeak = peakAlpha;
+            flashDuration = Mathf.Max(0.01f, seconds);
+            flashLeft = flashDuration;
+        }
+
+        public void Rumble(float seconds, float strong, float weak)
+        {
+#if ENABLE_INPUT_SYSTEM
+            var pad = Gamepad.current;
+            if (pad == null) return;
+            pad.SetMotorSpeeds(Mathf.Clamp01(strong), Mathf.Clamp01(weak));
+            rumbleLeft = Mathf.Max(rumbleLeft, seconds);
+#endif
+        }
+
+        void Update()
+        {
+            var dt = Mathf.Min(Time.unscaledDeltaTime, 0.1f);
+            for (var i = tweens.Count - 1; i >= 0; i--)
+            {
+                var tween = tweens[i];
+                if (tween.Owned && tween.Owner == null)
+                {
+                    tweens.RemoveAt(i);
+                    continue;
+                }
+                tween.Elapsed += dt;
+                var k = Mathf.Min(tween.Elapsed / tween.Duration, 1f);
+                tween.Step(tween.Ease(k));
+                if (k >= 1f)
+                {
+                    tweens.RemoveAt(i);
+                    tween.Done?.Invoke();
+                }
+                else
+                    tweens[i] = tween;
+            }
+
+            if (flashLeft > 0f) flashLeft -= dt;
+            if (rumbleLeft > 0f)
+            {
+                rumbleLeft -= dt;
+                if (rumbleLeft <= 0f) StopRumble();
+            }
+        }
+
+        void OnGUI()
+        {
+            if (flashLeft <= 0f || Event.current.type != EventType.Repaint) return;
+            var color = flashColor;
+            color.a = flashPeak * (flashLeft / flashDuration);
+            var previous = GUI.color;
+            GUI.color = color;
+            GUI.DrawTexture(new Rect(0f, 0f, Screen.width, Screen.height), Texture2D.whiteTexture);
+            GUI.color = previous;
+        }
+
+        void OnDisable() => StopRumble();
+
+        static void StopRumble()
+        {
+#if ENABLE_INPUT_SYSTEM
+            var pad = Gamepad.current;
+            if (pad != null) pad.ResetHaptics();
+#endif
+        }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics() => instance = null;
+    }
+}

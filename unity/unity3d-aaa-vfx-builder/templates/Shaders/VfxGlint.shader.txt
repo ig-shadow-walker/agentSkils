@@ -1,0 +1,93 @@
+// Sparks, embers, motes and hit sparkles for a VfxQuadBatch: the four-point star glint, tinted per quad by the vertex
+// colour (its alpha is the quad's opacity), pushed over white by _HdrBoost so the cores bloom, and softened against
+// the scene like the smoke. Additive by default. Universal Render Pipeline. Save as VfxGlint.shader.
+Shader "Game/VFX/Glint"
+{
+    Properties
+    {
+        [NoScaleOffset] _MainTex ("Star Glint", 2D) = "white" {}
+        _Opacity ("Opacity", Range(0, 1)) = 1
+        _HdrBoost ("HDR Boost", Range(0, 6)) = 1.6
+        _SoftRange ("Soft Fade Distance (m)", Range(0.01, 3)) = 0.25
+        [Enum(UnityEngine.Rendering.BlendMode)] _SrcBlend ("Source Blend", Float) = 5
+        [Enum(UnityEngine.Rendering.BlendMode)] _DstBlend ("Destination Blend", Float) = 1
+    }
+    SubShader
+    {
+        Tags { "RenderPipeline" = "UniversalPipeline" "RenderType" = "Transparent" "Queue" = "Transparent" "IgnoreProjector" = "True" }
+        Pass
+        {
+            Name "Vfx"
+            Blend [_SrcBlend] [_DstBlend]
+            ZWrite Off
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex Vert
+            #pragma fragment Frag
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
+
+            TEXTURE2D(_MainTex); SAMPLER(sampler_MainTex);
+
+            CBUFFER_START(UnityPerMaterial)
+                float _Opacity;
+                float _HdrBoost;
+                float _SoftRange;
+            CBUFFER_END
+
+            float _VfxHasDepth;
+
+            float VfxSceneDepthDiff(float4 positionCS, float eyeDepth)
+            {
+                float raw = SampleSceneDepth(GetNormalizedScreenSpaceUV(positionCS));
+                float sceneEye = (unity_OrthoParams.w == 0.0) ? LinearEyeDepth(raw, _ZBufferParams) : LinearDepthToEyeDepth(raw);
+                return lerp(99.0, max(0.0, sceneEye - eyeDepth), step(0.5, _VfxHasDepth));
+            }
+
+            struct Attributes
+            {
+                float4 positionOS : POSITION;
+                float4 uv : TEXCOORD0;
+                float4 color : COLOR;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float2 uv : TEXCOORD0;
+                float4 color : TEXCOORD1;
+                float eyeDepth : TEXCOORD2;
+                UNITY_VERTEX_OUTPUT_STEREO
+            };
+
+            Varyings Vert(Attributes input)
+            {
+                Varyings output;
+                UNITY_SETUP_INSTANCE_ID(input);
+                UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(output);
+                float3 positionWS = TransformObjectToWorld(input.positionOS.xyz);
+                output.positionCS = TransformWorldToHClip(positionWS);
+                output.uv = input.uv.xy;
+                output.color = input.color;
+                output.eyeDepth = -TransformWorldToView(positionWS).z;
+                return output;
+            }
+
+            float4 Frag(Varyings input) : SV_Target
+            {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+                float4 glint = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, input.uv);
+                float softFade = smoothstep(0.0, max(0.01, _SoftRange), VfxSceneDepthDiff(input.positionCS, input.eyeDepth));
+                float alpha = saturate(glint.a * input.color.a * _Opacity * softFade);
+                clip(alpha - 0.004);
+                // The ceiling keeps a stack of sparks from blowing bloom out into a white block.
+                float3 col = min(input.color.rgb * glint.rgb * _HdrBoost, float3(6.0, 6.0, 6.0));
+                return float4(col, alpha);
+            }
+            ENDHLSL
+        }
+    }
+    Fallback Off
+}

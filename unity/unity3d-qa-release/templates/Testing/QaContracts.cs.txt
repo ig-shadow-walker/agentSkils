@@ -1,0 +1,106 @@
+using System.Collections;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Game.Testing
+{
+    /// <summary>
+    /// The game's side of a QA pass: what a test needs to put the game in a known state before it looks at it.
+    /// Implement it once, on a MonoBehaviour in the scene, against the game's real code. A hook that answers without
+    /// doing the work makes every picture a lie: SetState must really build the state, and AppliedState must be the
+    /// state the game is really in.
+    /// </summary>
+    public interface IQaHooks
+    {
+        /// <summary>Every state SetState can apply, e.g. "menu", "active-play", "paused", "won", "lost".</summary>
+        IReadOnlyList<string> States { get; }
+
+        /// <summary>The state the game is in now, in the same words. The test compares it with what it asked for.</summary>
+        string AppliedState { get; }
+
+        /// <summary>Restarts every random stream of the game from this seed, so two runs show the same thing.</summary>
+        void Seed(int seed);
+
+        /// <summary>
+        /// Puts the game in the named state and returns once the scene shows it: scene loaded, objects spawned, HUD
+        /// updated. An unknown name must leave AppliedState unchanged (or throw), never pretend.
+        /// </summary>
+        IEnumerator SetState(string state);
+
+        /// <summary>Camera shake, hit-stop, flashes and time-driven post effects off (true) for a steady picture.</summary>
+        void SetReducedMotion(bool reduced);
+
+        /// <summary>Debug overlays, gizmo HUDs and stats panels hidden (true), as a player would see the game.</summary>
+        void HideDebugUi(bool hidden);
+    }
+
+    /// <summary>
+    /// How a bot plays: the same intents a player's hands produce. The default implementation presses real keys and
+    /// buttons through the Input System; a game with its own input layer implements this on an adapter instead.
+    /// </summary>
+    public interface IBotControls
+    {
+        /// <summary>The move stick or WASD, each axis -1 to 1. Held until set again.</summary>
+        void SetMove(Vector2 move);
+
+        /// <summary>The look stick or pointer movement, each axis -1 to 1. Held until set again.</summary>
+        void SetLook(Vector2 look);
+
+        /// <summary>Holds or lets go of an action by name: "jump", "fire", "dash", "interact", "pause".</summary>
+        void SetHeld(string action, bool held);
+
+        /// <summary>One tap of an action: down now, up a few frames later.</summary>
+        void Press(string action);
+
+        /// <summary>Everything let go, sticks centred.</summary>
+        void ReleaseAll();
+    }
+
+    /// <summary>What a bot can know about the run, read from the game's real state every time it is asked.</summary>
+    public interface IBotProbe
+    {
+        /// <summary>Where the player is.</summary>
+        Vector3 Position { get; }
+
+        /// <summary>The objective's number: score, pickups collected, distance, wave. It must rise as the player progresses.</summary>
+        float Score { get; }
+
+        /// <summary>The run is won or finished.</summary>
+        bool Complete { get; }
+
+        /// <summary>The run is lost.</summary>
+        bool Failed { get; }
+    }
+
+    /// <summary>Finds things in the loaded scenes, objects kept across scene loads included.</summary>
+    public static class QaLocator
+    {
+        /// <summary>The scene's implementation of one of the QA interfaces, or null.</summary>
+        public static T Find<T>() where T : class
+        {
+            foreach (var behaviour in All<MonoBehaviour>())
+                if (behaviour is T found && behaviour.isActiveAndEnabled)
+                    return found;
+            return null;
+        }
+
+        /// <summary>
+        /// Every active component of a type in the loaded scenes. Resources.FindObjectsOfTypeAll is the one search
+        /// that is spelled the same from Unity 2022.3 to Unity 6 and also sees DontDestroyOnLoad objects; assets and
+        /// hidden editor objects are filtered out here.
+        /// </summary>
+        public static List<T> All<T>() where T : Component
+        {
+            var found = new List<T>();
+            foreach (var component in Resources.FindObjectsOfTypeAll<T>())
+            {
+                if (component == null) continue;
+                var go = component.gameObject;
+                if (!go.scene.IsValid() || !go.activeInHierarchy) continue;
+                if ((go.hideFlags & (HideFlags.HideAndDontSave | HideFlags.NotEditable)) != 0) continue;
+                found.Add(component);
+            }
+            return found;
+        }
+    }
+}

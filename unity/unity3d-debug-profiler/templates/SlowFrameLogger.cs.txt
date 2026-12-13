@@ -1,0 +1,93 @@
+using System;
+using System.Globalization;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace Game.Diagnostics
+{
+    /// <summary>
+    /// Logs the frames that hitch, with what was true at that moment: how long the frame took against the running
+    /// average, whether the garbage collector ran, how much was allocated, the draw calls, the time scale and the
+    /// scene. A hitch that lines up with a collection is an allocation problem; one that lines up with a spawn or a
+    /// scene load is a loading problem; one with neither is usually a single heavy script or a shader compiling.
+    /// Leave it in the scene while playing; read the "[SlowFrame]" lines with console_logs afterwards.
+    /// </summary>
+    public class SlowFrameLogger : MonoBehaviour
+    {
+        [Tooltip("A frame longer than this is logged. 50 ms is three dropped frames at 60 fps.")]
+        public float thresholdMs = 50f;
+
+        [Tooltip("Also log a frame this many times longer than the running average (0 = off).")]
+        public float timesAverage = 4f;
+
+        [Tooltip("Real seconds ignored at start and after each scene load, when hitches are expected.")]
+        public float settleSeconds = 2f;
+
+        [Tooltip("Stop logging after this many, so one bad minute does not flood the console.")]
+        public int maxLogs = 20;
+
+        public int SlowFrames { get; private set; }
+        public float WorstMs { get; private set; }
+
+        PerfCounters counters;
+        float average = 16.7f;
+        float quietUntil;
+        float began;
+        int collections;
+        int logged;
+
+        void OnEnable()
+        {
+            counters = new PerfCounters();
+            counters.Start();
+            began = Time.realtimeSinceStartup;
+            quietUntil = began + settleSeconds;
+            collections = GC.CollectionCount(0);
+            SceneManager.sceneLoaded += OnSceneLoaded;
+        }
+
+        void OnDisable()
+        {
+            SceneManager.sceneLoaded -= OnSceneLoaded;
+            if (counters != null) counters.Dispose();
+            if (SlowFrames > 0)
+                Debug.Log($"[SlowFrame] {SlowFrames} slow frame(s) in {(Time.realtimeSinceStartup - began).ToString("0", CultureInfo.InvariantCulture)} s; " +
+                          $"worst {WorstMs.ToString("0.0", CultureInfo.InvariantCulture)} ms.");
+        }
+
+        void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+        {
+            quietUntil = Time.realtimeSinceStartup + settleSeconds;
+        }
+
+        void Update()
+        {
+            var ms = Time.unscaledDeltaTime * 1000f;
+            var now = GC.CollectionCount(0);
+            var collected = now != collections;
+            collections = now;
+
+            // A built game that lost focus, or a paused Editor, reports one enormous frame that is nobody's fault.
+            if (Time.realtimeSinceStartup < quietUntil || ms > 5000f || (!Application.isEditor && !Application.isFocused)) return;
+
+            var slow = ms > thresholdMs || (timesAverage > 0f && ms > average * timesAverage && ms > 25f);
+            if (!slow)
+            {
+                average = Mathf.Lerp(average, ms, 0.05f);
+                return;
+            }
+
+            SlowFrames++;
+            WorstMs = Mathf.Max(WorstMs, ms);
+            if (logged >= maxLogs) return;
+            logged++;
+            var inv = CultureInfo.InvariantCulture;
+            Debug.LogWarning(
+                $"[SlowFrame] frame {Time.frameCount}: {ms.ToString("0.0", inv)} ms, {(ms / Mathf.Max(0.01f, average)).ToString("0.0", inv)}× the running average of {average.ToString("0.0", inv)} ms" +
+                (collected ? "; the garbage collector ran" : "") +
+                $"; allocated {counters.GcAllocatedInFrame} B that frame; draw calls {counters.DrawCalls}; time scale {Time.timeScale.ToString("0.##", inv)}; " +
+                $"scene {SceneManager.GetActiveScene().name}; {Time.realtimeSinceStartup.ToString("0.0", inv)} s in" +
+                (logged == maxLogs ? " (no more will be logged)" : ""));
+        }
+    }
+}

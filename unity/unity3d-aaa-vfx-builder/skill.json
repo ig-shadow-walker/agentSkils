@@ -1,0 +1,6 @@
+{
+  "name": "Unity 3D AAA VFX Builder",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "Signature game VFX that read as authored: spells and abilities, weapon fire, slashes, explosions, hit and impact effects, shields, portals, trails, lightning, shockwaves. For \"add an effect for this ability\", \"make the explosion look AAA\", \"hit effect\", \"magic\", \"muzzle flash\", \"shockwave\".",
+  "version": "1.0.0"
+}

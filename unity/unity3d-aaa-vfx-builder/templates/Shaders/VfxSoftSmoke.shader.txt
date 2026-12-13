@@ -1,0 +1,97 @@
+// Painterly smoke for a VfxQuadBatch of camera-facing puffs. Two-tone cel shading from the puff texture's top-lit
+// channel, an eroding silhouette, and a fade where the puff comes close to floors and walls so no hard line shows
+// (camera depth texture, when _VfxHasDepth is 1). Each puff brings its own tint and opacity in the vertex colour
+// and its own dissolve in the third UV number. Universal Render Pipeline. Save as VfxSoftSmoke.shader.
+Shader "Game/VFX/Soft Smoke"
+{
+    Properties
+    {
+        [NoScaleOffset] _MainTex ("Smoke Puff", 2D) = "white" {}
+        _Opacity ("Opacity", Range(0, 1)) = 1
+        _Dissolve ("Dissolve", Range(0, 1.2)) = 0
+        _SoftRange ("Soft Fade Distance (m)", Range(0.01, 3)) = 0.85
+        _ColorShadow ("Shadow Tone", Color) = (0.1, 0.125, 0.19, 1)
+        _ColorLit ("Lit Tone", Color) = (0.42, 0.49, 0.6, 1)
+    }
+    SubShader
+    {
+        Tags { "RenderPipeline" = "UniversalPipeline" "RenderType" = "Transparent" "Queue" = "Transparent" "IgnoreProjector" = "True" }
+        Pass
+        {
+            Name "Vfx"
+            Blend SrcAlpha OneMinusSrcAlpha
+            ZWrite Off
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex Vert
+            #pragma fragment Frag
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
+
+            TEXTURE2D(_MainTex); SAMPLER(sampler_MainTex);
+
+            CBUFFER_START(UnityPerMaterial)
+                float _Opacity;
+                float _Dissolve;
+                float _SoftRange;
+                float4 _ColorShadow;
+                float4 _ColorLit;
+            CBUFFER_END
+
+            float _VfxHasDepth;
+
+            float VfxSceneDepthDiff(float4 positionCS, float eyeDepth)
+            {
+                float raw = SampleSceneDepth(GetNormalizedScreenSpaceUV(positionCS));
+                float sceneEye = (unity_OrthoParams.w == 0.0) ? LinearEyeDepth(raw, _ZBufferParams) : LinearDepthToEyeDepth(raw);
+                return lerp(99.0, max(0.0, sceneEye - eyeDepth), step(0.5, _VfxHasDepth));
+            }
+
+            struct Attributes
+            {
+                float4 positionOS : POSITION;
+                float4 uv : TEXCOORD0;
+                float4 color : COLOR;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float3 uv : TEXCOORD0;
+                float4 color : TEXCOORD1;
+                float eyeDepth : TEXCOORD2;
+                UNITY_VERTEX_OUTPUT_STEREO
+            };
+
+            Varyings Vert(Attributes input)
+            {
+                Varyings output;
+                UNITY_SETUP_INSTANCE_ID(input);
+                UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(output);
+                float3 positionWS = TransformObjectToWorld(input.positionOS.xyz);
+                output.positionCS = TransformWorldToHClip(positionWS);
+                output.uv = input.uv.xyz;
+                output.color = input.color;
+                output.eyeDepth = -TransformWorldToView(positionWS).z;
+                return output;
+            }
+
+            float4 Frag(Varyings input) : SV_Target
+            {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+                float4 s = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, input.uv.xy);
+                float dissolve = saturate(_Dissolve + input.uv.z);
+                float shape = smoothstep(dissolve, dissolve + 0.24, s.a);
+                float softFade = smoothstep(0.0, max(0.01, _SoftRange), VfxSceneDepthDiff(input.positionCS, input.eyeDepth));
+                float alpha = saturate(shape * softFade * _Opacity * input.color.a);
+                clip(alpha - 0.01);
+                float3 col = lerp(_ColorShadow.rgb, _ColorLit.rgb, smoothstep(0.22, 0.78, s.r)) * input.color.rgb;
+                return float4(col, alpha);
+            }
+            ENDHLSL
+        }
+    }
+    Fallback Off
+}

@@ -1,0 +1,340 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+using Game.Testing;
+using Unity.Profiling;
+using Unity.Profiling.LowLevel.Unsafe;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace Game.Rendering
+{
+    /// <summary>
+    /// Measures what the scene costs to draw while it plays, and checks it against the render budget: put it on an
+    /// object in the scene and run play_test. It logs every number as "[ZettaTest] INFO: key=value" and a PASS or
+    /// FAIL for each budget row. Aim it at the worst active-play view, not an empty corner. Numbers taken in the
+    /// Editor include some Editor overhead: compare before and after in the same conditions, and treat a FAIL as a
+    /// tradeoff to fix or to write down, not as a law.
+    /// </summary>
+    public sealed class RenderBudgetProbe : TestRun
+    {
+        public enum Tier
+        {
+            Desktop,
+            Mobile,
+        }
+
+        [Serializable]
+        public struct Budget
+        {
+            public int drawCalls;
+            public int triangles;
+            public int meshes;
+            public int textures;
+            public int textureMemoryMB;
+            public int shadowLights;
+            public int shadowMapSize;
+            public int postPasses;
+
+            /// <summary>Starting contracts for the worst active-play view; adjust per game and say why.</summary>
+            public static Budget For(Tier tier) => tier == Tier.Mobile
+                ? new Budget { drawCalls = 150, triangles = 300000, meshes = 200, textures = 40, textureMemoryMB = 128, shadowLights = 1, shadowMapSize = 1024, postPasses = 1 }
+                : new Budget { drawCalls = 300, triangles = 750000, meshes = 300, textures = 60, textureMemoryMB = 256, shadowLights = 2, shadowMapSize = 2048, postPasses = 2 };
+        }
+
+        public Tier tier = Tier.Desktop;
+
+        [Tooltip("Use the numbers below instead of the tier's starting budget.")]
+        public bool customBudget;
+
+        public Budget budget = Budget.For(Tier.Desktop);
+
+        [Tooltip("Real seconds to let the scene settle before measuring.")]
+        public float warmupSeconds = 1.5f;
+
+        [Tooltip("Real seconds to measure for.")]
+        public float sampleSeconds = 3f;
+
+        [Tooltip("Ask play_test for a picture of the view that was measured.")]
+        public bool takePicture = true;
+
+        /// <summary>Post effects that cost passes of their own. The rest of the Volume stack shares one pass.</summary>
+        static readonly string[] HeavyPost = { "Bloom", "DepthOfField", "MotionBlur", "ScreenSpaceLensFlare" };
+
+        sealed class Counter
+        {
+            public readonly string Key;
+            public long Max;
+            ProfilerRecorder recorder;
+            double sum;
+            int samples;
+
+            /// <summary>
+            /// Counter names changed between Unity versions: the first one this Editor has is used. A recorder
+            /// started on a name it does not have still reads 0, so <paramref name="known"/> is asked first.
+            /// </summary>
+            public Counter(string key, HashSet<string> known, ProfilerCategory category, params string[] names)
+            {
+                Key = key;
+                foreach (var name in names)
+                {
+                    if (!known.Contains(category.Name + "/" + name)) continue;
+                    recorder = ProfilerRecorder.StartNew(category, name);
+                    Valid = true;
+                    return;
+                }
+            }
+
+            /// <summary>This Editor has the counter. Still true after Dispose, when the numbers are read.</summary>
+            public bool Valid { get; private set; }
+            public double Average => samples > 0 ? sum / samples : 0.0;
+
+            public void Sample()
+            {
+                if (!recorder.Valid) return;
+                var value = recorder.LastValue;
+                if (value > Max) Max = value;
+                sum += value;
+                samples++;
+            }
+
+            public void Dispose()
+            {
+                if (recorder.Valid) recorder.Dispose();
+            }
+        }
+
+        protected override IEnumerator Run()
+        {
+            var limits = customBudget ? budget : Budget.For(tier);
+            var label = tier == Tier.Mobile ? "mobile" : "desktop";
+
+            var known = new HashSet<string>();
+            var handles = new List<ProfilerRecorderHandle>();
+            ProfilerRecorderHandle.GetAvailable(handles);
+            foreach (var handle in handles)
+            {
+                // By category too: other categories reuse the names (UI Toolkit has a "Batches Count" of its own).
+                var description = ProfilerRecorderHandle.GetDescription(handle);
+                known.Add(description.Category.Name + "/" + description.Name);
+            }
+
+            var drawCalls = new Counter("drawCalls", known, ProfilerCategory.Render, "Draw Calls Count");
+            var batches = new Counter("batches", known, ProfilerCategory.Render, "Total Batches Count", "Batches Count");
+            var setPass = new Counter("setPassCalls", known, ProfilerCategory.Render, "SetPass Calls Count");
+            var triangles = new Counter("triangles", known, ProfilerCategory.Render, "Triangles Count");
+            var vertices = new Counter("vertices", known, ProfilerCategory.Render, "Vertices Count");
+            var shadowCasters = new Counter("shadowCasters", known, ProfilerCategory.Render, "Shadow Casters Count");
+            var textures = new Counter("texturesUsed", known, ProfilerCategory.Render, "Used Textures Count");
+            var textureBytes = new Counter("textureBytes", known, ProfilerCategory.Render, "Used Textures Bytes");
+            var renderTextureBytes = new Counter("renderTextureBytes", known, ProfilerCategory.Render, "Render Textures Bytes");
+            var mainThread = new Counter("mainThreadNs", known, ProfilerCategory.Internal, "Main Thread");
+            var gcAlloc = new Counter("gcAllocBytes", known, ProfilerCategory.Memory, "GC Allocated In Frame");
+            var all = new[] { drawCalls, batches, setPass, triangles, vertices, shadowCasters, textures, textureBytes, renderTextureBytes, mainThread, gcAlloc };
+
+            float frameSum = 0f, frameMax = 0f;
+            var frames = 0;
+            try
+            {
+                yield return RealSeconds(warmupSeconds);
+                var end = Time.realtimeSinceStartup + Mathf.Max(0.25f, sampleSeconds);
+                while (Time.realtimeSinceStartup < end)
+                {
+                    foreach (var counter in all) counter.Sample();
+                    frameSum += Time.unscaledDeltaTime;
+                    frameMax = Mathf.Max(frameMax, Time.unscaledDeltaTime);
+                    frames++;
+                    yield return null;
+                }
+            }
+            finally
+            {
+                foreach (var counter in all) counter.Dispose();
+            }
+
+            // What the scene itself says, whatever the profiler knows.
+            var meshes = new HashSet<Mesh>();
+            var materials = new HashSet<Material>();
+            var visible = 0;
+            foreach (var r in InScene<Renderer>())
+            {
+                if (!r.enabled || !r.isVisible) continue;
+                visible++;
+                foreach (var material in r.sharedMaterials)
+                    if (material != null) materials.Add(material);
+                if (r is SkinnedMeshRenderer skinned && skinned.sharedMesh != null) meshes.Add(skinned.sharedMesh);
+                else if (r.TryGetComponent<MeshFilter>(out var filter) && filter.sharedMesh != null) meshes.Add(filter.sharedMesh);
+            }
+            // Some Unity versions have the texture counters and never feed them: the materials in view stand in.
+            var inView = new HashSet<Texture>();
+            var ids = new List<int>();
+            foreach (var material in materials)
+            {
+                ids.Clear();
+                material.GetTexturePropertyNameIDs(ids);
+                foreach (var id in ids)
+                {
+                    var texture = material.GetTexture(id);
+                    if (texture != null) inView.Add(texture);
+                }
+            }
+            long inViewBytes = 0;
+            foreach (var texture in inView) inViewBytes += UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(texture);
+            var counted = textures.Valid && textures.Max > 0;
+            var textureCount = counted ? textures.Max : inView.Count;
+            var textureMB = textureBytes.Valid && textureBytes.Max > 0 ? textureBytes.Max / 1048576f : inViewBytes / 1048576f;
+
+            int lights = 0, shadowLights = 0;
+            foreach (var l in InScene<Light>())
+            {
+                if (!l.isActiveAndEnabled) continue;
+                var baked = l.bakingOutput.isBaked && l.bakingOutput.lightmapBakeType == LightmapBakeType.Baked;
+                if (baked) continue;
+                lights++;
+                if (l.shadows != LightShadows.None) shadowLights++;
+            }
+            var pipeline = GraphicsSettings.currentRenderPipeline;
+            var postNames = new List<string>();
+            var postPasses = CountPostPasses(postNames);
+
+            Info("tier", label);
+            Info("pipeline", pipeline != null ? pipeline.GetType().Name : "Built-in");
+            Info("screen", $"{Screen.width}x{Screen.height}");
+            Info("colorSpace", QualitySettings.activeColorSpace);
+            Info("framesMeasured", frames);
+            foreach (var counter in new[] { drawCalls, batches, setPass, triangles, vertices, shadowCasters })
+            {
+                if (counter.Valid) Info(counter.Key, $"{counter.Max} worst, {counter.Average:0} average");
+                else Info(counter.Key, "not available: this Editor has no such counter, or it is not drawing (batch mode)");
+            }
+            Info("texturesUsed", counted ? $"{textureCount}" : $"{textureCount} on the materials in view (this Unity version does not count them itself)");
+            Info("textureMemoryMB", Num(textureMB));
+            if (renderTextureBytes.Valid) Info("renderTextureMemoryMB", Num(renderTextureBytes.Max / 1048576f));
+            Info("visibleRenderers", visible);
+            Info("meshesInView", meshes.Count);
+            Info("materialsInView", materials.Count);
+            Info("realtimeLights", lights);
+            Info("shadowCastingLights", shadowLights);
+            Info("postOverrides", postNames.Count > 0 ? string.Join(",", postNames) : "none");
+            if (frames > 0)
+            {
+                Info("frameMs", $"{Num(frameSum / frames * 1000f)} average, {Num(frameMax * 1000f)} worst");
+                Info("fps", Num(frames / Mathf.Max(1e-4f, frameSum)));
+            }
+            if (mainThread.Valid) Info("mainThreadMs", $"{Num((float)(mainThread.Average / 1e6))} average, {Num(mainThread.Max / 1e6f)} worst");
+            if (gcAlloc.Valid) Info("gcAllocBytesPerFrame", $"{gcAlloc.Average:0} average, {gcAlloc.Max} worst");
+
+            var shadowMap = AsNumber(Read(pipeline, "mainLightShadowmapResolution"));
+            var renderScale = AsNumber(Read(pipeline, "renderScale"));
+            if (pipeline != null)
+            {
+                Info("hdr", Read(pipeline, "supportsHDR") ?? "unknown");
+                Info("msaa", Read(pipeline, "msaaSampleCount") ?? "unknown");
+                Info("shadowDistance", Read(pipeline, "shadowDistance") ?? "unknown");
+                if (renderScale > 0f) Info("renderScale", Num(renderScale));
+            }
+            else
+            {
+                Info("shadowResolution", QualitySettings.shadowResolution);
+                Info("shadowDistance", Num(QualitySettings.shadowDistance));
+            }
+
+            Check(frames > 0 && drawCalls.Valid && drawCalls.Max > 0, "the scene rendered while it was measured",
+                "no draw calls were counted: is a camera rendering, and is the Game view open?");
+            CheckAtMost(drawCalls.Max, limits.drawCalls, $"draw calls within the {label} budget");
+            CheckAtMost(triangles.Max, limits.triangles, $"triangles within the {label} budget");
+            CheckAtMost(meshes.Count, limits.meshes, $"meshes in view within the {label} budget");
+            CheckAtMost(textureCount, limits.textures, $"textures in use within the {label} budget");
+            CheckAtMost(textureMB, limits.textureMemoryMB, $"texture memory (MB) within the {label} budget");
+            CheckAtMost(shadowLights, limits.shadowLights, $"shadow-casting lights within the {label} budget");
+            if (shadowMap > 0f) CheckAtMost(shadowMap, limits.shadowMapSize, $"main shadow map size within the {label} budget");
+            CheckAtMost(postPasses, limits.postPasses, $"post-processing passes within the {label} budget");
+            if (renderScale > 0f) CheckAtMost(renderScale, 1f, "render scale is not above the screen's own resolution");
+
+            // The row closest to (or furthest past) its limit is where the next saving is.
+            var tightest = "drawCalls";
+            var worst = drawCalls.Max / (float)Mathf.Max(1, limits.drawCalls);
+            void Weigh(string key, float actual, float limit)
+            {
+                var share = actual / Mathf.Max(1f, limit);
+                if (share <= worst) return;
+                worst = share;
+                tightest = key;
+            }
+            Weigh("triangles", triangles.Max, limits.triangles);
+            Weigh("meshesInView", meshes.Count, limits.meshes);
+            Weigh("texturesUsed", textureCount, limits.textures);
+            Weigh("textureMemoryMB", textureMB, limits.textureMemoryMB);
+            Weigh("shadowCastingLights", shadowLights, limits.shadowLights);
+            Info("tightestRow", $"{tightest} at {Num(worst * 100f)}% of its budget");
+
+            if (takePicture) yield return Capture($"render budget view ({label})");
+        }
+
+        /// <summary>
+        /// Active objects of a type in the loaded scenes. Unity renamed its scene-search calls more than once between
+        /// 2022.3 and 6.x; this one exists, without a deprecation warning, in all of them.
+        /// </summary>
+        static IEnumerable<T> InScene<T>() where T : Component
+        {
+            foreach (var item in Resources.FindObjectsOfTypeAll<T>())
+                if (item != null && item.gameObject.scene.IsValid() && item.gameObject.activeInHierarchy) yield return item;
+        }
+
+        static object Read(object target, string member)
+        {
+            if (target == null) return null;
+            try
+            {
+                var type = target.GetType();
+                var property = type.GetProperty(member, BindingFlags.Public | BindingFlags.Instance);
+                if (property != null && property.CanRead) return property.GetValue(target);
+                var field = type.GetField(member, BindingFlags.Public | BindingFlags.Instance);
+                return field != null ? field.GetValue(target) : null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        static float AsNumber(object value)
+        {
+            if (value == null) return 0f;
+            try
+            {
+                return Convert.ToSingle(value, System.Globalization.CultureInfo.InvariantCulture);
+            }
+            catch (Exception)
+            {
+                return 0f;
+            }
+        }
+
+        /// <summary>
+        /// The active Volume overrides in the scene, by name, and how many of them cost passes of their own. Read by
+        /// reflection so this script compiles on any render pipeline, with or without the Volume framework.
+        /// </summary>
+        static int CountPostPasses(List<string> names)
+        {
+            var volumeType = Type.GetType("UnityEngine.Rendering.Volume, Unity.RenderPipelines.Core.Runtime");
+            if (volumeType == null) return 0;
+            var heavy = 0;
+            foreach (var volume in Resources.FindObjectsOfTypeAll(volumeType))
+            {
+                if (!(volume is Behaviour behaviour) || !behaviour.isActiveAndEnabled || !behaviour.gameObject.scene.IsValid()) continue;
+                if (!(Read(Read(volume, "sharedProfile"), "components") is IEnumerable components)) continue;
+                foreach (var component in components)
+                {
+                    if (component == null || !(Read(component, "active") is bool active) || !active) continue;
+                    var name = component.GetType().Name;
+                    if (names.Contains(name)) continue;
+                    names.Add(name);
+                    if (Array.IndexOf(HeavyPost, name) >= 0) heavy++;
+                }
+            }
+            return heavy;
+        }
+    }
+}

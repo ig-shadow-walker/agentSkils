@@ -1,0 +1,134 @@
+// Ground vortex / telegraph / shockwave disc / scorch, for VfxGeometry.PolarRing (U = angle, V = radius).
+// The noise is carried along a curl flowmap in two half-cycle phases that cross-fade, so it never loops with a pop;
+// energy runs through a four-stop ramp (dark backing → body → inner → hot core), and _Dissolve erodes the shape
+// behind a hot edge. Universal Render Pipeline. Save as VfxGroundVortex.shader.
+Shader "Game/VFX/Ground Vortex"
+{
+    Properties
+    {
+        [NoScaleOffset] _NoiseTex ("Noise Atlas", 2D) = "gray" {}
+        [NoScaleOffset] _FlowTex ("Curl Flowmap", 2D) = "gray" {}
+        _UseFlow ("Advect With Flowmap (0 or 1)", Float) = 1
+        _FlowStrength ("Flow Strength", Range(0, 0.5)) = 0.14
+        _VfxTime ("Effect Time", Float) = 0
+        _Opacity ("Opacity", Range(0, 1)) = 1
+        _Dissolve ("Dissolve", Range(0, 1.2)) = 0
+        _SwirlTwist ("Swirl Twist", Float) = 2.6
+        _SpinSpeed ("Spin Speed", Float) = 1.6
+        _RadialSpeed ("Radial Speed", Float) = 0.45
+        _ScaleUV ("Noise Scale (U, V)", Vector) = (3, 1.8, 0, 0)
+        _Fades ("Inner Fade, Outer Fade", Vector) = (0.08, 0.96, 0, 0)
+        _Serration ("Edge Serration", Range(0, 1)) = 0.22
+        _HdrBoost ("HDR Boost", Range(0, 6)) = 1.25
+        _ColorOuter ("Dark Backing", Color) = (0.024, 0.29, 0.37, 1)
+        _ColorMid ("Body", Color) = (0.086, 0.78, 0.57, 1)
+        _ColorInner ("Inner", Color) = (0.85, 0.92, 0.33, 1)
+        _ColorHot ("Hot Core", Color) = (0.96, 1, 0.89, 1)
+        [Enum(UnityEngine.Rendering.BlendMode)] _SrcBlend ("Source Blend", Float) = 5
+        [Enum(UnityEngine.Rendering.BlendMode)] _DstBlend ("Destination Blend", Float) = 10
+    }
+    SubShader
+    {
+        Tags { "RenderPipeline" = "UniversalPipeline" "RenderType" = "Transparent" "Queue" = "Transparent" "IgnoreProjector" = "True" }
+        Pass
+        {
+            Name "Vfx"
+            Blend [_SrcBlend] [_DstBlend]
+            ZWrite Off
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex Vert
+            #pragma fragment Frag
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+
+            TEXTURE2D(_NoiseTex); SAMPLER(sampler_NoiseTex);
+            TEXTURE2D(_FlowTex);  SAMPLER(sampler_FlowTex);
+
+            CBUFFER_START(UnityPerMaterial)
+                float _UseFlow;
+                float _FlowStrength;
+                float _VfxTime;
+                float _Opacity;
+                float _Dissolve;
+                float _SwirlTwist;
+                float _SpinSpeed;
+                float _RadialSpeed;
+                float4 _ScaleUV;
+                float4 _Fades;
+                float _Serration;
+                float _HdrBoost;
+                float4 _ColorOuter;
+                float4 _ColorMid;
+                float4 _ColorInner;
+                float4 _ColorHot;
+            CBUFFER_END
+
+            struct Attributes
+            {
+                float4 positionOS : POSITION;
+                float2 uv : TEXCOORD0;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float2 uv : TEXCOORD0;
+                UNITY_VERTEX_OUTPUT_STEREO
+            };
+
+            Varyings Vert(Attributes input)
+            {
+                Varyings output;
+                UNITY_SETUP_INSTANCE_ID(input);
+                UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(output);
+                output.positionCS = TransformObjectToHClip(input.positionOS.xyz);
+                output.uv = input.uv;
+                return output;
+            }
+
+            float4 Frag(Varyings input) : SV_Target
+            {
+                float angle = input.uv.x;
+                float rad = saturate(input.uv.y);
+
+                // Every fractional power is guarded: one NaN pixel spreads through bloom and blacks the screen out.
+                float twist = pow(max(0.0001, 1.0 - rad), 1.35) * _SwirlTwist;
+                float2 baseUV = float2(angle * _ScaleUV.x + twist - _VfxTime * _SpinSpeed, rad * _ScaleUV.y + _VfxTime * _RadialSpeed);
+
+                // Two-phase flowmap advection: each phase stretches for half a cycle, and they cross-fade.
+                float2 flowVec = (SAMPLE_TEXTURE2D(_FlowTex, sampler_FlowTex, float2(angle * 2.0, rad * 1.5)).rg * 2.0 - 1.0) * _FlowStrength * step(0.5, _UseFlow);
+                float flowTime = _VfxTime * 0.65;
+                float p0 = frac(flowTime);
+                float p1 = frac(flowTime + 0.5);
+                float blend = abs(p0 * 2.0 - 1.0);
+                float4 n1 = lerp(SAMPLE_TEXTURE2D(_NoiseTex, sampler_NoiseTex, baseUV + flowVec * p0),
+                                 SAMPLE_TEXTURE2D(_NoiseTex, sampler_NoiseTex, baseUV + flowVec * p1), blend);
+
+                float2 warpUV = float2(
+                    angle * (_ScaleUV.x * 1.5) + twist * 1.3 - _VfxTime * (_SpinSpeed * 1.25) + (n1.r - 0.5) * 0.24,
+                    rad * (_ScaleUV.y * 1.35) - _VfxTime * (_RadialSpeed * 0.6) + (n1.g - 0.5) * 0.16);
+                float4 n2 = SAMPLE_TEXTURE2D(_NoiseTex, sampler_NoiseTex, warpUV);
+
+                float rDist = rad + (n2.g - 0.45) * _Serration + (n1.b - 0.4) * (_Serration * 0.65);
+                float radialMask = smoothstep(_Fades.x, _Fades.x + 0.14, rDist) * (1.0 - smoothstep(_Fades.y - 0.18, _Fades.y, rDist));
+
+                float energy = saturate(n1.r * 0.42 + n2.g * 0.36 + n1.b * 0.32) * radialMask;
+                float mask = smoothstep(_Dissolve, _Dissolve + 0.16, energy);
+                float erodeEdge = smoothstep(_Dissolve, _Dissolve + 0.04, energy) * (1.0 - smoothstep(_Dissolve + 0.04, _Dissolve + 0.16, energy));
+
+                float3 col = lerp(_ColorOuter.rgb, _ColorMid.rgb, smoothstep(0.14, 0.48, energy));
+                col = lerp(col, _ColorInner.rgb, smoothstep(0.48, 0.78, energy));
+                col = lerp(col, _ColorHot.rgb * _HdrBoost, smoothstep(0.78, 0.96, energy));
+                col += _ColorHot.rgb * erodeEdge * _HdrBoost * 0.85;
+
+                float alpha = saturate(mask * _Opacity);
+                clip(alpha - 0.01);
+                return float4(col, alpha);
+            }
+            ENDHLSL
+        }
+    }
+    Fallback Off
+}

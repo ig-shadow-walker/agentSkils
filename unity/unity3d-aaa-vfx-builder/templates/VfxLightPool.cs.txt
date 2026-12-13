@@ -1,0 +1,109 @@
+using UnityEngine;
+
+namespace Game.Vfx
+{
+    /// <summary>
+    /// The few real lights effects may use, made once and lent out: three on desktop, one on mobile, none on the low
+    /// tier. A light at rest is off, so nothing leaks into the scene between effects. An effect takes a slot, sets
+    /// the light every frame from its intensity curve, and gives the slot back when it ends.
+    /// Without a pool in the scene every call does nothing, and the effect simply has no light.
+    /// </summary>
+    [DisallowMultipleComponent]
+    public sealed class VfxLightPool : MonoBehaviour
+    {
+        public const int MaxLights = 3;
+
+        public static VfxLightPool Instance { get; private set; }
+
+        [Tooltip("Lights below this brightness are switched off rather than left on at nearly nothing.")]
+        public float offBelow = 0.01f;
+
+        readonly Light[] lights = new Light[MaxLights];
+        readonly bool[] taken = new bool[MaxLights];
+
+        /// <summary>Lights that are on right now.</summary>
+        public int ActiveCount
+        {
+            get
+            {
+                var n = 0;
+                for (var i = 0; i < MaxLights; i++)
+                    if (lights[i] != null && lights[i].enabled)
+                        n++;
+                return n;
+            }
+        }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics()
+        {
+            Instance = null;
+        }
+
+        void Awake()
+        {
+            if (Instance != null && Instance != this) return;
+            Instance = this;
+            for (var i = 0; i < MaxLights; i++)
+            {
+                var go = new GameObject($"VFX Light {i + 1}");
+                go.transform.SetParent(transform, false);
+                var l = go.AddComponent<Light>();
+                l.type = LightType.Point;
+                l.shadows = LightShadows.None;
+                l.intensity = 0f;
+                l.enabled = false;
+                lights[i] = l;
+            }
+        }
+
+        void OnDestroy()
+        {
+            if (Instance == this) Instance = null;
+        }
+
+        /// <summary>A slot to pass to <see cref="Set"/>, or -1 when the tier's lights are all in use (then go without).</summary>
+        public static int Acquire()
+        {
+            var pool = Instance;
+            if (pool == null) return -1;
+            var budget = Mathf.Min(MaxLights, VfxKit.LightBudget);
+            for (var i = 0; i < budget; i++)
+            {
+                if (pool.taken[i]) continue;
+                pool.taken[i] = true;
+                return i;
+            }
+            return -1;
+        }
+
+        /// <summary>Places and lights a slot. Brightness under the pool's floor, or a value that is not a number, switches it off.</summary>
+        public static void Set(int slot, Vector3 position, Color color, float intensity, float range)
+        {
+            var pool = Instance;
+            if (pool == null || slot < 0 || slot >= MaxLights || pool.lights[slot] == null) return;
+            var l = pool.lights[slot];
+            var on = VfxMath.IsFinite(intensity) && VfxMath.IsFinite(position) && intensity > pool.offBelow;
+            if (on)
+            {
+                l.transform.position = position;
+                l.color = color;
+                l.intensity = intensity;
+                l.range = Mathf.Max(0.1f, range);
+            }
+            else l.intensity = 0f;
+            if (l.enabled != on) l.enabled = on;
+        }
+
+        /// <summary>Switches the slot off and returns it. Safe to call with -1.</summary>
+        public static void Release(int slot)
+        {
+            var pool = Instance;
+            if (pool == null || slot < 0 || slot >= MaxLights) return;
+            pool.taken[slot] = false;
+            if (pool.lights[slot] == null) return;
+            pool.lights[slot].intensity = 0f;
+            pool.lights[slot].enabled = false;
+        }
+    }
+}

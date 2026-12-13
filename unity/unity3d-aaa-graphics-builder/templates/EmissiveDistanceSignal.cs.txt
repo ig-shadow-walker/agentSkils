@@ -1,0 +1,72 @@
+using UnityEngine;
+
+namespace Game.Rendering
+{
+    /// <summary>
+    /// Keeps a glowing signal readable at any distance: the glow gets stronger as the viewer gets further away, so
+    /// a far pickup or beacon is still a clear point of its own colour, while up close the form does the work.
+    /// The colour never changes, so the signal keeps its identity. For a handful of important signals: each
+    /// renderer it drives leaves the SRP Batcher, so dense repeated signals should swap between two shared
+    /// materials instead.
+    /// </summary>
+    public sealed class EmissiveDistanceSignal : MonoBehaviour
+    {
+        [Tooltip("The renderers that glow. Empty: every renderer under this object.")]
+        public Renderer[] renderers;
+
+        [ColorUsage(false)] public Color signal = new Color(0.09f, 0.88f, 1f);
+        public float nearDistance = 8f;
+        public float farDistance = 60f;
+        public float nearIntensity = 1.5f;
+        public float farIntensity = 4f;
+
+        [Tooltip("The shader's glow property: _EmissionColor on URP Lit and Standard, _EmissiveColor on HDRP Lit.")]
+        public string property = "_EmissionColor";
+
+        [Tooltip("Who is looking. Empty: the main camera.")]
+        public Transform viewer;
+
+        MaterialPropertyBlock block;
+        int propertyId;
+        float applied = -1f;
+
+        void OnEnable()
+        {
+            if (renderers == null || renderers.Length == 0) renderers = GetComponentsInChildren<Renderer>();
+            block = new MaterialPropertyBlock();
+            propertyId = Shader.PropertyToID(property);
+            applied = -1f;
+        }
+
+        void LateUpdate()
+        {
+            var from = viewer;
+            if (from == null)
+            {
+                var main = Camera.main;
+                if (main == null) return;
+                from = main.transform;
+            }
+            var distance = Vector3.Distance(from.position, transform.position);
+            var intensity = Mathf.Lerp(nearIntensity, farIntensity, Mathf.InverseLerp(nearDistance, farDistance, distance));
+            if (Mathf.Abs(intensity - applied) < 0.02f) return;
+            applied = intensity;
+            var glow = signal.linear * intensity;
+            glow.a = 1f;
+            foreach (var r in renderers)
+            {
+                if (r == null) continue;
+                r.GetPropertyBlock(block);
+                block.SetColor(propertyId, glow);
+                r.SetPropertyBlock(block);
+            }
+        }
+
+        void OnDisable()
+        {
+            if (renderers == null) return;
+            foreach (var r in renderers)
+                if (r != null) r.SetPropertyBlock(null);
+        }
+    }
+}

@@ -1,0 +1,163 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Game.Core
+{
+    /// <summary>The three curves that cover most feel work. 0 → 1 in, eased 0 → 1 out.</summary>
+    public static class Ease
+    {
+        public static readonly Func<float, float> InQuad = t => t * t;
+        public static readonly Func<float, float> OutCubic = t => 1f - Mathf.Pow(1f - t, 3f);
+
+        /// <summary>Goes past 1 near the end and settles back: that overshoot is the bounce.</summary>
+        public static readonly Func<float, float> OutBack = t =>
+        {
+            const float c1 = 1.70158f;
+            const float c3 = c1 + 1f;
+            return 1f + c3 * Mathf.Pow(t - 1f, 3f) + c1 * Mathf.Pow(t - 1f, 2f);
+        };
+    }
+
+    /// <summary>
+    /// Game feel in one line each: Feel.Shake(0.4f), Feel.Hitstop(0.07f), Feel.Squash(visual, 0.9f).
+    /// Feedback says what just happened; it must never hide what the player has to react to next. Give the strongest
+    /// events (death, explosion) the most, and the weakest (a pickup) a little.
+    /// </summary>
+    public static class Feel
+    {
+        /// <summary>The player asked for less motion: no camera shake, no FOV punch, no full-screen flash.</summary>
+        public static bool ReducedMotion;
+
+        static readonly Dictionary<Transform, Vector3> RestScale = new Dictionary<Transform, Vector3>();
+        static readonly List<Renderer> Renderers = new List<Renderer>();
+        static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
+        static readonly int ColorId = Shader.PropertyToID("_Color");
+        static readonly int EmissionId = Shader.PropertyToID("_EmissionColor");
+        static MaterialPropertyBlock block;
+
+        /// <summary>
+        /// Camera shake as trauma, 0–1, added up and capped at 1. The shake is trauma squared, so small events barely
+        /// move the camera and big ones snap it. Pickup 0.15, hit 0.4, explosion 0.7.
+        /// </summary>
+        public static void Shake(float trauma)
+        {
+            if (ReducedMotion || FeelCamera.Active == null) return;
+            FeelCamera.Active.AddTrauma(trauma);
+        }
+
+        /// <summary>A quick widening of the view that reads as speed or shock. +4 to +8 degrees on a boost, dash or hit.</summary>
+        public static void FovPunch(float degrees)
+        {
+            if (ReducedMotion || FeelCamera.Active == null) return;
+            FeelCamera.Active.PunchFov(degrees);
+        }
+
+        /// <summary>The world held almost still for a moment. 0.06–0.09 s, on heavy contact only.</summary>
+        public static void Hitstop(float seconds = 0.07f, float scale = 0.05f) => TimeControl.Hitstop(seconds, scale);
+
+        /// <summary>
+        /// Squash (below 1) or stretch (above 1) on Y, keeping the volume, then a bouncy settle back. 1.15 on a jump's
+        /// take-off, 0.9 on landing. Give it the mesh, not the object that carries the collider.
+        /// </summary>
+        public static void Squash(Transform target, float squashY = 0.85f, float seconds = 0.18f)
+        {
+            if (target == null) return;
+            var runner = FeelRunner.Instance;
+            runner.Stop(target);
+            if (!RestScale.TryGetValue(target, out var rest)) RestScale[target] = rest = target.localScale;
+            var sides = 1f / Mathf.Sqrt(Mathf.Max(0.01f, squashY));
+            runner.Run(seconds, t =>
+            {
+                var y = Mathf.LerpUnclamped(squashY, 1f, t);
+                var xz = Mathf.LerpUnclamped(sides, 1f, t);
+                target.localScale = new Vector3(rest.x * xz, rest.y * y, rest.z * xz);
+            }, Ease.OutBack, () =>
+            {
+                target.localScale = rest;
+                RestScale.Remove(target);
+            }, target);
+        }
+
+        /// <summary>
+        /// The thing that was hit lights up and fades back. Through a property block, so the material asset and
+        /// everything else that shares it are untouched. Works on URP/HDRP Lit (_BaseColor) and Standard (_Color).
+        /// </summary>
+        public static void Flash(Renderer renderer, Color color, float seconds = 0.22f)
+        {
+            if (renderer == null || renderer.sharedMaterial == null) return;
+            var material = renderer.sharedMaterial;
+            var id = material.HasProperty(BaseColorId) ? BaseColorId : material.HasProperty(ColorId) ? ColorId : -1;
+            if (id < 0) return;
+            var from = material.GetColor(id);
+            var glows = material.HasProperty(EmissionId) && material.IsKeywordEnabled("_EMISSION");
+            var glow = glows ? material.GetColor(EmissionId) : Color.black;
+            block ??= new MaterialPropertyBlock();
+            var runner = FeelRunner.Instance;
+            runner.Stop(renderer);
+            runner.Run(seconds, t =>
+            {
+                renderer.GetPropertyBlock(block);
+                block.SetColor(id, Color.LerpUnclamped(color, from, t));
+                if (glows) block.SetColor(EmissionId, Color.LerpUnclamped(color * 2.4f, glow, t));
+                renderer.SetPropertyBlock(block);
+            }, Ease.OutCubic, () => renderer.SetPropertyBlock(null), renderer);
+        }
+
+        /// <summary>Flashes every renderer under <paramref name="root"/>.</summary>
+        public static void Flash(GameObject root, Color color, float seconds = 0.22f)
+        {
+            if (root == null) return;
+            root.GetComponentsInChildren(Renderers);
+            for (var i = 0; i < Renderers.Count; i++) Flash(Renderers[i], color, seconds);
+            Renderers.Clear();
+        }
+
+        /// <summary>A collected thing pops, rises and is gone, instead of blinking out. <paramref name="done"/> hides it.</summary>
+        public static void PickupPop(Transform target, Action done = null, float seconds = 0.28f)
+        {
+            if (target == null) return;
+            var runner = FeelRunner.Instance;
+            runner.Stop(target);
+            var start = target.localPosition;
+            var rest = target.localScale;
+            runner.Run(seconds, t =>
+            {
+                var pop = 1f + 0.6f * (1f - t);
+                var vanish = t < 0.7f ? 1f : 1f - (t - 0.7f) / 0.3f;
+                target.localScale = rest * (pop * vanish);
+                target.localPosition = start + Vector3.up * (t * 1.2f);
+            }, Ease.OutCubic, () =>
+            {
+                target.localScale = rest;
+                target.localPosition = start;
+                done?.Invoke();
+            }, target);
+        }
+
+        /// <summary>A full-screen flash for the biggest events only (an explosion, a death). About a tenth of a second.</summary>
+        public static void ScreenFlash(Color color, float seconds = 0.1f, float peakAlpha = 0.8f)
+        {
+            if (ReducedMotion) return;
+            FeelRunner.Instance.Flash(color, seconds, peakAlpha);
+        }
+
+        /// <summary>Gamepad rumble (Input System only). Light: 0.18 s at 0.3. Heavy: 0.25 s at 0.9.</summary>
+        public static void Rumble(float seconds, float strong = 0.6f, float weak = 0.3f) => FeelRunner.Instance.Rumble(seconds, strong, weak);
+
+        /// <summary>Drops the feedback still playing on a transform or renderer (before resetting it).</summary>
+        public static void Stop(UnityEngine.Object owner)
+        {
+            if (owner != null) FeelRunner.Instance.Stop(owner);
+        }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics()
+        {
+            ReducedMotion = false;
+            RestScale.Clear();
+            Renderers.Clear();
+            block = null;
+        }
+    }
+}

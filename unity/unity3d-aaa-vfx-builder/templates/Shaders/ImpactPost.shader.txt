@@ -1,0 +1,292 @@
+// The one full-screen pass every effect shares: shockwave refraction, heat haze, bubble refraction, gravitational
+// lensing, colour wash, flash, chromatic fringe and one-to-three-frame impact frames. Drawn by the Universal Render
+// Pipeline's Full Screen Pass renderer feature (injection point: After Rendering Post Processing, with the colour
+// buffer fetched), from a material made of this shader. The numbers are global shader values set by the ImpactPost
+// component; with all of them at zero the pass copies the screen and returns. Save as ImpactPost.shader.
+Shader "Hidden/Game/VFX/Impact Post"
+{
+    SubShader
+    {
+        Tags { "RenderPipeline" = "UniversalPipeline" }
+        ZWrite Off
+        ZTest Always
+        Cull Off
+        Blend Off
+
+        Pass
+        {
+            Name "ImpactPost"
+
+            HLSLPROGRAM
+            #pragma vertex VfxVert
+            #pragma fragment Frag
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "Packages/com.unity.render-pipelines.core/Runtime/Utilities/Blit.hlsl"
+
+            float _VfxPostTime;
+            float4 _VfxTargetUV;
+            float _VfxImpactFrame;
+            float _VfxImpactMode;
+            float _VfxImpactAngle;
+            float _VfxColorWash;
+            float4 _VfxWashColorA;
+            float4 _VfxWashColorB;
+            float _VfxChroma;
+            float _VfxFlash;
+            float _VfxShockwaveProgress;
+            float _VfxShockwaveStrength;
+            float _VfxHeatHaze;
+            float _VfxBubbleDistort;
+            float _VfxBubbleRadius;
+            float _VfxBlackHoleMass;
+            float _VfxBlackHoleRadius;
+
+            // The full-screen triangle. Its texture coordinates are the screen's own (0,0 bottom left, 1,1 top right),
+            // worked out here rather than from the blit scale, which not every version of the pipeline sets.
+            Varyings VfxVert(Attributes input)
+            {
+                Varyings output;
+                UNITY_SETUP_INSTANCE_ID(input);
+                UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(output);
+                output.positionCS = GetFullScreenTriangleVertexPosition(input.vertexID);
+                output.texcoord = GetFullScreenTriangleTexCoord(input.vertexID);
+                return output;
+            }
+
+            float VfxSq(float x)
+            {
+                return x * x;
+            }
+
+            float VfxHash11(float p)
+            {
+                p = frac(p * 0.1031);
+                p *= p + 33.33;
+                p *= p + p;
+                return frac(p);
+            }
+
+            float2 VfxHash22(float2 p)
+            {
+                p = float2(dot(p, float2(127.1, 311.7)), dot(p, float2(269.5, 183.3)));
+                return frac(sin(p) * 43758.5453);
+            }
+
+            float VfxWrap(float x, float period)
+            {
+                return x - period * floor(x / period);
+            }
+
+            float VfxAngularNoise(float ang, float freq, float seed)
+            {
+                float x = (ang / 6.2831853 + 0.5) * freq;
+                float i = floor(x);
+                float f = frac(x);
+                float u = f * f * (3.0 - 2.0 * f);
+                float a = VfxHash11(VfxWrap(i, freq) + seed * 37.0);
+                float b = VfxHash11(VfxWrap(i + 1.0, freq) + seed * 37.0);
+                return lerp(a, b, u);
+            }
+
+            float VfxVoronoiCrack(float2 x)
+            {
+                float2 n = floor(x);
+                float2 f = frac(x);
+                float md = 8.0;
+                float2 mr = float2(0.0, 0.0);
+                for (int j = -1; j <= 1; j++)
+                {
+                    for (int i = -1; i <= 1; i++)
+                    {
+                        float2 g = float2(float(i), float(j));
+                        float2 r = g + VfxHash22(n + g) - f;
+                        float d = dot(r, r);
+                        if (d < md)
+                        {
+                            md = d;
+                            mr = r;
+                        }
+                    }
+                }
+                md = 8.0;
+                for (int k = -1; k <= 1; k++)
+                {
+                    for (int l = -1; l <= 1; l++)
+                    {
+                        float2 g = float2(float(l), float(k));
+                        float2 r = g + VfxHash22(n + g) - f;
+                        float2 across = r - mr;
+                        float len2 = dot(across, across);
+                        if (len2 > 0.0001)
+                            md = min(md, dot(0.5 * (mr + r), across / sqrt(len2)));
+                    }
+                }
+                return md;
+            }
+
+            float VfxSpeedLines(float ang, float r, float seed)
+            {
+                float l1 = VfxAngularNoise(ang, 160.0, 2.0 + seed);
+                float l2 = VfxAngularNoise(ang, 320.0, 8.0 + seed);
+                float amount = saturate(l1 * 0.5 + l2 * 0.65);
+                return amount * amount * amount * smoothstep(0.12, 0.36, r);
+            }
+
+            // Explicit mip 0: no screen-space derivatives, so sampling inside branches is well defined.
+            float3 VfxScene(float2 uv)
+            {
+                return SAMPLE_TEXTURE2D_X_LOD(_BlitTexture, sampler_LinearClamp, clamp(uv, 0.001, 0.999), 0).rgb;
+            }
+
+            float4 Frag(Varyings input) : SV_Target
+            {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+                float2 screenUV = input.texcoord;
+
+                // Dormant fast path: one fetch when no effect is asking for anything.
+                float activeSum = _VfxImpactFrame + _VfxColorWash + _VfxChroma + _VfxFlash +
+                                  _VfxShockwaveStrength + _VfxHeatHaze + _VfxBubbleDistort + _VfxBlackHoleMass;
+                if (activeSum <= 0.001)
+                    return float4(SAMPLE_TEXTURE2D_X_LOD(_BlitTexture, sampler_LinearClamp, screenUV, 0).rgb, 1.0);
+
+                float aspect = _ScreenParams.x / max(_ScreenParams.y, 1.0);
+                float3 washA = _VfxWashColorA.rgb;
+                float3 washB = _VfxWashColorB.rgb;
+
+                float2 uv = screenUV;
+                float2 toTarget = uv - _VfxTargetUV.xy;
+                float2 toAspect = float2(toTarget.x * aspect, toTarget.y);
+                float r = length(toAspect);
+                float ang = atan2(toAspect.y, toAspect.x + 1e-6);
+                float2 radDir = (r > 1e-4) ? (toTarget / max(length(toTarget), 1e-4)) : float2(0.0, 0.0);
+
+                // 1. Expanding radial shockwave refraction.
+                float shockCa = 0.0;
+                if (_VfxShockwaveStrength > 0.001 && _VfxShockwaveProgress > 0.001 && _VfxShockwaveProgress < 0.999)
+                {
+                    float waveR = _VfxShockwaveProgress * 1.15;
+                    float distWave = r - waveR;
+                    float waveBand = exp(-VfxSq(distWave / 0.065));
+                    float fadeWave = (1.0 - _VfxShockwaveProgress) * _VfxShockwaveStrength;
+                    uv += radDir * sin(distWave * 42.0) * waveBand * 0.024 * fadeWave;
+                    shockCa = waveBand * fadeWave * 0.014;
+                }
+
+                // 2. Thermal heat haze around the target.
+                if (_VfxHeatHaze > 0.001)
+                {
+                    float heatMask = exp(-r * r * 5.2) * _VfxHeatHaze;
+                    float hX = sin(uv.y * 58.0 - _VfxPostTime * 14.0 + uv.x * 16.0);
+                    float hY = cos(uv.x * 46.0 - _VfxPostTime * 11.5);
+                    uv += float2(hX, hY) * 0.0038 * heatMask;
+                }
+
+                // 3. Spherical lens refraction: shields, stasis bubbles.
+                if (_VfxBubbleDistort > 0.001 && r < _VfxBubbleRadius * 1.08)
+                {
+                    float normR = saturate(r / max(_VfxBubbleRadius, 0.001));
+                    float lens = sin(normR * 3.14159265);
+                    uv -= toTarget * (lens * lens * 0.048 * _VfxBubbleDistort * (1.0 + 0.45 * normR));
+                }
+
+                // 4. Gravitational lensing: light bends around a black centre with a bright ring.
+                float bhPhoton = 0.0;
+                float bhCoreMask = 0.0;
+                if (_VfxBlackHoleMass > 0.001)
+                {
+                    float rs = max(_VfxBlackHoleRadius, 0.02);
+                    float outside = smoothstep(rs * 0.72, rs * 1.08, r);
+                    float bend = (rs * rs * 1.65 * _VfxBlackHoleMass) / max(r * r + rs * 0.25, 0.004);
+                    uv -= radDir * min(bend, 0.22) * outside;
+                    bhPhoton = exp(-VfxSq((r - rs * 1.06) / max(rs * 0.16, 0.005))) * _VfxBlackHoleMass;
+                    bhCoreMask = (1.0 - smoothstep(rs * 0.68, rs * 0.96, r)) * _VfxBlackHoleMass;
+                }
+
+                // The scene, with radial chromatic fringe when asked for.
+                float totalCa = _VfxChroma + shockCa;
+                float3 col = float3(0.0, 0.0, 0.0);
+                if (totalCa > 0.0005)
+                {
+                    float2 caOff = radDir * totalCa;
+                    col.r = VfxScene(uv + caOff).r;
+                    col.g = VfxScene(uv).g;
+                    col.b = VfxScene(uv - caOff).b;
+                }
+                else
+                {
+                    col = VfxScene(uv);
+                }
+
+                if (bhCoreMask > 0.001) col *= (1.0 - saturate(bhCoreMask));
+                if (bhPhoton > 0.001) col += lerp(washA, washB, 0.5) * bhPhoton * 1.65;
+
+                // 5. Colour wash and a brief radial flash.
+                if (_VfxColorWash > 0.001)
+                {
+                    float3 wash = lerp(washA, washB, smoothstep(0.1, 0.9, screenUV.x + screenUV.y * 0.35));
+                    col = lerp(col, col * wash * 1.35 + wash * 0.14, clamp(_VfxColorWash, 0.0, 0.85));
+                }
+                if (_VfxFlash > 0.001)
+                {
+                    float radialFlash = exp(-r * r * 2.2) * _VfxFlash;
+                    col += lerp(washB, float3(1.0, 1.0, 1.0), 0.6) * radialFlash * 0.85;
+                }
+
+                // 6. Graphic impact frames, held for one to three frames.
+                if (_VfxImpactFrame > 0.001)
+                {
+                    float lum = dot(col, float3(0.299, 0.587, 0.114));
+                    float streaks = VfxSpeedLines(ang, r, floor(_VfxImpactMode + 0.5));
+                    float3 impactCol = col;
+
+                    if (_VfxImpactMode < 0.5)
+                    {
+                        // Mode 0: shattered clockwork dial inversion.
+                        float dial = exp(-VfxSq((r - 0.34) * 42.0)) + exp(-VfxSq((r - 0.44) * 34.0));
+                        float ticks = smoothstep(0.94, 0.99, cos(ang * 12.0)) * smoothstep(0.32, 0.36, r) * (1.0 - smoothstep(0.42, 0.46, r));
+                        float ink = step(0.38, 1.0 - lum);
+                        impactCol = lerp(float3(0.03, 0.04, 0.06), washB, ink) + washA * (dial + ticks + streaks * 0.9);
+                    }
+                    else if (_VfxImpactMode < 1.5)
+                    {
+                        // Mode 1: diagonal slash cut, one side inverted.
+                        float ca = cos(_VfxImpactAngle);
+                        float sa = sin(_VfxImpactAngle);
+                        float2 rot = float2(toAspect.x * ca - toAspect.y * sa, toAspect.x * sa + toAspect.y * ca);
+                        float cut = exp(-abs(rot.y) * 55.0);
+                        float sideInvert = step(0.0, rot.y);
+                        float3 hi = lerp(float3(0.04, 0.01, 0.02), washA, step(0.32, lum));
+                        impactCol = lerp(hi, 1.0 - hi, sideInvert * 0.78) + float3(1.0, 1.0, 1.0) * cut * 1.8 + washB * streaks * 0.8;
+                    }
+                    else if (_VfxImpactMode < 2.5)
+                    {
+                        // Mode 2: pitch-black eclipse with a corona.
+                        float sun = 1.0 - smoothstep(0.18, 0.21, r);
+                        float corona = exp(-VfxSq((r - 0.22) * 18.0)) * (1.2 + streaks * 2.2);
+                        impactCol = lerp(float3(0.02, 0.015, 0.03), washA * 1.4, saturate(corona + streaks * 0.7)) * (1.0 - sun);
+                    }
+                    else if (_VfxImpactMode < 3.5)
+                    {
+                        // Mode 3: shattered crystal fracture.
+                        float crack = 1.0 - smoothstep(0.01, 0.06, VfxVoronoiCrack(toAspect * 6.5));
+                        impactCol = lerp(float3(0.03, 0.07, 0.14), washA, step(0.42, lum)) +
+                                    lerp(washB, float3(1.0, 1.0, 1.0), 0.7) * (crack * 1.5 + streaks * 0.65);
+                    }
+                    else
+                    {
+                        // Mode 4: high-voltage scan glitch inversion.
+                        float scan = step(0.5, frac(screenUV.y * 90.0 + _VfxPostTime * 20.0));
+                        float3 inv = float3(1.0, 1.0, 1.0) - col;
+                        impactCol = lerp(inv * washA * 1.5, float3(0.02, 0.03, 0.08), scan * 0.55) + washB * streaks * 1.15;
+                    }
+
+                    col = lerp(col, impactCol, saturate(_VfxImpactFrame));
+                }
+
+                return float4(max(col, 0.0), 1.0);
+            }
+            ENDHLSL
+        }
+    }
+    Fallback Off
+}

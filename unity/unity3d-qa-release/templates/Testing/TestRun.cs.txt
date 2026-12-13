@@ -1,0 +1,217 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using UnityEngine;
+
+namespace Game.Testing
+{
+    /// <summary>
+    /// Base class for a play test the agent runs with play_test. Write a subclass, put it on an object in the scene,
+    /// and do the checking in <see cref="Run"/>: each check logs "[ZettaTest] PASS: name" or
+    /// "[ZettaTest] FAIL: name — why", numbers go out as "[ZettaTest] INFO: key=value", <see cref="Capture"/> asks for
+    /// a named picture of the Game view, and "[ZettaTest] DONE" ends the run when Run returns.
+    ///
+    /// A subclass must not declare Start or OnDestroy: Unity would call those instead of the ones here, and the
+    /// test would never run. Use Awake and OnDisable for its own setup and cleanup.
+    ///
+    /// The same file ships with several Zetta skills. Keep one copy in the project (Assets/Scripts/Testing/).
+    /// </summary>
+    public abstract class TestRun : MonoBehaviour
+    {
+        const string Tag = "[ZettaTest]";
+
+        [Tooltip("Real seconds before the run gives up, fails and logs DONE.")]
+        public float timeout = 45f;
+
+        [Tooltip("End the run at the first failed check.")]
+        public bool stopOnFail;
+
+        public int Passed { get; private set; }
+        public int Failed { get; private set; }
+
+        /// <summary>False once a picture was asked for and nothing answered: an Editor without named pictures.</summary>
+        public bool NamedPictures { get; private set; } = true;
+
+        bool captured;
+        bool stop;
+        bool done;
+
+        /// <summary>The test itself. Yield as in any coroutine; yield the helpers below to wait, expect and picture.</summary>
+        protected abstract IEnumerator Run();
+
+        IEnumerator Start()
+        {
+            Application.logMessageReceived += OnLog;
+            var began = Time.realtimeSinceStartup;
+            yield return null; // every Awake and Start in the scene has run
+
+            // Run() is stepped by hand, nested routines included, so an exception anywhere in it still ends in DONE
+            // instead of a play test that sits until its time runs out.
+            var stack = new Stack<IEnumerator>();
+            stack.Push(Run());
+            while (stack.Count > 0 && !stop)
+            {
+                if (Time.realtimeSinceStartup - began > timeout)
+                {
+                    Fail("finished in time", $"still running after {timeout:0} s");
+                    break;
+                }
+                var top = stack.Peek();
+                bool more;
+                object current = null;
+                try
+                {
+                    more = top.MoveNext();
+                    if (more) current = top.Current;
+                }
+                catch (Exception e)
+                {
+                    Fail("ran without an exception", $"{e.GetType().Name}: {e.Message}");
+                    Debug.LogException(e);
+                    break;
+                }
+                if (!more)
+                {
+                    stack.Pop();
+                    continue;
+                }
+                if (current is IEnumerator nested)
+                {
+                    stack.Push(nested);
+                    continue;
+                }
+                yield return current;
+            }
+            Finish();
+        }
+
+        void OnDestroy()
+        {
+            Application.logMessageReceived -= OnLog;
+        }
+
+        void OnLog(string message, string stackTrace, LogType type)
+        {
+            if (message != null && message.StartsWith(Tag + " CAPTURED", StringComparison.Ordinal)) captured = true;
+        }
+
+        void Finish()
+        {
+            if (done) return;
+            done = true;
+            Debug.Log($"{Tag} DONE");
+        }
+
+        // ─── checks ──────────────────────────────────────────────────────────────
+
+        protected void Pass(string name)
+        {
+            Passed++;
+            Debug.Log($"{Tag} PASS: {name}");
+        }
+
+        protected void Fail(string name, string why = null)
+        {
+            Failed++;
+            Debug.Log(string.IsNullOrEmpty(why) ? $"{Tag} FAIL: {name}" : $"{Tag} FAIL: {name} — {why}");
+            if (stopOnFail) stop = true;
+        }
+
+        /// <summary>PASS when <paramref name="ok"/>, FAIL with <paramref name="why"/> otherwise. Returns ok.</summary>
+        protected bool Check(bool ok, string name, string why = null)
+        {
+            if (ok) Pass(name);
+            else Fail(name, why);
+            return ok;
+        }
+
+        protected bool CheckNear(float actual, float expected, float tolerance, string name) =>
+            Check(Mathf.Abs(actual - expected) <= tolerance, name, $"expected {Num(expected)} ± {Num(tolerance)}, got {Num(actual)}");
+
+        protected bool CheckAtMost(float actual, float limit, string name) =>
+            Check(actual <= limit, name, $"{Num(actual)} is over the limit of {Num(limit)}");
+
+        protected bool CheckAtLeast(float actual, float floor, string name) =>
+            Check(actual >= floor, name, $"{Num(actual)} is under the floor of {Num(floor)}");
+
+        /// <summary>A number or fact for the report: "[ZettaTest] INFO: drawCalls=212".</summary>
+        protected void Info(string key, object value) =>
+            Debug.Log($"{Tag} INFO: {key}={Convert.ToString(value, CultureInfo.InvariantCulture)}");
+
+        protected void Info(string text) => Debug.Log($"{Tag} INFO: {text}");
+
+        protected static string Num(float value) => value.ToString("0.###", CultureInfo.InvariantCulture);
+
+        // ─── waiting ─────────────────────────────────────────────────────────────
+
+        /// <summary>True when the last <see cref="Until"/> or <see cref="Expect"/> saw its condition hold.</summary>
+        protected bool Held { get; private set; }
+
+        /// <summary>Waits until the condition holds, or for <paramref name="seconds"/> of real time. Then read <see cref="Held"/>.</summary>
+        protected IEnumerator Until(Func<bool> condition, float seconds)
+        {
+            var end = Time.realtimeSinceStartup + seconds;
+            Held = condition();
+            while (!Held && Time.realtimeSinceStartup < end)
+            {
+                yield return null;
+                Held = condition();
+            }
+        }
+
+        /// <summary>Waits as <see cref="Until"/> does, then logs PASS or FAIL under <paramref name="name"/>.</summary>
+        protected IEnumerator Expect(Func<bool> condition, float seconds, string name, Func<string> why = null)
+        {
+            yield return Until(condition, seconds);
+            Check(Held, name, Held ? null : (why != null ? why() : $"not within {Num(seconds)} s"));
+        }
+
+        /// <summary>Game time, which pauses and hit-stops with the game.</summary>
+        protected static IEnumerator Seconds(float seconds)
+        {
+            yield return new WaitForSeconds(seconds);
+        }
+
+        /// <summary>Real time, which runs while the game is paused.</summary>
+        protected static IEnumerator RealSeconds(float seconds)
+        {
+            var end = Time.realtimeSinceStartup + seconds;
+            while (Time.realtimeSinceStartup < end) yield return null;
+        }
+
+        protected static IEnumerator Frames(int frames)
+        {
+            for (var i = 0; i < frames; i++) yield return null;
+        }
+
+        // ─── pictures ────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A named picture of the Game view for the agent, taken by play_test at this moment. <paramref name="shape"/>
+        /// pictures another screen shape, as "9x16" or "16x9"; leave it out for the Game view's own. Time is held
+        /// still until the picture is taken. play_test returns at most four pictures, so choose the moments that
+        /// prove something. Run play_test with captures: 0 when the test names its pictures.
+        /// </summary>
+        protected IEnumerator Capture(string name, string shape = null)
+        {
+            yield return null; // the frame that shows this state has been drawn
+            var scale = Time.timeScale;
+            Time.timeScale = 0f;
+            captured = false;
+            Debug.Log(string.IsNullOrEmpty(shape) ? $"{Tag} CAPTURE: {name}" : $"{Tag} CAPTURE {shape}: {name}");
+            if (NamedPictures)
+            {
+                var end = Time.realtimeSinceStartup + 2f;
+                while (!captured && Time.realtimeSinceStartup < end) yield return null;
+                if (!captured)
+                {
+                    NamedPictures = false;
+                    Info("No named pictures: this Zetta 3D plugin does not answer CAPTURE lines. Use play_test's timed captures instead, or update the plugin.");
+                }
+            }
+            // Put time back only if it is still held: the game may have changed it itself meanwhile (a hit-stop ending).
+            if (Time.timeScale == 0f) Time.timeScale = scale;
+        }
+    }
+}

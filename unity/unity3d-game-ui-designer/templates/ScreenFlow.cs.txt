@@ -1,0 +1,357 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Events;
+using UnityEngine.EventSystems;
+using UnityEngine.UI;
+
+namespace Game.UI
+{
+    public enum UiScreen
+    {
+        None,
+        Title,
+        Playing,
+        Paused,
+        Settings,
+        Won,
+        Lost,
+        Loading,
+    }
+
+    /// <summary>
+    /// Which screen is up: title, the HUD while playing, pause, settings, won, lost, loading. Buttons call the
+    /// Press… methods, which raise a request (a C# event and a UnityEvent) for the game to act on; the game calls
+    /// <see cref="Show"/> when its state has really changed. With <see cref="followGame"/> off the screens also
+    /// change on their own, which is enough for a game that has no flow code yet.
+    ///
+    /// It owns the things that go wrong around menus: one screen takes input at a time, a hidden screen blocks no
+    /// clicks, pause holds Time.timeScale and gives it back, a controller always has a selected button to move
+    /// from, and nothing stays selected during play (or Submit would press a button nobody can see).
+    /// </summary>
+    public class ScreenFlow : MonoBehaviour
+    {
+        [Serializable]
+        public class Entry
+        {
+            public UiScreen screen;
+            public CanvasGroup group;
+            [Tooltip("Selected when the screen opens: the primary action (Resume, Retry, Play).")]
+            public Selectable firstSelected;
+            [NonSerialized] public float alpha;
+        }
+
+        public List<Entry> screens = new List<Entry>();
+
+        [Tooltip("The HUD's CanvasGroup: shown while playing, dimmed under the pause screen, hidden elsewhere.")]
+        public CanvasGroup hud;
+        [Range(0f, 1f)] public float hudAlphaWhenPaused = 0.35f;
+
+        public UiScreen startScreen = UiScreen.Title;
+
+        [Tooltip("On: buttons only raise requests, and the game's own code calls Show(...) when its state changes. Off: the screens also change by themselves.")]
+        public bool followGame;
+
+        [Tooltip("Pause holds Time.timeScale at 0 and puts it back on resume. Turn off when the game pauses itself.")]
+        public bool pauseStopsTime = true;
+
+        [Tooltip("Escape (the Back button on Android) and the gamepad's Start button pause, resume and go back.")]
+        public bool pauseKey = true;
+
+        [Tooltip("In a built game, losing focus or going to the background pauses.")]
+        public bool pauseWhenUnfocused = true;
+
+        public float fadeSeconds = 0.15f;
+
+        [Header("Requests (the buttons' intents)")]
+        public UnityEvent onPlay = new UnityEvent();
+        public UnityEvent onPause = new UnityEvent();
+        public UnityEvent onResume = new UnityEvent();
+        public UnityEvent onRetry = new UnityEvent();
+        public UnityEvent onTitle = new UnityEvent();
+        public UnityEvent onQuit = new UnityEvent();
+
+        public event Action PlayRequested;
+        public event Action PauseRequested;
+        public event Action ResumeRequested;
+        public event Action RetryRequested;
+        public event Action TitleRequested;
+        public event Action QuitRequested;
+
+        /// <summary>(from, to), after the change.</summary>
+        public event Action<UiScreen, UiScreen> ScreenChanged;
+
+        public UiScreen Current { get; private set; } = UiScreen.None;
+
+        /// <summary>True while this component holds Time.timeScale at 0.</summary>
+        public bool HoldingTime { get; private set; }
+
+        UiScreen settingsCameFrom = UiScreen.Title;
+        float timeScaleBefore = 1f;
+        float hudAlpha;
+        Selectable wantSelected;
+        bool axesMissing;
+
+        bool prepared;
+
+        void Start()
+        {
+            Prepare();
+            if (Current == UiScreen.None) Show(startScreen);
+        }
+
+        // Everything starts hidden. Done once, before the first Show, whichever comes first: this Start, or the
+        // game calling Show from its own Start (hiding afterwards would switch the screen it just opened off).
+        void Prepare()
+        {
+            if (prepared) return;
+            prepared = true;
+            foreach (var entry in screens)
+            {
+                if (entry.group == null) continue;
+                entry.alpha = 0f;
+                entry.group.alpha = 0f;
+                entry.group.interactable = false;
+                entry.group.blocksRaycasts = false;
+                entry.group.gameObject.SetActive(false);
+            }
+            if (hud != null) hud.alpha = hudAlpha = 0f;
+        }
+
+        void OnDisable()
+        {
+            ReleaseTime();
+        }
+
+        // ─── what the game calls ─────────────────────────────────────────────────
+
+        public void Show(UiScreen screen)
+        {
+            Prepare();
+            var from = Current;
+            if (screen == from) return;
+            if (screen == UiScreen.Settings && from != UiScreen.Settings) settingsCameFrom = from;
+            Current = screen;
+
+            Entry opened = null;
+            foreach (var entry in screens)
+            {
+                if (entry.group == null) continue;
+                var on = entry.screen == screen;
+                if (on)
+                {
+                    opened = entry;
+                    entry.group.gameObject.SetActive(true);
+                }
+                // Only the open screen takes input; one fading out must not catch a click meant for the next.
+                entry.group.interactable = on;
+                entry.group.blocksRaycasts = on;
+            }
+            if (hud != null)
+            {
+                hud.interactable = screen == UiScreen.Playing;
+                hud.blocksRaycasts = screen == UiScreen.Playing;
+            }
+
+            var paused = screen == UiScreen.Paused || (screen == UiScreen.Settings && settingsCameFrom == UiScreen.Paused);
+            if (paused) HoldTime();
+            else ReleaseTime();
+
+            // Menus: the primary action is selected, so a controller or keyboard can act at once.
+            // Play: nothing is selected, so Submit and Space reach the game and not a hidden button.
+            wantSelected = opened != null ? opened.firstSelected : null;
+            Select(wantSelected);
+
+            ScreenChanged?.Invoke(from, screen);
+        }
+
+        public void ShowTitle() => Show(UiScreen.Title);
+        public void ShowPlaying() => Show(UiScreen.Playing);
+        public void ShowPaused() => Show(UiScreen.Paused);
+        public void ShowWon() => Show(UiScreen.Won);
+        public void ShowLost() => Show(UiScreen.Lost);
+        public void ShowLoading() => Show(UiScreen.Loading);
+
+        // ─── what the buttons call ───────────────────────────────────────────────
+
+        public void PressPlay()
+        {
+            onPlay.Invoke();
+            PlayRequested?.Invoke();
+            if (!followGame) Show(UiScreen.Playing);
+        }
+
+        public void PressPause()
+        {
+            if (Current != UiScreen.Playing) return;
+            onPause.Invoke();
+            PauseRequested?.Invoke();
+            if (!followGame) Show(UiScreen.Paused);
+        }
+
+        public void PressResume()
+        {
+            if (Current != UiScreen.Paused) return;
+            onResume.Invoke();
+            ResumeRequested?.Invoke();
+            if (!followGame) Show(UiScreen.Playing);
+        }
+
+        public void PressRetry()
+        {
+            onRetry.Invoke();
+            RetryRequested?.Invoke();
+            if (!followGame) Show(UiScreen.Playing);
+        }
+
+        public void PressTitle()
+        {
+            onTitle.Invoke();
+            TitleRequested?.Invoke();
+            if (!followGame) Show(UiScreen.Title);
+        }
+
+        public void PressSettings()
+        {
+            Show(UiScreen.Settings);
+        }
+
+        /// <summary>Back out of settings to where it was opened from; from pause, back to the game.</summary>
+        public void PressBack()
+        {
+            if (Current == UiScreen.Settings) Show(settingsCameFrom);
+            else if (Current == UiScreen.Paused) PressResume();
+        }
+
+        public void PressQuit()
+        {
+            onQuit.Invoke();
+            QuitRequested?.Invoke();
+            if (!followGame) Application.Quit();
+        }
+
+        // ─── upkeep ──────────────────────────────────────────────────────────────
+
+        void Update()
+        {
+            var step = fadeSeconds > 0f ? Mathf.Min(Time.unscaledDeltaTime, 0.1f) / fadeSeconds : 1f;
+            foreach (var entry in screens)
+            {
+                if (entry.group == null) continue;
+                var target = entry.screen == Current ? 1f : 0f;
+                if (entry.alpha == target) continue;
+                entry.alpha = Mathf.MoveTowards(entry.alpha, target, step);
+                entry.group.alpha = entry.alpha;
+                if (entry.alpha <= 0f) entry.group.gameObject.SetActive(false);
+            }
+            if (hud != null)
+            {
+                var target = Current == UiScreen.Playing ? 1f
+                    : Current == UiScreen.Paused || (Current == UiScreen.Settings && settingsCameFrom == UiScreen.Paused) ? hudAlphaWhenPaused
+                    : 0f;
+                if (hudAlpha != target)
+                {
+                    hudAlpha = Mathf.MoveTowards(hudAlpha, target, step);
+                    hud.alpha = hudAlpha;
+                }
+            }
+
+            if (pauseKey && PausePressed())
+            {
+                if (Current == UiScreen.Playing) PressPause();
+                else if (Current == UiScreen.Paused || Current == UiScreen.Settings) PressBack();
+            }
+
+            // A click on empty space clears the selection; the next key or stick press needs somewhere to start from.
+            var events = EventSystem.current;
+            if (wantSelected != null && events != null && NavigationPressed())
+            {
+                var selected = events.currentSelectedGameObject;
+                if (selected == null || !selected.activeInHierarchy) Select(wantSelected);
+            }
+        }
+
+        void OnApplicationFocus(bool focused)
+        {
+            if (!focused) PauseForBackground();
+        }
+
+        void OnApplicationPause(bool paused)
+        {
+            if (paused) PauseForBackground();
+        }
+
+        void PauseForBackground()
+        {
+            // Not in the Editor: clicking another window would pause every play test.
+            if (pauseWhenUnfocused && !Application.isEditor && Current == UiScreen.Playing) PressPause();
+        }
+
+        void HoldTime()
+        {
+            if (!pauseStopsTime || HoldingTime) return;
+            timeScaleBefore = Time.timeScale > 0f ? Time.timeScale : 1f;
+            Time.timeScale = 0f;
+            HoldingTime = true;
+        }
+
+        void ReleaseTime()
+        {
+            if (!HoldingTime) return;
+            Time.timeScale = timeScaleBefore;
+            HoldingTime = false;
+        }
+
+        static void Select(Selectable selectable)
+        {
+            var events = EventSystem.current;
+            if (events == null) return;
+            events.SetSelectedGameObject(selectable != null && selectable.IsActive() ? selectable.gameObject : null);
+        }
+
+        static bool PausePressed()
+        {
+#if ENABLE_INPUT_SYSTEM
+            var keyboard = UnityEngine.InputSystem.Keyboard.current;
+            if (keyboard != null && keyboard.escapeKey.wasPressedThisFrame) return true;
+            var pad = UnityEngine.InputSystem.Gamepad.current;
+            return pad != null && pad.startButton.wasPressedThisFrame;
+#elif ENABLE_LEGACY_INPUT_MANAGER
+            // JoystickButton7 is Start on the common Windows layout; other platforms number their buttons differently.
+            return Input.GetKeyDown(KeyCode.Escape) || Input.GetKeyDown(KeyCode.JoystickButton7);
+#else
+            return false;
+#endif
+        }
+
+        bool NavigationPressed()
+        {
+#if ENABLE_INPUT_SYSTEM
+            var keyboard = UnityEngine.InputSystem.Keyboard.current;
+            if (keyboard != null && (keyboard.upArrowKey.wasPressedThisFrame || keyboard.downArrowKey.wasPressedThisFrame ||
+                                     keyboard.leftArrowKey.wasPressedThisFrame || keyboard.rightArrowKey.wasPressedThisFrame ||
+                                     keyboard.tabKey.wasPressedThisFrame || keyboard.enterKey.wasPressedThisFrame))
+                return true;
+            var pad = UnityEngine.InputSystem.Gamepad.current;
+            return pad != null && (pad.leftStick.ReadValue().sqrMagnitude > 0.25f || pad.dpad.ReadValue().sqrMagnitude > 0.25f ||
+                                   pad.buttonSouth.wasPressedThisFrame);
+#elif ENABLE_LEGACY_INPUT_MANAGER
+            if (Input.GetKeyDown(KeyCode.UpArrow) || Input.GetKeyDown(KeyCode.DownArrow) || Input.GetKeyDown(KeyCode.LeftArrow) ||
+                Input.GetKeyDown(KeyCode.RightArrow) || Input.GetKeyDown(KeyCode.Tab) || Input.GetKeyDown(KeyCode.Return))
+                return true;
+            if (axesMissing) return false;
+            try
+            {
+                return Mathf.Abs(Input.GetAxisRaw("Horizontal")) > 0.5f || Mathf.Abs(Input.GetAxisRaw("Vertical")) > 0.5f;
+            }
+            catch (ArgumentException)
+            {
+                axesMissing = true; // the project renamed or removed the default axes
+                return false;
+            }
+#else
+            return false;
+#endif
+        }
+    }
+}

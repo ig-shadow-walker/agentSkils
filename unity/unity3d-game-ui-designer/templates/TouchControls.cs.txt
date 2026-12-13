@@ -1,0 +1,167 @@
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Game.UI
+{
+    /// <summary>
+    /// The on-screen controls as one object the game reads: <see cref="Move"/>, <see cref="Look"/>,
+    /// <see cref="Held"/> and <see cref="ConsumePress"/>. They add to the keyboard, mouse and gamepad; they never
+    /// replace them. Feed these values into the same place the other devices feed (the game's input script), so a
+    /// touch player and a keyboard player run the same code — controls that are drawn but reach nothing are the
+    /// commonest touch bug there is.
+    /// </summary>
+    public class TouchControls : MonoBehaviour
+    {
+        public enum ShowWhen
+        {
+            OnTouchDevices,
+            Always,
+            Never,
+        }
+
+        public ShowWhen show = ShowWhen.OnTouchDevices;
+
+        [Tooltip("Fades and disables every control together.")]
+        public CanvasGroup group;
+
+        public TouchStick moveStick;
+        public TouchStick lookStick;
+        public List<TouchButton> buttons = new List<TouchButton>();
+
+        [Tooltip("HUD pieces that rest in the lower middle of the screen (a prompt). On a screen too narrow for them to fit between the thumbs — a phone held upright — they are lifted above the controls while the controls show.")]
+        public List<RectTransform> liftAbove = new List<RectTransform>();
+
+        [Tooltip("Gap kept between a lifted piece and the controls, in canvas units.")]
+        public float liftGap = 24f;
+
+        public bool Visible { get; private set; }
+
+        readonly List<Vector2> rest = new List<Vector2>();
+        readonly Vector3[] corners = new Vector3[4];
+        Vector2 liftedFor = new Vector2(-1f, -1f);
+        bool liftedVisible;
+
+        public Vector2 Move => Visible && moveStick != null ? moveStick.Value : Vector2.zero;
+        public Vector2 Look => Visible && lookStick != null ? lookStick.Value : Vector2.zero;
+
+        void OnEnable()
+        {
+            Refresh();
+        }
+
+        /// <summary>Applies <see cref="show"/> again, e.g. after changing it.</summary>
+        public void Refresh()
+        {
+            // UnityEngine.Device follows the Device Simulator in the Editor, so a simulated phone shows the controls.
+            var touchDevice = UnityEngine.Device.Application.isMobilePlatform ||
+                              UnityEngine.Device.SystemInfo.deviceType == DeviceType.Handheld;
+            SetVisible(show == ShowWhen.Always || (show == ShowWhen.OnTouchDevices && touchDevice));
+        }
+
+        public void SetVisible(bool visible)
+        {
+            Visible = visible;
+            if (group != null)
+            {
+                group.alpha = visible ? 1f : 0f;
+                group.interactable = visible;
+                group.blocksRaycasts = visible;
+            }
+            if (!visible) ReleaseAll();
+        }
+
+        public TouchButton Button(string id)
+        {
+            for (var i = 0; i < buttons.Count; i++)
+                if (buttons[i] != null && buttons[i].id == id)
+                    return buttons[i];
+            return null;
+        }
+
+        public bool Held(string id)
+        {
+            var button = Visible ? Button(id) : null;
+            return button != null && button.Held;
+        }
+
+        /// <summary>True once per press of the named button.</summary>
+        public bool ConsumePress(string id)
+        {
+            var button = Visible ? Button(id) : null;
+            return button != null && button.ConsumePress();
+        }
+
+        public void ReleaseAll()
+        {
+            if (moveStick != null) moveStick.Release();
+            if (lookStick != null) lookStick.Release();
+            for (var i = 0; i < buttons.Count; i++)
+                if (buttons[i] != null)
+                    buttons[i].Release();
+        }
+
+        void LateUpdate()
+        {
+            if (liftAbove.Count == 0) return;
+            // Only when the screen changes shape or the controls come and go: a rotation, a resize, a new device.
+            var size = ((RectTransform)transform).rect.size;
+            if (size == liftedFor && Visible == liftedVisible && rest.Count == liftAbove.Count) return;
+            liftedFor = size;
+            liftedVisible = Visible;
+            Lift();
+        }
+
+        /// <summary>Puts every piece of <see cref="liftAbove"/> back where it rests, then above any control it would cover.</summary>
+        void Lift()
+        {
+            while (rest.Count < liftAbove.Count)
+            {
+                var added = liftAbove[rest.Count];
+                rest.Add(added != null ? added.anchoredPosition : Vector2.zero);
+            }
+            for (var i = 0; i < liftAbove.Count; i++)
+            {
+                var piece = liftAbove[i];
+                if (piece == null) continue;
+                piece.anchoredPosition = rest[i];
+                if (!Visible) continue;
+                // A lift can bring the piece level with a taller control: look again, a few times at most.
+                for (var pass = 0; pass < 4; pass++)
+                {
+                    var area = RectHere(piece);
+                    var reach = new Rect(area.xMin - liftGap, area.yMin - liftGap, area.width + liftGap * 2f, area.height + liftGap * 2f);
+                    var top = float.NegativeInfinity;
+                    if (moveStick != null) top = Mathf.Max(top, TopIfCovered(reach, (RectTransform)moveStick.transform));
+                    if (lookStick != null) top = Mathf.Max(top, TopIfCovered(reach, (RectTransform)lookStick.transform));
+                    for (var b = 0; b < buttons.Count; b++)
+                        if (buttons[b] != null)
+                            top = Mathf.Max(top, TopIfCovered(reach, (RectTransform)buttons[b].transform));
+                    if (float.IsNegativeInfinity(top)) break;
+                    piece.anchoredPosition += new Vector2(0f, top + liftGap - area.yMin);
+                }
+            }
+        }
+
+        float TopIfCovered(Rect reach, RectTransform control)
+        {
+            if (!control.gameObject.activeInHierarchy) return float.NegativeInfinity;
+            var area = RectHere(control);
+            return area.Overlaps(reach) ? area.yMax : float.NegativeInfinity;
+        }
+
+        /// <summary>A rect anywhere on the canvas, in this object's own space, so pieces under other parents compare.</summary>
+        Rect RectHere(RectTransform target)
+        {
+            target.GetWorldCorners(corners);
+            var min = transform.InverseTransformPoint(corners[0]);
+            var max = min;
+            for (var i = 1; i < 4; i++)
+            {
+                var point = transform.InverseTransformPoint(corners[i]);
+                min = Vector3.Min(min, point);
+                max = Vector3.Max(max, point);
+            }
+            return Rect.MinMaxRect(min.x, min.y, max.x, max.y);
+        }
+    }
+}

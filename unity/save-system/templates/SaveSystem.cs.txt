@@ -1,0 +1,100 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using UnityEngine;
+
+namespace Game.Saving
+{
+    [Serializable]
+    public class SaveEntry
+    {
+        public string id;
+        public string json;
+    }
+
+    [Serializable]
+    public class SaveData
+    {
+        /// <summary>Raise this when SaveData changes shape, and upgrade older saves in SaveSystem.Upgrade.</summary>
+        public const int CurrentVersion = 1;
+
+        public int version = CurrentVersion;
+        public string savedAtUtc;
+        public List<SaveEntry> entries = new List<SaveEntry>();
+    }
+
+    /// <summary>Saves and loads every ISaveable in the loaded scenes, one JSON file per slot.</summary>
+    public static class SaveSystem
+    {
+        public static event Action<int> Saved;
+        public static event Action<int> Loaded;
+
+        static string PathOf(int slot) => Path.Combine(Application.persistentDataPath, $"slot_{slot}.json");
+
+        public static bool Exists(int slot) => File.Exists(PathOf(slot));
+
+        public static void Save(int slot)
+        {
+            var data = new SaveData { savedAtUtc = DateTime.UtcNow.ToString("o") };
+            foreach (var saveable in FindSaveables())
+                data.entries.Add(new SaveEntry { id = saveable.SaveId, json = saveable.Capture() });
+
+            var path = PathOf(slot);
+            var temp = path + ".tmp";
+            try
+            {
+                File.WriteAllText(temp, JsonUtility.ToJson(data, true));
+                if (File.Exists(path)) File.Replace(temp, path, null);
+                else File.Move(temp, path);
+                Saved?.Invoke(slot);
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"Save to slot {slot} failed: {e.Message}");
+            }
+        }
+
+        /// <summary>False when there is no save in the slot or it cannot be read; the game carries on as it is.</summary>
+        public static bool Load(int slot)
+        {
+            var path = PathOf(slot);
+            if (!File.Exists(path)) return false;
+            SaveData data;
+            try
+            {
+                data = JsonUtility.FromJson<SaveData>(File.ReadAllText(path));
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Save in slot {slot} could not be read: {e.Message}");
+                return false;
+            }
+            if (data == null) return false;
+            Upgrade(data);
+
+            var byId = data.entries.Where(e => !string.IsNullOrEmpty(e.id)).GroupBy(e => e.id).ToDictionary(g => g.Key, g => g.Last().json);
+            foreach (var saveable in FindSaveables())
+                if (byId.TryGetValue(saveable.SaveId, out var json))
+                    saveable.Restore(json);
+            Loaded?.Invoke(slot);
+            return true;
+        }
+
+        public static void Delete(int slot)
+        {
+            if (File.Exists(PathOf(slot))) File.Delete(PathOf(slot));
+        }
+
+        /// <summary>Brings an older save up to CurrentVersion, one version at a time.</summary>
+        static void Upgrade(SaveData data)
+        {
+            // if (data.version < 2) { ...; data.version = 2; }
+            data.version = SaveData.CurrentVersion;
+        }
+
+        static IEnumerable<ISaveable> FindSaveables() =>
+            UnityEngine.Object.FindObjectsByType<MonoBehaviour>(FindObjectsInactive.Include, FindObjectsSortMode.None)
+                .OfType<ISaveable>();
+    }
+}

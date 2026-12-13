@@ -1,0 +1,49 @@
+using System;
+using System.IO;
+using System.Text;
+using UnityEngine;
+
+namespace Game.Audio
+{
+    /// <summary>Writes samples as a 16-bit PCM .wav, the format every Unity version imports without a codec.</summary>
+    public static class WavFile
+    {
+        public static byte[] Encode(float[] samples, int channels = 1, int sampleRate = 44100)
+        {
+            if (samples == null) throw new ArgumentNullException(nameof(samples));
+            channels = Mathf.Max(1, channels);
+            var dataBytes = samples.Length * 2;
+            using (var stream = new MemoryStream(44 + dataBytes))
+            using (var writer = new BinaryWriter(stream, Encoding.ASCII))
+            {
+                writer.Write(Encoding.ASCII.GetBytes("RIFF"));
+                writer.Write(36 + dataBytes);
+                writer.Write(Encoding.ASCII.GetBytes("WAVE"));
+                writer.Write(Encoding.ASCII.GetBytes("fmt "));
+                writer.Write(16);                               // size of the format block
+                writer.Write((short)1);                         // PCM
+                writer.Write((short)channels);
+                writer.Write(sampleRate);
+                writer.Write(sampleRate * channels * 2);        // bytes a second
+                writer.Write((short)(channels * 2));            // bytes a frame
+                writer.Write((short)16);                        // bits a sample
+                writer.Write(Encoding.ASCII.GetBytes("data"));
+                writer.Write(dataBytes);
+                for (var i = 0; i < samples.Length; i++)
+                {
+                    var v = float.IsNaN(samples[i]) ? 0f : Mathf.Clamp(samples[i], -1f, 1f);
+                    writer.Write((short)Mathf.RoundToInt(v * 32767f));
+                }
+                writer.Flush();
+                return stream.ToArray();
+            }
+        }
+
+        public static void Write(string path, float[] samples, int channels = 1, int sampleRate = 44100)
+        {
+            var folder = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(folder)) Directory.CreateDirectory(folder);
+            File.WriteAllBytes(path, Encode(samples, channels, sampleRate));
+        }
+    }
+}

@@ -1,0 +1,134 @@
+using System;
+using UnityEngine;
+
+namespace Game.Testing
+{
+    /// <summary>
+    /// The probe a test falls back on when the game has no IBotProbe: where the object tagged "Player" is, and
+    /// nothing else. Score reads as not-a-number, so a test that needs progress says the game has to provide a probe.
+    /// </summary>
+    public sealed class TagBotProbe : IBotProbe
+    {
+        Transform player;
+
+        public bool HasPlayer => Player != null;
+
+        Transform Player
+        {
+            get
+            {
+                if (player == null)
+                {
+                    var found = GameObject.FindWithTag("Player");
+                    if (found != null) player = found.transform;
+                }
+                return player;
+            }
+        }
+
+        public Vector3 Position => Player != null ? Player.position : Vector3.zero;
+        public float Score => float.NaN;
+        public bool Complete => false;
+        public bool Failed => false;
+    }
+
+    /// <summary>Gets a test its hooks, hands and eyes from the scene, with the defaults when the game brings none.</summary>
+    public static class QaRig
+    {
+        /// <summary>
+        /// The game's own IBotControls, or the Input System driver added to <paramref name="host"/>. Null, with
+        /// <paramref name="problem"/> saying why, when neither is possible.
+        /// </summary>
+        public static IBotControls Controls(GameObject host, out string problem)
+        {
+            problem = null;
+            var own = QaLocator.Find<IBotControls>();
+            if (own != null) return own;
+#if ENABLE_INPUT_SYSTEM
+            return host.AddComponent<InputSystemBotControls>();
+#else
+            problem = "no IBotControls in the scene, and the old Input Manager cannot be driven from code: " +
+                      "implement IBotControls on an adapter over the game's input layer";
+            return null;
+#endif
+        }
+
+        /// <summary>The game's IBotProbe, or one that follows the object tagged "Player".</summary>
+        public static IBotProbe Probe(out bool isDefault)
+        {
+            var own = QaLocator.Find<IBotProbe>();
+            isDefault = own == null;
+            return own ?? new TagBotProbe();
+        }
+
+        /// <summary>
+        /// Runs <see cref="IQaHooks.SetState"/> step by step for at most <paramref name="seconds"/> of real time.
+        /// Yield it; afterwards <paramref name="result"/>.Problem is null when the game reports the state applied.
+        /// </summary>
+        public static System.Collections.IEnumerator Apply(IQaHooks hooks, string state, int seed, float seconds, StateResult result)
+        {
+            result.Problem = null;
+            if (hooks == null)
+            {
+                result.Problem = "no IQaHooks in the scene: nothing can put the game in a named state";
+                yield break;
+            }
+            var states = hooks.States;
+            var known = false;
+            if (states != null)
+                foreach (var name in states)
+                    if (name == state)
+                        known = true;
+            if (!known)
+            {
+                result.Problem = $"\"{state}\" is not one of the hook's states ({(states == null ? "none" : string.Join(", ", states))})";
+                yield break;
+            }
+
+            Time.timeScale = 1f;
+            System.Collections.IEnumerator routine;
+            try
+            {
+                hooks.Seed(seed);
+                routine = hooks.SetState(state);
+            }
+            catch (Exception e)
+            {
+                result.Problem = $"the hooks threw {e.GetType().Name}: {e.Message}";
+                yield break;
+            }
+
+            var end = Time.realtimeSinceStartup + seconds;
+            while (routine != null)
+            {
+                if (Time.realtimeSinceStartup > end)
+                {
+                    result.Problem = $"SetState(\"{state}\") was still running after {seconds:0} s";
+                    yield break;
+                }
+                bool more;
+                try
+                {
+                    more = routine.MoveNext();
+                }
+                catch (Exception e)
+                {
+                    result.Problem = $"SetState(\"{state}\") threw {e.GetType().Name}: {e.Message}";
+                    yield break;
+                }
+                if (!more) break;
+                yield return routine.Current;
+            }
+
+            if (hooks.AppliedState != state)
+                result.Problem = $"asked for \"{state}\" but the game reports \"{hooks.AppliedState}\"";
+        }
+    }
+
+    /// <summary>What <see cref="QaRig.Apply"/> found. A class, so a coroutine can fill it in.</summary>
+    public sealed class StateResult
+    {
+        public string Problem;
+        public bool Ok => Problem == null;
+    }
+}

@@ -1,0 +1,427 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Game.Vfx
+{
+    /// <summary>How an arc ribbon sweeps: a slash, a spiral, a wake.</summary>
+    [Serializable]
+    public struct ArcRibbonShape
+    {
+        public float radiusStart;
+        public float radiusEnd;
+        public float width;
+
+        [Tooltip("Radians swept.")]
+        public float arcAngle;
+
+        public float yStart;
+        public float yEnd;
+
+        [Tooltip("Extra height in the middle of the sweep.")]
+        public float yArch;
+
+        [Tooltip("Radians the ribbon leans out of the ground plane.")]
+        public float bankAngle;
+
+        [Tooltip("How much the lean changes from tail to head.")]
+        public float bankTwist;
+
+        public int segmentsAlong;
+        public int segmentsAcross;
+
+        [Range(0f, 1f)]
+        [Tooltip("How much the two ends narrow: 0 a strip, 1 a point.")]
+        public float widthTaper;
+
+        public static ArcRibbonShape Default => new ArcRibbonShape
+        {
+            radiusStart = 2f,
+            radiusEnd = 2f,
+            width = 0.55f,
+            arcAngle = Mathf.PI * 1.65f,
+            bankAngle = 0.35f,
+            segmentsAlong = 72,
+            segmentsAcross = 4,
+            widthTaper = 0.55f,
+        };
+    }
+
+    /// <summary>
+    /// Meshes for effects, with UVs laid along the motion: U runs along the length or around the angle, V across the
+    /// width or out along the radius, so a shader scrolls cleanly on every one of them. Build them once when the
+    /// effect is created (the builders share scratch lists, so they are for the main thread) and destroy them with it.
+    /// Y is up, +Z is forward; rings and ribbons lie in the ground plane.
+    /// </summary>
+    public static class VfxGeometry
+    {
+        static readonly List<Vector3> Positions = new List<Vector3>(4096);
+        static readonly List<Vector3> Normals = new List<Vector3>(4096);
+        static readonly List<Vector2> Uvs = new List<Vector2>(4096);
+        static readonly List<int> Indices = new List<int>(16384);
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics()
+        {
+            Clear();
+        }
+
+        static void Clear()
+        {
+            Positions.Clear();
+            Normals.Clear();
+            Uvs.Clear();
+            Indices.Clear();
+        }
+
+        static Mesh Build(string name, bool ownNormals)
+        {
+            var mesh = new Mesh { name = name, hideFlags = HideFlags.DontSave };
+            mesh.SetVertices(Positions);
+            mesh.SetUVs(0, Uvs);
+            if (ownNormals) mesh.SetNormals(Normals);
+            mesh.SetTriangles(Indices, 0, true);
+            if (!ownNormals) mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+            Clear();
+            return mesh;
+        }
+
+        /// <summary>Two triangles per cell of a (columns + 1) × (rows + 1) vertex grid. <paramref name="flip"/> turns the faces over.</summary>
+        static void Grid(int columns, int rows, bool flip = false)
+        {
+            var stride = columns + 1;
+            for (var r = 0; r < rows; r++)
+            {
+                for (var c = 0; c < columns; c++)
+                {
+                    var a = r * stride + c;
+                    var b = a + 1;
+                    var d = (r + 1) * stride + c;
+                    var e = d + 1;
+                    Indices.Add(a);
+                    Indices.Add(flip ? b : d);
+                    Indices.Add(flip ? d : b);
+                    Indices.Add(b);
+                    Indices.Add(flip ? e : d);
+                    Indices.Add(flip ? d : e);
+                }
+            }
+        }
+
+        /// <summary>
+        /// A flat or cupped disc or ring on the ground. U = angle, seamless; V = radius, 0 inside to 1 outside. A
+        /// little <paramref name="cupHeight"/> lifts the outer edge off uneven ground. For telegraphs, vortices,
+        /// shockwave rings and scorches.
+        /// </summary>
+        public static Mesh PolarRing(float innerRadius, float outerRadius, int angleSegments = 96, int radialSegments = 12, float cupHeight = 0f)
+        {
+            Clear();
+            for (var ir = 0; ir <= radialSegments; ir++)
+            {
+                var v = ir / (float)radialSegments;
+                var r = Mathf.Lerp(innerRadius, outerRadius, v);
+                var y = cupHeight * v * v;
+                for (var it = 0; it <= angleSegments; it++)
+                {
+                    var u = it / (float)angleSegments;
+                    var angle = u * Mathf.PI * 2f;
+                    Positions.Add(new Vector3(Mathf.Cos(angle) * r, y, Mathf.Sin(angle) * r));
+                    Uvs.Add(new Vector2(u, v));
+                }
+            }
+            Grid(angleSegments, radialSegments, true); // faces up
+            return Build("VFX Polar Ring", false);
+        }
+
+        /// <summary>
+        /// A sweeping ribbon that narrows at both ends and leans as it goes: a sword slash, a spiral arc, a wake.
+        /// U = along the sweep, V = across the width.
+        /// </summary>
+        public static Mesh ArcRibbon(ArcRibbonShape shape)
+        {
+            Clear();
+            var along = Mathf.Max(2, shape.segmentsAlong);
+            var across = Mathf.Max(1, shape.segmentsAcross);
+            for (var iu = 0; iu <= along; iu++)
+            {
+                var u = iu / (float)along;
+                var theta = u * shape.arcAngle;
+                var r = Mathf.Lerp(shape.radiusStart, shape.radiusEnd, u);
+                var cy = Mathf.Lerp(shape.yStart, shape.yEnd, u) + Mathf.Sin(u * Mathf.PI) * shape.yArch;
+                var radX = Mathf.Cos(theta);
+                var radZ = Mathf.Sin(theta);
+                var taper = 1f - shape.widthTaper * Mathf.Pow(Mathf.Abs(u * 2f - 1f), 2.2f);
+                var halfWidth = shape.width * 0.5f * taper;
+                var bank = shape.bankAngle + shape.bankTwist * (u - 0.5f);
+                var dir = new Vector3(radX * Mathf.Cos(bank), Mathf.Sin(bank), radZ * Mathf.Cos(bank));
+                var center = new Vector3(radX * r, cy, radZ * r);
+                for (var iv = 0; iv <= across; iv++)
+                {
+                    var v = iv / (float)across;
+                    Positions.Add(center + dir * ((v - 0.5f) * 2f * halfWidth));
+                    Uvs.Add(new Vector2(u, v));
+                }
+            }
+            // Rows run along the sweep here, columns across it.
+            var stride = across + 1;
+            for (var iu = 0; iu < along; iu++)
+            {
+                for (var iv = 0; iv < across; iv++)
+                {
+                    var a = iu * stride + iv;
+                    var b = a + 1;
+                    var c = (iu + 1) * stride + iv;
+                    var d = c + 1;
+                    Indices.Add(a);
+                    Indices.Add(c);
+                    Indices.Add(b);
+                    Indices.Add(b);
+                    Indices.Add(c);
+                    Indices.Add(d);
+                }
+            }
+            return Build("VFX Arc Ribbon", false);
+        }
+
+        /// <summary>
+        /// A flared crescent ring facing +Z: the blast at a muzzle, a thruster's shock diamond, a speed-boost gate.
+        /// </summary>
+        public static Mesh MuzzleRing(float radius = 1f, float width = 0.42f, float arcAngle = Mathf.PI * 1.85f, int segmentsAlong = 64)
+        {
+            var shape = ArcRibbonShape.Default;
+            shape.radiusStart = radius;
+            shape.radiusEnd = radius * 1.04f;
+            shape.width = width;
+            shape.arcAngle = arcAngle;
+            shape.bankAngle = 0.95f;
+            shape.segmentsAlong = segmentsAlong;
+            shape.segmentsAcross = 3;
+            shape.widthTaper = 0.72f;
+            var mesh = ArcRibbon(shape);
+            // The ribbon is built lying on the ground; stand it up so its axis is +Z.
+            var vertices = mesh.vertices;
+            for (var i = 0; i < vertices.Length; i++)
+                vertices[i] = new Vector3(vertices[i].x, vertices[i].z, vertices[i].y);
+            mesh.vertices = vertices;
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+            mesh.name = "VFX Muzzle Ring";
+            return mesh;
+        }
+
+        /// <summary>
+        /// An open-bottomed dome with a slight flare at its base, where the depth-fade shader paints the seam with the
+        /// ground. U = around, V = base (0) to apex (1). Normals point outward.
+        /// </summary>
+        public static Mesh EnergyDome(float radius = 3.5f, int segmentsAround = 64, int segmentsUp = 32)
+        {
+            Clear();
+            for (var ih = 0; ih <= segmentsUp; ih++)
+            {
+                var v = ih / (float)segmentsUp;
+                var phi = (1f - v) * (Mathf.PI * 0.495f);
+                var sinP = Mathf.Sin(phi);
+                var cosP = Mathf.Cos(phi);
+                var flare = 1f - v;
+                var r = radius * (sinP * (1f + 0.05f * flare * flare * flare));
+                var y = radius * 0.98f * cosP;
+                for (var iw = 0; iw <= segmentsAround; iw++)
+                {
+                    var u = iw / (float)segmentsAround;
+                    var theta = u * Mathf.PI * 2f;
+                    var cosT = Mathf.Cos(theta);
+                    var sinT = Mathf.Sin(theta);
+                    Positions.Add(new Vector3(cosT * r, y, sinT * r));
+                    Normals.Add(new Vector3(cosT * sinP, cosP, sinT * sinP));
+                    Uvs.Add(new Vector2(u, v));
+                }
+            }
+            Grid(segmentsAround, segmentsUp);
+            return Build("VFX Energy Dome", true);
+        }
+
+        /// <summary>
+        /// An open, tapered tube from z = 0 to z = length: the core of a laser, lance or tether. U = along +Z,
+        /// V = around. Pair it with one or two <see cref="BeamHelix"/> ribbons so it reads as 3D from any angle.
+        /// </summary>
+        public static Mesh Beam(float length = 1f, float radiusStart = 0.09f, float radiusEnd = 0.16f, int radialSegments = 16, int lengthSegments = 20)
+        {
+            Clear();
+            for (var il = 0; il <= lengthSegments; il++)
+            {
+                var u = il / (float)lengthSegments;
+                var r = Mathf.Lerp(radiusStart, radiusEnd, u);
+                for (var ir = 0; ir <= radialSegments; ir++)
+                {
+                    var v = ir / (float)radialSegments;
+                    var angle = v * Mathf.PI * 2f;
+                    var n = new Vector3(Mathf.Cos(angle), Mathf.Sin(angle), 0f);
+                    Positions.Add(new Vector3(n.x * r, n.y * r, u * length));
+                    Normals.Add(n);
+                    Uvs.Add(new Vector2(u, v));
+                }
+            }
+            Grid(radialSegments, lengthSegments);
+            return Build("VFX Beam", true);
+        }
+
+        /// <summary>A ribbon winding around a beam along +Z, wide in the middle and closed at both ends. U = along.</summary>
+        public static Mesh BeamHelix(float length = 1f, float radius = 0.24f, float turns = 3.2f, float width = 0.14f, int segmentsAlong = 64)
+        {
+            Clear();
+            for (var iu = 0; iu <= segmentsAlong; iu++)
+            {
+                var u = iu / (float)segmentsAlong;
+                var angle = u * Mathf.PI * 2f * turns;
+                var r = radius * (0.45f + 0.75f * Mathf.Sin(u * Mathf.PI));
+                var n = new Vector3(Mathf.Cos(angle), Mathf.Sin(angle), 0f);
+                var halfWidth = width * 0.5f * Mathf.Sin(u * Mathf.PI);
+                var center = new Vector3(n.x * r, n.y * r, u * length);
+                Positions.Add(center - n * halfWidth);
+                Uvs.Add(new Vector2(u, 0f));
+                Positions.Add(center + n * halfWidth);
+                Uvs.Add(new Vector2(u, 1f));
+            }
+            Strip(segmentsAlong);
+            return Build("VFX Beam Helix", false);
+        }
+
+        /// <summary>Triangles for a strip of two vertices per step: what the helix, the lightning and the trails use.</summary>
+        static void Strip(int segments)
+        {
+            for (var i = 0; i < segments; i++)
+            {
+                var a = i * 2;
+                Indices.Add(a);
+                Indices.Add(a + 2);
+                Indices.Add(a + 1);
+                Indices.Add(a + 1);
+                Indices.Add(a + 2);
+                Indices.Add(a + 3);
+            }
+        }
+
+        /// <summary>The triangle list for a camera-facing strip of <paramref name="points"/> points, two vertices each.</summary>
+        public static int[] StripTriangles(int points)
+        {
+            var triangles = new int[Mathf.Max(0, points - 1) * 6];
+            for (var i = 0; i < points - 1; i++)
+            {
+                var a = i * 2;
+                var t = i * 6;
+                triangles[t] = a;
+                triangles[t + 1] = a + 2;
+                triangles[t + 2] = a + 1;
+                triangles[t + 3] = a + 1;
+                triangles[t + 4] = a + 2;
+                triangles[t + 5] = a + 3;
+            }
+            return triangles;
+        }
+
+        /// <summary>A unit quad in the XY plane, centred, facing -Z: sigils, reticles, light cards.</summary>
+        public static Mesh Quad()
+        {
+            Clear();
+            Positions.Add(new Vector3(-0.5f, -0.5f, 0f));
+            Positions.Add(new Vector3(-0.5f, 0.5f, 0f));
+            Positions.Add(new Vector3(0.5f, 0.5f, 0f));
+            Positions.Add(new Vector3(0.5f, -0.5f, 0f));
+            Uvs.Add(new Vector2(0f, 0f));
+            Uvs.Add(new Vector2(0f, 1f));
+            Uvs.Add(new Vector2(1f, 1f));
+            Uvs.Add(new Vector2(1f, 0f));
+            Indices.Add(0);
+            Indices.Add(1);
+            Indices.Add(2);
+            Indices.Add(0);
+            Indices.Add(2);
+            Indices.Add(3);
+            return Build("VFX Quad", false);
+        }
+
+        // ─── faceted solids ──────────────────────────────────────────────────────
+
+        static readonly Vector3[] Octahedron =
+        {
+            new Vector3(1f, 0f, 0f), new Vector3(-1f, 0f, 0f), new Vector3(0f, 1f, 0f),
+            new Vector3(0f, -1f, 0f), new Vector3(0f, 0f, 1f), new Vector3(0f, 0f, -1f),
+        };
+
+        static readonly int[] OctahedronFaces =
+        {
+            0, 2, 4, 0, 4, 3, 0, 3, 5, 0, 5, 2, 1, 2, 5, 1, 5, 3, 1, 3, 4, 1, 4, 2,
+        };
+
+        static readonly int[] IcosahedronFaces =
+        {
+            0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8,
+            3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1,
+        };
+
+        /// <summary>
+        /// One flat-shaded triangle per face, wound to face away from the centre: every facet gets its own crisp
+        /// normal, which is what makes shards and rocks catch the light.
+        /// </summary>
+        static void Facet(Vector3 a, Vector3 b, Vector3 c)
+        {
+            var normal = Vector3.Cross(b - a, c - a);
+            if (Vector3.Dot(normal, a + b + c) < 0f)
+            {
+                var swap = b;
+                b = c;
+                c = swap;
+                normal = -normal;
+            }
+            normal = normal.sqrMagnitude > 1e-12f ? normal.normalized : Vector3.up;
+            var first = Positions.Count;
+            Positions.Add(a);
+            Positions.Add(b);
+            Positions.Add(c);
+            Normals.Add(normal);
+            Normals.Add(normal);
+            Normals.Add(normal);
+            Uvs.Add(new Vector2(0f, 0f));
+            Uvs.Add(new Vector2(1f, 0f));
+            Uvs.Add(new Vector2(0.5f, 1f));
+            Indices.Add(first);
+            Indices.Add(first + 1);
+            Indices.Add(first + 2);
+        }
+
+        /// <summary>A razor shard, one unit long on Y: crystal shatters, glass bursts, ice.</summary>
+        public static Mesh Shard()
+        {
+            Clear();
+            var scale = new Vector3(0.38f, 1f, 0.22f) * 0.5f;
+            for (var i = 0; i < OctahedronFaces.Length; i += 3)
+                Facet(Vector3.Scale(Octahedron[OctahedronFaces[i]], scale),
+                    Vector3.Scale(Octahedron[OctahedronFaces[i + 1]], scale),
+                    Vector3.Scale(Octahedron[OctahedronFaces[i + 2]], scale));
+            return Build("VFX Shard", true);
+        }
+
+        /// <summary>A rugged angular chunk about 0.9 units across: rock, rubble, orbiting debris.</summary>
+        public static Mesh DebrisChunk()
+        {
+            Clear();
+            var t = (1f + Mathf.Sqrt(5f)) * 0.5f;
+            var corners = new[]
+            {
+                new Vector3(-1f, t, 0f), new Vector3(1f, t, 0f), new Vector3(-1f, -t, 0f), new Vector3(1f, -t, 0f),
+                new Vector3(0f, -1f, t), new Vector3(0f, 1f, t), new Vector3(0f, -1f, -t), new Vector3(0f, 1f, -t),
+                new Vector3(t, 0f, -1f), new Vector3(t, 0f, 1f), new Vector3(-t, 0f, -1f), new Vector3(-t, 0f, 1f),
+            };
+            for (var i = 0; i < corners.Length; i++)
+            {
+                var p = corners[i].normalized * 0.45f;
+                var n = 0.78f + 0.34f * Mathf.Abs(Mathf.Sin(p.x * 7.3f + p.y * 11.1f + p.z * 5.7f));
+                corners[i] = new Vector3(p.x * n * 1.15f, p.y * n * 0.62f, p.z * n * 0.95f);
+            }
+            for (var i = 0; i < IcosahedronFaces.Length; i += 3)
+                Facet(corners[IcosahedronFaces[i]], corners[IcosahedronFaces[i + 1]], corners[IcosahedronFaces[i + 2]]);
+            return Build("VFX Debris Chunk", true);
+        }
+    }
+}

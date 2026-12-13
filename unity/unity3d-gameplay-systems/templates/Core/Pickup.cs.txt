@@ -1,0 +1,95 @@
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Game.Core
+{
+    /// <summary>
+    /// Something the player collects by touching it. It turns and bobs so it reads as "take me", scores, raises a
+    /// Pickup event and pops instead of blinking out. The touch is a distance check — no physics needed — which is
+    /// the right tool for pickups, lanes and other authored contact.
+    /// </summary>
+    public sealed class Pickup : MonoBehaviour
+    {
+        /// <summary>Every pickup in the scene, collected or not.</summary>
+        public static readonly List<Pickup> All = new List<Pickup>();
+
+        public int points = 1;
+
+        [Tooltip("How close the player's centre must come, on the ground plane.")]
+        public float radius = 1.15f;
+
+        public float spinDegrees = 103f;
+        public float bobHeight = 0.16f;
+        public float bobSpeed = 2.6f;
+
+        [Tooltip("The mesh that turns, bobs and pops. Empty = this object's first child, or itself.")]
+        public Transform visual;
+
+        public bool Active { get; private set; }
+
+        Transform player;
+        Vector3 visualHome;
+        float phase;
+
+        void Awake()
+        {
+            if (visual == null) visual = transform.childCount > 0 ? transform.GetChild(0) : transform;
+            visualHome = visual.localPosition;
+            Active = true;
+        }
+
+        void OnEnable()
+        {
+            All.Add(this);
+            if (GameFlow.Instance != null) GameFlow.Instance.RunStarted += ResetPickup;
+        }
+
+        void OnDisable()
+        {
+            All.Remove(this);
+            if (GameFlow.Instance != null) GameFlow.Instance.RunStarted -= ResetPickup;
+        }
+
+        public void ResetPickup()
+        {
+            Active = true;
+            Feel.Stop(visual);
+            visual.gameObject.SetActive(true);
+            visual.localPosition = visualHome;
+            visual.localScale = Vector3.one;
+            // The seeded generator, so every run with the same seed starts the same.
+            phase = Rng.Game.Range(0f, Mathf.PI * 2f);
+        }
+
+        void Update()
+        {
+            if (!Active) return;
+            visual.Rotate(0f, spinDegrees * Time.deltaTime, 0f, Space.World);
+            visual.localPosition = visualHome + Vector3.up * (Mathf.Sin(Time.time * bobSpeed + phase) * bobHeight);
+
+            if (GameFlow.Instance != null && GameFlow.Instance.State != GameState.Playing) return;
+            if (player == null)
+            {
+                var found = GameObject.FindGameObjectWithTag("Player");
+                if (found == null) return;
+                player = found.transform;
+            }
+            var to = player.position - transform.position;
+            to.y = 0f;
+            if (to.sqrMagnitude <= radius * radius) Collect();
+        }
+
+        public void Collect()
+        {
+            if (!Active) return;
+            Active = false;
+            if (GameFlow.Instance != null) GameFlow.Instance.AddScore(points);
+            GameEvents.Raise(GameEventType.Pickup, transform.position, 1f, gameObject);
+            var popped = visual;
+            Feel.PickupPop(popped, () => popped.gameObject.SetActive(false));
+        }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics() => All.Clear();
+    }
+}

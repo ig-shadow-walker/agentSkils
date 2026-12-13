@@ -1,0 +1,176 @@
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace Game.Diagnostics
+{
+    /// <summary>
+    /// Catches the moment a transform goes bad: a NaN or infinite position, rotation or scale (one division by zero
+    /// in a movement script blanks the camera or makes an object vanish), an object that has fallen out of the world,
+    /// or one so far from the origin that floats start to jitter. It logs the object's path, the bad value and the
+    /// last good position once, at the frame it happens — so the cause is the code that ran that frame, not a
+    /// mystery found minutes later — and can put the object back.
+    ///
+    /// Watches the transforms listed, the main camera, and (optionally) every Rigidbody in the scene.
+    /// </summary>
+    public class TransformGuard : MonoBehaviour
+    {
+        public List<Transform> watch = new List<Transform>();
+
+        [Tooltip("Also watch every Rigidbody in the loaded scenes (the list is refreshed once a second).")]
+        public bool watchRigidbodies = true;
+
+        [Tooltip("Farther than this from the origin is reported: floats lose precision and things shake.")]
+        public float maxDistance = 10000f;
+
+        [Tooltip("Below this height an object has fallen through the world.")]
+        public float fallenBelowY = -500f;
+
+        [Tooltip("Put a bad object back at its last good position and stop it.")]
+        public bool recover;
+
+        [Tooltip("Check every Nth frame.")]
+        [Range(1, 30)] public int everyFrames = 1;
+
+        public int maxReports = 10;
+
+        public int Reports { get; private set; }
+
+        class Tracked
+        {
+            public Transform Transform;
+            public Rigidbody Body;
+            public Vector3 GoodPosition;
+            public Quaternion GoodRotation = Quaternion.identity;
+            public bool HasGood;
+            public bool Reported;
+        }
+
+        readonly List<Tracked> tracked = new List<Tracked>();
+        readonly HashSet<Transform> known = new HashSet<Transform>();
+        readonly List<Rigidbody> bodies = new List<Rigidbody>();
+        float nextScan;
+
+        void OnEnable()
+        {
+            tracked.Clear();
+            known.Clear();
+            nextScan = 0f;
+            foreach (var t in watch) Track(t, null);
+        }
+
+        void Track(Transform t, Rigidbody body)
+        {
+            if (t == null || !known.Add(t)) return;
+            tracked.Add(new Tracked { Transform = t, Body = body != null ? body : t.GetComponent<Rigidbody>() });
+        }
+
+        void Scan()
+        {
+            if (Camera.main != null) Track(Camera.main.transform, null);
+            if (!watchRigidbodies) return;
+            for (var i = 0; i < SceneManager.sceneCount; i++)
+            {
+                var scene = SceneManager.GetSceneAt(i);
+                if (!scene.isLoaded) continue;
+                foreach (var root in scene.GetRootGameObjects())
+                {
+                    root.GetComponentsInChildren(false, bodies);
+                    foreach (var body in bodies) Track(body.transform, body);
+                }
+            }
+            bodies.Clear();
+        }
+
+        void LateUpdate()
+        {
+            if (Time.unscaledTime >= nextScan)
+            {
+                nextScan = Time.unscaledTime + 1f;
+                Scan();
+            }
+            if (everyFrames > 1 && Time.frameCount % everyFrames != 0) return;
+
+            for (var i = tracked.Count - 1; i >= 0; i--)
+            {
+                var item = tracked[i];
+                if (item.Transform == null)
+                {
+                    tracked.RemoveAt(i);
+                    continue;
+                }
+                if (item.Reported && !recover) continue;
+
+                var position = item.Transform.position;
+                var problem = Problem(item, position);
+                if (problem == null)
+                {
+                    item.GoodPosition = position;
+                    item.GoodRotation = item.Transform.rotation;
+                    item.HasGood = true;
+                    continue;
+                }
+
+                if (!item.Reported && Reports < maxReports)
+                {
+                    Reports++;
+                    Debug.LogError(
+                        $"[TransformGuard] {Path(item.Transform)}: {problem} at frame {Time.frameCount}. " +
+                        (item.HasGood ? $"Last good position {item.GoodPosition}. " : "It was never in a good state. ") +
+                        (recover && item.HasGood ? "Put back there and stopped." : "Look at what moved it this frame: a division by zero, a normalised zero vector, or an unclamped delta time."),
+                        item.Transform);
+                }
+                item.Reported = true;
+
+                if (recover && item.HasGood)
+                {
+                    item.Transform.SetPositionAndRotation(item.GoodPosition, item.GoodRotation);
+                    if (!Finite(item.Transform.localScale)) item.Transform.localScale = Vector3.one;
+                    if (item.Body != null && !item.Body.isKinematic)
+                    {
+#if UNITY_6000_0_OR_NEWER
+                        item.Body.linearVelocity = Vector3.zero;
+#else
+                        item.Body.velocity = Vector3.zero;
+#endif
+                        item.Body.angularVelocity = Vector3.zero;
+                    }
+                    item.Reported = false; // watch it again
+                }
+            }
+        }
+
+        string Problem(Tracked item, Vector3 position)
+        {
+            if (!Finite(position)) return $"its position is not a number ({position})";
+            var rotation = item.Transform.rotation;
+            if (!Finite(rotation.x) || !Finite(rotation.y) || !Finite(rotation.z) || !Finite(rotation.w))
+                return "its rotation is not a number";
+            var scale = item.Transform.localScale;
+            if (!Finite(scale)) return $"its scale is not a number ({scale})";
+            if (item.Body != null && !item.Body.isKinematic)
+            {
+#if UNITY_6000_0_OR_NEWER
+                var velocity = item.Body.linearVelocity;
+#else
+                var velocity = item.Body.velocity;
+#endif
+                if (!Finite(velocity)) return "its Rigidbody's velocity is not a number";
+            }
+            if (position.y < fallenBelowY) return $"it fell out of the world (y = {position.y:0})";
+            if (position.sqrMagnitude > maxDistance * maxDistance) return $"it is {position.magnitude:0} units from the origin";
+            return null;
+        }
+
+        static bool Finite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
+
+        static bool Finite(Vector3 v) => Finite(v.x) && Finite(v.y) && Finite(v.z);
+
+        static string Path(Transform transform)
+        {
+            var path = transform.name;
+            for (var parent = transform.parent; parent != null; parent = parent.parent) path = parent.name + "/" + path;
+            return path;
+        }
+    }
+}

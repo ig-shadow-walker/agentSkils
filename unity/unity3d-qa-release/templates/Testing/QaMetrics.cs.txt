@@ -1,0 +1,462 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
+using Unity.Profiling;
+using Unity.Profiling.LowLevel.Unsafe;
+using UnityEngine;
+
+namespace Game.Testing
+{
+    /// <summary>What one rendered frame of the game camera measures as. The numbers behind "it is not a blank screen".</summary>
+    public struct FrameMetrics
+    {
+        /// <summary>False when the frame is blank or nearly one flat colour.</summary>
+        public bool ok;
+        public string reason;
+        public int width;
+        public int height;
+
+        /// <summary>Largest minus smallest channel value seen, 0–255.</summary>
+        public int variance;
+
+        /// <summary>Distinct 4-bit-per-channel colours.</summary>
+        public int colorBuckets;
+
+        /// <summary>Shannon entropy of those colours, in bits. A flat screen is 0; a busy scene is 5 and up.</summary>
+        public float colorEntropyBits;
+
+        /// <summary>Share of neighbouring samples whose brightness differs by more than 12 of 255.</summary>
+        public float edgeDensity;
+
+        public float meanLuma;
+        public float p5Luma;
+        public float p95Luma;
+
+        /// <summary>p95 − p5 brightness, 0–255.</summary>
+        public float contrast;
+
+        /// <summary>Share of the frame taken by its most common colour.</summary>
+        public float dominantColorShare;
+
+        /// <summary>A 4 × 4 grid of mean colours as 16 hex colours: a coarse fingerprint to compare runs by.</summary>
+        public string signature;
+
+        public override string ToString() =>
+            string.Format(CultureInfo.InvariantCulture,
+                "entropy={0:0.00} edges={1:0.000} contrast={2:0.0} dominant={3:0.000} buckets={4} meanLuma={5:0.0}",
+                colorEntropyBits, edgeDensity, contrast, dominantColorShare, colorBuckets, meanLuma);
+    }
+
+    /// <summary>Render budgets to start from. Over budget is reported for a decision, not failed outright.</summary>
+    public struct RenderBudget
+    {
+        public long drawCalls;
+        public long triangles;
+        public long meshes;
+        public long textures;
+
+        public static RenderBudget Desktop => new RenderBudget { drawCalls = 300, triangles = 750_000, meshes = 300, textures = 60 };
+        public static RenderBudget Mobile => new RenderBudget { drawCalls = 150, triangles = 300_000, meshes = 200, textures = 40 };
+
+        public static RenderBudget For(string mode) =>
+            string.Equals(mode, "mobile", StringComparison.OrdinalIgnoreCase) ? Mobile : Desktop;
+    }
+
+    public static class QaMetrics
+    {
+        const int GridColumns = 160;
+        const int GridRows = 90;
+
+        /// <summary>
+        /// Renders the camera once into a small texture and measures it. The world only: a Screen Space - Overlay
+        /// canvas is not in a camera's render, so this cannot prove the HUD — the named pictures do that.
+        /// </summary>
+        public static FrameMetrics MeasureFrame(Camera camera, int width = 320)
+        {
+            var metrics = new FrameMetrics { reason = "sampled" };
+            if (camera == null)
+            {
+                metrics.reason = "no camera";
+                return metrics;
+            }
+            var aspect = camera.pixelHeight > 0 ? (float)camera.pixelWidth / camera.pixelHeight : 16f / 9f;
+            var height = Mathf.Max(32, Mathf.RoundToInt(width / Mathf.Clamp(aspect, 0.4f, 2.5f)));
+            var rt = RenderTexture.GetTemporary(width, height, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+            var target = camera.targetTexture;
+            var active = RenderTexture.active;
+            Texture2D texture = null;
+            try
+            {
+                camera.targetTexture = rt;
+                camera.Render();
+                RenderTexture.active = rt;
+                texture = new Texture2D(width, height, TextureFormat.RGB24, false);
+                texture.ReadPixels(new Rect(0, 0, width, height), 0, 0);
+                texture.Apply();
+                Measure(texture.GetPixels32(), width, height, ref metrics);
+            }
+            finally
+            {
+                camera.targetTexture = target;
+                RenderTexture.active = active;
+                RenderTexture.ReleaseTemporary(rt);
+                if (texture != null) UnityEngine.Object.Destroy(texture);
+            }
+            return metrics;
+        }
+
+        /// <summary>The same sums on pixels from anywhere (a screenshot, a render texture).</summary>
+        public static void Measure(Color32[] pixels, int width, int height, ref FrameMetrics metrics)
+        {
+            metrics.width = width;
+            metrics.height = height;
+            if (pixels == null || width < 32 || height < 32)
+            {
+                metrics.ok = false;
+                metrics.reason = "frame too small";
+                return;
+            }
+
+            var stepX = Mathf.Max(1, width / GridColumns);
+            var stepY = Mathf.Max(1, height / GridRows);
+            var cols = width / stepX;
+            var rows = height / stepY;
+            var luminance = new float[cols * rows];
+            var buckets = new Dictionary<int, int>();
+            int min = 255, max = 0;
+            double sum = 0;
+
+            // The fingerprint: a 4 × 4 grid of mean colours.
+            var cellSum = new double[16 * 3];
+            var cellCount = new int[16];
+
+            for (var gy = 0; gy < rows; gy++)
+            {
+                for (var gx = 0; gx < cols; gx++)
+                {
+                    var c = pixels[gy * stepY * width + gx * stepX];
+                    var l = 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+                    luminance[gy * cols + gx] = l;
+                    sum += l;
+                    min = Mathf.Min(min, Mathf.Min(c.r, Mathf.Min(c.g, c.b)));
+                    max = Mathf.Max(max, Mathf.Max(c.r, Mathf.Max(c.g, c.b)));
+                    var key = ((c.r >> 4) << 8) | ((c.g >> 4) << 4) | (c.b >> 4);
+                    buckets.TryGetValue(key, out var count);
+                    buckets[key] = count + 1;
+
+                    // Texture rows run bottom to top; the fingerprint reads top to bottom like a picture.
+                    var cell = Mathf.Min(3, (rows - 1 - gy) * 4 / rows) * 4 + Mathf.Min(3, gx * 4 / cols);
+                    cellSum[cell * 3] += c.r;
+                    cellSum[cell * 3 + 1] += c.g;
+                    cellSum[cell * 3 + 2] += c.b;
+                    cellCount[cell]++;
+                }
+            }
+
+            var samples = cols * rows;
+            var sorted = (float[])luminance.Clone();
+            Array.Sort(sorted);
+            metrics.meanLuma = (float)(sum / samples);
+            metrics.p5Luma = sorted[(int)(sorted.Length * 0.05f)];
+            metrics.p95Luma = sorted[(int)(sorted.Length * 0.95f)];
+            metrics.contrast = metrics.p95Luma - metrics.p5Luma;
+
+            double entropy = 0;
+            var dominant = 0;
+            foreach (var count in buckets.Values)
+            {
+                var p = (double)count / samples;
+                entropy -= p * Math.Log(p, 2);
+                if (count > dominant) dominant = count;
+            }
+            metrics.colorBuckets = buckets.Count;
+            metrics.colorEntropyBits = (float)entropy;
+            metrics.dominantColorShare = (float)dominant / samples;
+
+            int edges = 0, checkedPairs = 0;
+            for (var gy = 0; gy < rows - 1; gy++)
+            {
+                for (var gx = 0; gx < cols - 1; gx++)
+                {
+                    var i = gy * cols + gx;
+                    var dx = Mathf.Abs(luminance[i] - luminance[i + 1]);
+                    var dy = Mathf.Abs(luminance[i] - luminance[i + cols]);
+                    if (Mathf.Max(dx, dy) > 12f) edges++;
+                    checkedPairs++;
+                }
+            }
+            metrics.edgeDensity = checkedPairs > 0 ? (float)edges / checkedPairs : 0f;
+
+            var signature = new StringBuilder(16 * 6);
+            for (var cell = 0; cell < 16; cell++)
+            {
+                var n = Mathf.Max(1, cellCount[cell]);
+                signature.Append(((int)(cellSum[cell * 3] / n)).ToString("x2"));
+                signature.Append(((int)(cellSum[cell * 3 + 1] / n)).ToString("x2"));
+                signature.Append(((int)(cellSum[cell * 3 + 2] / n)).ToString("x2"));
+            }
+            metrics.signature = signature.ToString();
+
+            metrics.variance = max - min;
+            metrics.ok = metrics.variance > 8 || metrics.colorBuckets > 3;
+            metrics.reason = metrics.ok ? "nonblank" : "low-variance";
+        }
+
+        /// <summary>
+        /// How many of the 16 fingerprint cells differ between two frames by more than <paramref name="tolerance"/>
+        /// (of 255) in any channel. -1 when either fingerprint is not 96 hex digits.
+        /// </summary>
+        public static int ChangedCells(string a, string b, int tolerance = 24)
+        {
+            if (a == null || b == null || a.Length != 96 || b.Length != 96) return -1;
+            var changed = 0;
+            for (var cell = 0; cell < 16; cell++)
+            {
+                var differs = false;
+                for (var channel = 0; channel < 3 && !differs; channel++)
+                {
+                    var at = cell * 6 + channel * 2;
+                    if (!int.TryParse(a.Substring(at, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var va) ||
+                        !int.TryParse(b.Substring(at, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var vb))
+                        return -1;
+                    differs = Mathf.Abs(va - vb) > tolerance;
+                }
+                if (differs) changed++;
+            }
+            return changed;
+        }
+
+        /// <summary>
+        /// The physics side of a performance note: "physics: fixedStep=0.02 bodies=14 colliders=96 triggers=7 ccd=1",
+        /// 3D and 2D together. Report it when physics changed, measured during active play.
+        /// </summary>
+        public static string PhysicsSummary()
+        {
+            int bodies = 0, colliders = 0, triggers = 0, continuous = 0;
+            foreach (var body in QaLocator.All<Rigidbody>())
+            {
+                bodies++;
+                if (body.collisionDetectionMode != CollisionDetectionMode.Discrete) continuous++;
+            }
+            foreach (var collider in QaLocator.All<Collider>())
+            {
+                if (!collider.enabled) continue;
+                colliders++;
+                if (collider.isTrigger) triggers++;
+            }
+            foreach (var body in QaLocator.All<Rigidbody2D>())
+            {
+                bodies++;
+                if (body.collisionDetectionMode != CollisionDetectionMode2D.Discrete) continuous++;
+            }
+            foreach (var collider in QaLocator.All<Collider2D>())
+            {
+                if (!collider.enabled) continue;
+                colliders++;
+                if (collider.isTrigger) triggers++;
+            }
+            return string.Format(CultureInfo.InvariantCulture, "physics: fixedStep={0:0.####} bodies={1} colliders={2} triggers={3} ccd={4}",
+                Time.fixedDeltaTime, bodies, colliders, triggers, continuous);
+        }
+
+        /// <summary>Distinct meshes on enabled renderers in the loaded scenes: the number a mesh budget is about.</summary>
+        public static int DistinctMeshes()
+        {
+            var meshes = new HashSet<Mesh>();
+            foreach (var filter in QaLocator.All<MeshFilter>())
+            {
+                var renderer = filter.GetComponent<Renderer>();
+                if (renderer != null && renderer.enabled && filter.sharedMesh != null) meshes.Add(filter.sharedMesh);
+            }
+            foreach (var skinned in QaLocator.All<SkinnedMeshRenderer>())
+                if (skinned.enabled && skinned.sharedMesh != null)
+                    meshes.Add(skinned.sharedMesh);
+            return meshes.Count;
+        }
+
+        /// <summary>Distinct textures on the materials of enabled renderers in the loaded scenes: the number a texture budget is about.</summary>
+        public static int DistinctTextures()
+        {
+            var textures = new HashSet<Texture>();
+            var materials = new HashSet<Material>();
+            var ids = new List<int>();
+            foreach (var renderer in QaLocator.All<Renderer>())
+            {
+                if (!renderer.enabled) continue;
+                foreach (var material in renderer.sharedMaterials)
+                {
+                    if (material == null || !materials.Add(material)) continue;
+                    ids.Clear();
+                    material.GetTexturePropertyNameIDs(ids);
+                    foreach (var id in ids)
+                    {
+                        var texture = material.GetTexture(id);
+                        if (texture != null) textures.Add(texture);
+                    }
+                }
+            }
+            return textures.Count;
+        }
+    }
+
+    /// <summary>
+    /// The frame's render counters, as the Profiler counts them, plus frame times. Create it at the start of a test,
+    /// let a few frames pass, read, and Dispose. The counters exist in the Editor and in development builds. In the
+    /// Editor they count everything the Editor drew that frame, so a visible Scene view adds to them: read them as an
+    /// upper bound, and compare like with like. Which counters exist changes between Unity versions: one that is
+    /// missing, or is there but never fed, reads "n/a" instead of a zero that looks like a pass.
+    /// </summary>
+    public sealed class RenderCounters : IDisposable
+    {
+        ProfilerRecorder drawCalls;
+        ProfilerRecorder batches;
+        ProfilerRecorder setPass;
+        ProfilerRecorder triangles;
+        ProfilerRecorder vertices;
+        ProfilerRecorder textures;
+        readonly List<float> frameTimes = new List<float>(512);
+
+        public RenderCounters()
+        {
+            // A recorder started on a name this Editor does not have still reads 0, so ask what exists first — by
+            // category too: other categories reuse the names (UI Toolkit has a "Batches Count" of its own).
+            var known = new HashSet<string>();
+            var handles = new List<ProfilerRecorderHandle>();
+            ProfilerRecorderHandle.GetAvailable(handles);
+            foreach (var handle in handles)
+            {
+                var description = ProfilerRecorderHandle.GetDescription(handle);
+                if (description.Category.Name == ProfilerCategory.Render.Name) known.Add(description.Name);
+            }
+
+            drawCalls = Start(known, "Draw Calls Count");
+            batches = Start(known, "Total Batches Count", "Batches Count");
+            setPass = Start(known, "SetPass Calls Count");
+            triangles = Start(known, "Triangles Count");
+            vertices = Start(known, "Vertices Count");
+            textures = Start(known, "Used Textures Count");
+        }
+
+        static ProfilerRecorder Start(HashSet<string> known, params string[] names)
+        {
+            foreach (var name in names)
+                if (known.Contains(name))
+                    return ProfilerRecorder.StartNew(ProfilerCategory.Render, name);
+            return default;
+        }
+
+        /// <summary>-1 when this Unity does not publish the counter.</summary>
+        public long DrawCalls => Read(drawCalls);
+        public long Batches => Read(batches);
+        public long SetPassCalls => Read(setPass);
+        public long Triangles => Read(triangles);
+        public long Vertices => Read(vertices);
+
+        /// <summary>-1 also when the counter is there but stays at 0 while things are drawn: some versions never feed it.</summary>
+        public long Textures
+        {
+            get
+            {
+                var value = Read(textures);
+                return value == 0 && DrawCalls > 0 ? -1 : value;
+            }
+        }
+
+        static long Read(ProfilerRecorder recorder) => recorder.Valid ? recorder.LastValue : -1;
+
+        /// <summary>Call once a frame while measuring (Time.unscaledDeltaTime), for the frame-time figures.</summary>
+        public void Tick(float unscaledDeltaTime)
+        {
+            if (unscaledDeltaTime > 0f && frameTimes.Count < 100_000) frameTimes.Add(unscaledDeltaTime * 1000f);
+        }
+
+        public int Frames => frameTimes.Count;
+
+        public float MeanFrameMs
+        {
+            get
+            {
+                if (frameTimes.Count == 0) return 0f;
+                double sum = 0;
+                foreach (var t in frameTimes) sum += t;
+                return (float)(sum / frameTimes.Count);
+            }
+        }
+
+        public float P95FrameMs => Percentile(0.95f);
+        public float WorstFrameMs => Percentile(1f);
+
+        float Percentile(float p)
+        {
+            if (frameTimes.Count == 0) return 0f;
+            var sorted = frameTimes.ToArray();
+            Array.Sort(sorted);
+            return sorted[Mathf.Clamp(Mathf.CeilToInt(sorted.Length * p) - 1, 0, sorted.Length - 1)];
+        }
+
+        public void ResetFrames() => frameTimes.Clear();
+
+        /// <summary>
+        /// "drawCalls=212 batches=180 setPass=41 triangles=412300 vertices=390112 textures=37 meshes=88". The mesh
+        /// and texture numbers are counted from the scene (QaMetrics.DistinctMeshes and DistinctTextures).
+        /// </summary>
+        public string Summary(int meshes, int textures) =>
+            $"drawCalls={Text(DrawCalls)} batches={Text(Batches)} setPass={Text(SetPassCalls)} triangles={Text(Triangles)} " +
+            $"vertices={Text(Vertices)} textures={textures} texturesDrawn={Text(Textures)} meshes={meshes}";
+
+        /// <summary>The rows over a budget, as "drawCalls 412 > 300". Empty when within it.</summary>
+        public List<string> Over(RenderBudget budget, int meshes, int textures)
+        {
+            var over = new List<string>();
+            if (DrawCalls > budget.drawCalls) over.Add($"drawCalls {DrawCalls} > {budget.drawCalls}");
+            if (Triangles > budget.triangles) over.Add($"triangles {Triangles} > {budget.triangles}");
+            if (meshes > budget.meshes) over.Add($"meshes {meshes} > {budget.meshes}");
+            if (textures > budget.textures) over.Add($"textures {textures} > {budget.textures}");
+            return over;
+        }
+
+        static string Text(long value) => value < 0 ? "n/a" : value.ToString(CultureInfo.InvariantCulture);
+
+        public void Dispose()
+        {
+            Stop(ref drawCalls);
+            Stop(ref batches);
+            Stop(ref setPass);
+            Stop(ref triangles);
+            Stop(ref vertices);
+            Stop(ref textures);
+        }
+
+        static void Stop(ref ProfilerRecorder recorder)
+        {
+            if (recorder.Valid) recorder.Dispose();
+            recorder = default;
+        }
+    }
+
+    /// <summary>Counts the errors, exceptions and failed asserts logged while it is listening. Test lines are not errors.</summary>
+    public sealed class QaErrors : IDisposable
+    {
+        public int Count { get; private set; }
+        public string First { get; private set; }
+
+        public QaErrors()
+        {
+            Application.logMessageReceived += OnLog;
+        }
+
+        void OnLog(string message, string stackTrace, LogType type)
+        {
+            if (type != LogType.Error && type != LogType.Exception && type != LogType.Assert) return;
+            if (message != null && message.Contains("[ZettaTest]")) return;
+            Count++;
+            if (First == null) First = message == null ? "" : (message.Length > 160 ? message.Substring(0, 160) + "…" : message);
+        }
+
+        public void Dispose()
+        {
+            Application.logMessageReceived -= OnLog;
+        }
+    }
+}

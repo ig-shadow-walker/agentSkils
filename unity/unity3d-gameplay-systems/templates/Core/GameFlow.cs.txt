@@ -1,0 +1,155 @@
+using System;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace Game.Core
+{
+    public enum GameState
+    {
+        Menu,
+        Playing,
+        Paused,
+        Won,
+        Lost,
+    }
+
+    /// <summary>
+    /// The run: its state, score, clock and seed. One per scene. Everything else asks this what is going on
+    /// (<see cref="State"/>) and listens for changes; nothing else keeps its own copy of "are we playing".
+    /// </summary>
+    [DefaultExecutionOrder(-50)]
+    public sealed class GameFlow : MonoBehaviour
+    {
+        public static GameFlow Instance { get; private set; }
+
+        [Tooltip("Wait in Menu for StartRun() (a title screen). Off = the run starts with the scene.")]
+        public bool startInMenu;
+
+        [Tooltip("The run's random seed. The same seed plays out the same way.")]
+        public int seed = 1;
+
+        [Tooltip("Reaching this score wins the run. 0 = no score target; call Win() yourself.")]
+        public int targetScore;
+
+        [Tooltip("Restart by loading the scene again (it must be in Build Settings). Off = reset in place: listeners of RunStarted put themselves back, which is faster.")]
+        public bool reloadSceneOnRestart;
+
+        public GameState State { get; private set; } = GameState.Menu;
+        public int Score { get; private set; }
+
+        /// <summary>Seconds of game time played in this run.</summary>
+        public float RunTime { get; private set; }
+
+        /// <summary>How many runs have started since the scene loaded.</summary>
+        public int Runs { get; private set; }
+
+        /// <summary>(from, to).</summary>
+        public event Action<GameState, GameState> StateChanged;
+        public event Action<int> ScoreChanged;
+
+        /// <summary>A run begins: put yourself back to your starting state.</summary>
+        public event Action RunStarted;
+
+        void Awake()
+        {
+            if (Instance != null && Instance != this)
+            {
+                Destroy(gameObject);
+                return;
+            }
+            Instance = this;
+        }
+
+        void Start()
+        {
+            if (!startInMenu) StartRun();
+        }
+
+        void OnDestroy()
+        {
+            if (Instance == this) Instance = null;
+        }
+
+        void Update()
+        {
+            if (State == GameState.Playing) RunTime += Time.deltaTime;
+            var input = InputReader.Instance;
+            if (input == null || !input.Intent.Pause) return;
+            if (State == GameState.Playing) Pause();
+            else if (State == GameState.Paused) Resume();
+        }
+
+        public void StartRun()
+        {
+            Rng.Game = new Rng(seed);
+            TimeControl.Paused = false;
+            Score = 0;
+            RunTime = 0f;
+            Runs++;
+            Set(GameState.Playing);
+            RunStarted?.Invoke();
+            ScoreChanged?.Invoke(Score);
+        }
+
+        public void AddScore(int points)
+        {
+            if (State != GameState.Playing || points == 0) return;
+            Score += points;
+            ScoreChanged?.Invoke(Score);
+            if (targetScore > 0 && Score >= targetScore) Win();
+        }
+
+        public void Pause()
+        {
+            if (State != GameState.Playing) return;
+            TimeControl.Paused = true;
+            Set(GameState.Paused);
+        }
+
+        public void Resume()
+        {
+            if (State != GameState.Paused) return;
+            TimeControl.Paused = false;
+            Set(GameState.Playing);
+        }
+
+        public void Win()
+        {
+            if (State != GameState.Playing) return;
+            Set(GameState.Won);
+            GameEvents.Raise(GameEventType.Win, transform.position);
+        }
+
+        public void Lose()
+        {
+            if (State != GameState.Playing) return;
+            Set(GameState.Lost);
+            GameEvents.Raise(GameEventType.Fail, transform.position);
+        }
+
+        /// <summary>Another go, at once: losing should cost seconds, not a loading screen.</summary>
+        public void Restart()
+        {
+            TimeControl.Paused = false;
+            if (reloadSceneOnRestart) SceneManager.LoadScene(SceneManager.GetActiveScene().name);
+            else StartRun();
+        }
+
+        public void ToMenu()
+        {
+            TimeControl.Paused = false;
+            Set(GameState.Menu);
+        }
+
+        void Set(GameState next)
+        {
+            if (next == State) return;
+            var previous = State;
+            State = next;
+            StateChanged?.Invoke(previous, next);
+        }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics() => Instance = null;
+    }
+}

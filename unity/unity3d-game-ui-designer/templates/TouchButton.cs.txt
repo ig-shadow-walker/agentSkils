@@ -1,0 +1,113 @@
+using UnityEngine;
+using UnityEngine.Events;
+using UnityEngine.EventSystems;
+using UnityEngine.UI;
+
+namespace Game.UI
+{
+    /// <summary>
+    /// An action button for touch screens: jump, fire, dash. Like <see cref="TouchStick"/> it takes its pointer from
+    /// the EventSystem and lets go on pointer up and whenever it is disabled or the app loses focus. The game reads
+    /// <see cref="Held"/> for hold actions and <see cref="ConsumePress"/> for one-shot ones, or listens to the events.
+    /// </summary>
+    [RequireComponent(typeof(RectTransform))]
+    public class TouchButton : MonoBehaviour, IPointerDownHandler, IPointerUpHandler
+    {
+        [Tooltip("The action's name, the same one the keyboard and gamepad use for it: \"Jump\", \"Fire\", \"Dash\".")]
+        public string id = "Jump";
+
+        [Header("Pressed look (optional)")]
+        public Graphic tint;
+        public Color normal = new Color(1f, 1f, 1f, 0.5f);
+        public Color pressed = new Color(1f, 1f, 1f, 0.9f);
+        public RectTransform scaled;
+        [Range(0.7f, 1f)] public float pressedScale = 0.92f;
+
+        [Tooltip("An Image of type Filled / Radial 360 over the button: 1 = just used, 0 = ready.")]
+        public Image cooldown;
+
+        public UnityEvent onDown = new UnityEvent();
+        public UnityEvent onUp = new UnityEvent();
+
+        public bool Held { get; private set; }
+
+        /// <summary>True during the frame the button went down (pointer events arrive before scripts' Update).</summary>
+        public bool PressedThisFrame => pressedFrame == Time.frameCount;
+
+        const int NoPointer = int.MinValue;
+        int pointer = NoPointer;
+        int pressedFrame = -1;
+        bool latched;
+
+        void OnEnable()
+        {
+            Look();
+        }
+
+        /// <summary>True once for each press, whenever it is asked — a press is never missed between frames.</summary>
+        public bool ConsumePress()
+        {
+            var was = latched;
+            latched = false;
+            return was;
+        }
+
+        public void SetCooldown(float remaining01)
+        {
+            if (cooldown == null) return;
+            cooldown.fillAmount = Mathf.Clamp01(remaining01);
+            cooldown.enabled = remaining01 > 0.001f;
+        }
+
+        public void OnPointerDown(PointerEventData eventData)
+        {
+            if (Held) return;
+            Held = true;
+            latched = true;
+            pointer = eventData.pointerId;
+            pressedFrame = Time.frameCount;
+            Look();
+            onDown.Invoke();
+        }
+
+        public void OnPointerUp(PointerEventData eventData)
+        {
+            if (eventData.pointerId == pointer) Release();
+        }
+
+        public void Release()
+        {
+            if (!Held) return;
+            Held = false;
+            pointer = NoPointer;
+            Look();
+            onUp.Invoke();
+        }
+
+        void OnDisable()
+        {
+            Release();
+            latched = false;
+        }
+
+        void OnApplicationFocus(bool focused)
+        {
+            if (!focused) Release();
+        }
+
+        void OnApplicationPause(bool paused)
+        {
+            if (paused) Release();
+        }
+
+        void Look()
+        {
+            if (tint != null) tint.color = Held ? pressed : normal;
+            if (scaled != null)
+            {
+                var scale = Held ? pressedScale : 1f;
+                scaled.localScale = new Vector3(scale, scale, 1f);
+            }
+        }
+    }
+}

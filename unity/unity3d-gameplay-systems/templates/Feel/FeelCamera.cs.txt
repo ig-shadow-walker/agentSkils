@@ -1,0 +1,129 @@
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace Game.Core
+{
+    /// <summary>
+    /// Camera shake and FOV punch, on the camera object. They are put on in LateUpdate, after whatever places the
+    /// camera (a follow script, Cinemachine, an animation), and taken off again as soon as this camera has rendered,
+    /// so the script that places the camera is never disturbed, nothing piles up, and gameplay that reads the camera
+    /// in Update sees it where it really is. They are on before Unity lays out the frame's canvases, so a Screen
+    /// Space - Camera HUD moves with the camera and stays still on screen.
+    /// </summary>
+    [DefaultExecutionOrder(1000)]
+    [RequireComponent(typeof(Camera))]
+    [DisallowMultipleComponent]
+    public sealed class FeelCamera : MonoBehaviour
+    {
+        /// <summary>The camera Feel.Shake and Feel.FovPunch act on: the one enabled last.</summary>
+        public static FeelCamera Active { get; private set; }
+
+        [Tooltip("Sideways and up-down movement at full shake, in metres. Scale it with how far the camera is from the action.")]
+        public float maxOffset = 0.55f;
+
+        [Tooltip("Roll at full shake, in degrees.")]
+        public float maxRoll = 5.7f;
+
+        [Tooltip("Trauma lost per second. Shake must always die away.")]
+        public float traumaDecay = 1.4f;
+
+        public float frequency = 32f;
+
+        [Tooltip("The most FOV punch that can pile up, in degrees.")]
+        public float maxFovPunch = 10f;
+
+        [Tooltip("Seconds for a FOV punch to fall to about a third.")]
+        public float fovPunchTime = 0.2f;
+
+        public float Trauma { get; private set; }
+
+        Camera cam;
+        float time;
+        float fovPunch;
+        bool applied;
+        Vector3 basePosition;
+        Quaternion baseRotation;
+        float baseFov;
+
+        public void AddTrauma(float amount) => Trauma = Mathf.Clamp01(Trauma + amount);
+
+        public void PunchFov(float degrees) => fovPunch = Mathf.Min(maxFovPunch, fovPunch + degrees);
+
+        void Awake() => cam = GetComponent<Camera>();
+
+        void OnEnable()
+        {
+            Active = this;
+            RenderPipelineManager.endCameraRendering += OnEndCamera;
+        }
+
+        void OnDisable()
+        {
+            RenderPipelineManager.endCameraRendering -= OnEndCamera;
+            Remove();
+            if (Active == this) Active = null;
+        }
+
+        void Update()
+        {
+            // A frame this camera did not render (a hidden Game view) never took the shake off: do it before
+            // anything places the camera again.
+            Remove();
+
+            // Real time, so the shake plays through a hit-stop; its own clock, so it is the same every run.
+            var dt = Mathf.Min(Time.unscaledDeltaTime, 0.1f);
+            time += dt;
+            Trauma = Mathf.Max(0f, Trauma - traumaDecay * dt);
+            if (fovPunch > 0f)
+            {
+                fovPunch *= Mathf.Exp(-dt / Mathf.Max(0.01f, fovPunchTime));
+                if (fovPunch < 0.01f) fovPunch = 0f;
+            }
+        }
+
+        // Late in LateUpdate (the execution order above): after the scripts that place the camera.
+        void LateUpdate() => Apply();
+
+        // URP and HDRP.
+        void OnEndCamera(ScriptableRenderContext context, Camera camera)
+        {
+            if (camera == cam) Remove();
+        }
+
+        // The Built-in pipeline.
+        void OnPostRender() => Remove();
+
+        void Apply()
+        {
+            if (applied || (Trauma <= 0f && fovPunch <= 0f)) return;
+            basePosition = transform.localPosition;
+            baseRotation = transform.localRotation;
+            baseFov = cam.fieldOfView;
+            var shake = Trauma * Trauma;
+            var t = time * frequency;
+            transform.localPosition = basePosition + baseRotation * new Vector3(maxOffset * shake * Noise(t, 1f), maxOffset * shake * Noise(t, 2f), 0f);
+            transform.localRotation = baseRotation * Quaternion.Euler(0f, 0f, maxRoll * shake * Noise(t, 3f));
+            cam.fieldOfView = baseFov + fovPunch;
+            applied = true;
+        }
+
+        void Remove()
+        {
+            if (!applied) return;
+            transform.localPosition = basePosition;
+            transform.localRotation = baseRotation;
+            cam.fieldOfView = baseFov;
+            applied = false;
+        }
+
+        /// <summary>-1 to 1, a different stream per seed, from the shake's own clock: no random numbers are used up.</summary>
+        static float Noise(float t, float seed)
+        {
+            var x = Mathf.Sin(t * 12.9898f + seed * 78.233f) * 43758.5453f;
+            return (x - Mathf.Floor(x)) * 2f - 1f;
+        }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics() => Active = null;
+    }
+}

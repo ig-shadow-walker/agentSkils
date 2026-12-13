@@ -1,0 +1,218 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+using Game.Testing;
+using UnityEngine;
+using UnityEngine.Events;
+using UnityEngine.Profiling;
+using UnityEngine.SceneManagement;
+
+namespace Game.Diagnostics
+{
+    /// <summary>
+    /// A play test for leaks: it restarts the game several times and counts what is left. Materials, meshes,
+    /// textures, render textures and game objects made at run time are counted after a first warm-up cycle and again
+    /// after <see cref="cycles"/> more; anything that grows with every restart is a leak, and the names that grew
+    /// are logged so the culprit is obvious ("Lit (Instance) +12" is a renderer.material nobody destroyed).
+    ///
+    /// Two numbers per kind:
+    ///  - piled up: growth per cycle before Unity unloads unused assets. This is what a long session without a scene
+    ///    load accumulates.
+    ///  - still held: growth left after Resources.UnloadUnusedAssets() and a collection. Something still references
+    ///    these: a static list, an event nobody unsubscribed from, a DontDestroyOnLoad object made twice.
+    ///
+    /// A cycle is a reload of the active scene, or (CallRestart) whatever <see cref="restart"/> is wired to.
+    /// Counted in the Editor: only objects created at run time, not the project's assets.
+    /// </summary>
+    public class LeakCheck : TestRun
+    {
+        public enum CycleKind
+        {
+            ReloadScene,
+            CallRestart,
+        }
+
+        public CycleKind cycle = CycleKind.ReloadScene;
+
+        [Tooltip("CallRestart: what starts a fresh run (the game's own restart method).")]
+        public UnityEvent restart = new UnityEvent();
+
+        [Range(2, 20)] public int cycles = 4;
+
+        [Tooltip("Real seconds to let each cycle spawn what it spawns.")]
+        public float settleSeconds = 1f;
+
+        [Tooltip("Objects of one kind allowed to appear per cycle before it is called a leak.")]
+        public int allowedPerCycle;
+
+        static LeakCheck active;
+
+        // Play tests run with domain reload off: statics outlive a run unless they are reset here.
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics()
+        {
+            active = null;
+        }
+
+        struct Kind
+        {
+            public string Name;
+            public Func<UnityEngine.Object[]> All;
+        }
+
+        static readonly Kind[] Kinds =
+        {
+            new Kind { Name = "materials", All = () => Resources.FindObjectsOfTypeAll<Material>() },
+            new Kind { Name = "meshes", All = () => Resources.FindObjectsOfTypeAll<Mesh>() },
+            new Kind { Name = "textures", All = () => Resources.FindObjectsOfTypeAll<Texture>() },
+            new Kind { Name = "game objects", All = () => Resources.FindObjectsOfTypeAll<GameObject>() },
+            new Kind { Name = "audio clips", All = () => Resources.FindObjectsOfTypeAll<AudioClip>() },
+        };
+
+        class Census
+        {
+            public readonly Dictionary<string, int>[] Names = new Dictionary<string, int>[Kinds.Length];
+            public readonly int[] Totals = new int[Kinds.Length];
+            public long ManagedBytes;
+            public long NativeBytes;
+        }
+
+        void Awake()
+        {
+            // The reloaded scene brings a second copy of this object; the first one is the test.
+            if (active != null && active != this)
+            {
+                enabled = false;
+                Destroy(gameObject);
+                return;
+            }
+            active = this;
+            if (cycle == CycleKind.ReloadScene)
+            {
+                transform.SetParent(null);
+                DontDestroyOnLoad(gameObject);
+            }
+        }
+
+        protected override IEnumerator Run()
+        {
+            if (cycle == CycleKind.ReloadScene && string.IsNullOrEmpty(SceneManager.GetActiveScene().path))
+            {
+                Fail("the scene can be reloaded", "the open scene has never been saved; save it first");
+                yield break;
+            }
+            if (cycle == CycleKind.CallRestart && restart.GetPersistentEventCount() == 0)
+                Info("LeakCheck.restart has nothing wired to it: the cycles will do nothing. Wire the game's restart method, or use ReloadScene.");
+
+            yield return RealSeconds(settleSeconds);
+            yield return OneCycle(); // the first one fills caches and pools; it is not counted
+            yield return Unload();
+            var first = Count();
+
+            for (var i = 0; i < cycles; i++) yield return OneCycle();
+            var piled = Count();
+            yield return Unload();
+            var held = Count();
+
+            for (var k = 0; k < Kinds.Length; k++)
+            {
+                var name = Kinds[k].Name;
+                var perCycle = (piled.Totals[k] - first.Totals[k]) / (float)cycles;
+                var kept = held.Totals[k] - first.Totals[k];
+                Info($"leak {name}: {first.Totals[k]} after warm-up, {piled.Totals[k]} after {cycles} more cycles ({Num(perCycle)} per cycle), {held.Totals[k]} after unloading unused ({Signed(kept)})");
+                var grewPiled = Grew(first.Names[k], piled.Names[k]);
+                var grewHeld = Grew(first.Names[k], held.Names[k]);
+                Check(perCycle <= allowedPerCycle, $"{name} do not pile up over restarts",
+                    $"{Num(perCycle)} more each cycle: {grewPiled}");
+                Check(kept <= allowedPerCycle * cycles, $"no {name} are still held after {cycles} restarts",
+                    $"{kept} more than after the warm-up, still referenced by something: {grewHeld}");
+            }
+
+            var managed = (held.ManagedBytes - first.ManagedBytes) / 1024f / cycles;
+            var native = (held.NativeBytes - first.NativeBytes) / 1024f / cycles;
+            Info($"leak memory: managed {Signed(Mathf.RoundToInt(managed))} KB per cycle, native {Signed(Mathf.RoundToInt(native))} KB per cycle " +
+                 "(the Editor's own memory moves too; a steady climb over more cycles is the signal, and managed growth with no object growth points at event subscriptions or static collections)");
+        }
+
+        IEnumerator OneCycle()
+        {
+            if (cycle == CycleKind.CallRestart)
+            {
+                restart.Invoke();
+            }
+            else
+            {
+                var scene = SceneManager.GetActiveScene();
+                AsyncOperation load;
+#if UNITY_EDITOR
+                // By path: works in the Editor whether or not the scene is in Build Settings.
+                load = UnityEditor.SceneManagement.EditorSceneManager.LoadSceneAsyncInPlayMode(scene.path, new LoadSceneParameters(LoadSceneMode.Single));
+#else
+                load = SceneManager.LoadSceneAsync(scene.buildIndex, LoadSceneMode.Single);
+#endif
+                while (load != null && !load.isDone) yield return null;
+            }
+            yield return RealSeconds(settleSeconds);
+        }
+
+        static IEnumerator Unload()
+        {
+            var unload = Resources.UnloadUnusedAssets();
+            while (!unload.isDone) yield return null;
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            yield return null;
+        }
+
+        static Census Count()
+        {
+            var census = new Census();
+            for (var k = 0; k < Kinds.Length; k++)
+            {
+                var names = new Dictionary<string, int>();
+                var total = 0;
+                foreach (var item in Kinds[k].All())
+                {
+                    if (!Counted(item)) continue;
+                    total++;
+                    names.TryGetValue(item.name, out var seen);
+                    names[item.name] = seen + 1;
+                }
+                census.Names[k] = names;
+                census.Totals[k] = total;
+            }
+            census.ManagedBytes = GC.GetTotalMemory(false);
+            census.NativeBytes = Profiler.GetTotalAllocatedMemoryLong();
+            return census;
+        }
+
+        /// <summary>Made at run time by the game: not the Editor's own hidden objects, and not an asset on disk.</summary>
+        static bool Counted(UnityEngine.Object item)
+        {
+            if (item == null) return false;
+            if ((item.hideFlags & HideFlags.HideAndDontSave) == HideFlags.HideAndDontSave) return false;
+#if UNITY_EDITOR
+            if (UnityEditor.EditorUtility.IsPersistent(item)) return false;
+#endif
+            return true;
+        }
+
+        /// <summary>"Lit (Instance) +12, Trail Mesh +4": the names there are more of now.</summary>
+        static string Grew(Dictionary<string, int> before, Dictionary<string, int> after)
+        {
+            var grown = new List<KeyValuePair<string, int>>();
+            foreach (var pair in after)
+            {
+                before.TryGetValue(pair.Key, out var was);
+                if (pair.Value > was) grown.Add(new KeyValuePair<string, int>(pair.Key, pair.Value - was));
+            }
+            if (grown.Count == 0) return "nothing by name";
+            return string.Join(", ", grown.OrderByDescending(g => g.Value).Take(4)
+                .Select(g => $"{(string.IsNullOrEmpty(g.Key) ? "(unnamed)" : g.Key)} +{g.Value}"));
+        }
+
+        static string Signed(int value) => value > 0 ? "+" + value : value.ToString();
+    }
+}

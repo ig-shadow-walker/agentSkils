@@ -1,0 +1,272 @@
+using UnityEngine;
+
+namespace Game.Vfx
+{
+    /// <summary>
+    /// The four textures every effect shares, drawn in code once: no image files, no downloads, under 1.5 MB on the
+    /// GPU. All tile without a seam where they repeat, so rings, cylinders and domes show no join.
+    ///
+    ///   Noise     R organic warped FBM · G 4:1 painterly streaks · B 8:1 calligraphy shreds · A Voronoi ridges
+    ///   Flowmap   RG a divergence-free velocity packed into 0..1 · B its strength · A the stream function
+    ///   SmokePuff R top-lit shading · G coarse billow · B fine erosion · A soft silhouette
+    ///   StarGlint a hot core with four concave needles, for sparks, embers and motes
+    ///
+    /// Making them takes a moment (a fifth of a second or so): call <see cref="Warm"/> while the scene loads, not on
+    /// the first hit.
+    /// </summary>
+    public static class VfxTextures
+    {
+        static Texture2D noise;
+        static Texture2D flowmap;
+        static Texture2D smokePuff;
+        static Texture2D starGlint;
+
+        public static Texture2D Noise => noise != null ? noise : noise = CreateNoiseAtlas(Mobile ? 256 : 320);
+        public static Texture2D Flowmap => flowmap != null ? flowmap : flowmap = CreateFlowmap(Mobile ? 192 : 256);
+        public static Texture2D SmokePuff => smokePuff != null ? smokePuff : smokePuff = CreateSmokePuff(Mobile ? 192 : 256);
+        public static Texture2D StarGlint => starGlint != null ? starGlint : starGlint = CreateStarGlint(128);
+
+        /// <summary>Smaller textures. Set before the first use (or call <see cref="Release"/> after changing it).</summary>
+        public static bool Mobile { get; set; }
+
+        /// <summary>How many of the four exist right now.</summary>
+        public static int Count => (noise != null ? 1 : 0) + (flowmap != null ? 1 : 0) + (smokePuff != null ? 1 : 0) + (starGlint != null ? 1 : 0);
+
+        /// <summary>Makes all four now.</summary>
+        public static void Warm()
+        {
+            _ = Noise;
+            _ = Flowmap;
+            _ = SmokePuff;
+            _ = StarGlint;
+        }
+
+        public static void Release()
+        {
+            Kill(ref noise);
+            Kill(ref flowmap);
+            Kill(ref smokePuff);
+            Kill(ref starGlint);
+        }
+
+        // Play tests run with domain reload off: statics outlive Play mode, so start each run clean.
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics()
+        {
+            Release();
+            Mobile = false;
+        }
+
+        static void Kill(ref Texture2D texture)
+        {
+            if (texture != null)
+            {
+                if (Application.isPlaying) Object.Destroy(texture);
+                else Object.DestroyImmediate(texture);
+            }
+            texture = null;
+        }
+
+        // ─── noise ───────────────────────────────────────────────────────────────
+
+        static float Hash2(int ix, int iy, int seed)
+        {
+            unchecked
+            {
+                var n = ix * 374761393 + iy * 668265263 + seed * 1442695041;
+                n = (n ^ (int)((uint)n >> 13)) * 1274126177;
+                n ^= (int)((uint)n >> 16);
+                return (uint)n / 4294967295f;
+            }
+        }
+
+        static int Wrap(int value, int period) => ((value % period) + period) % period;
+
+        /// <summary>Value noise whose lattice wraps every (px, py) cells: it tiles.</summary>
+        static float PeriodicNoise(float x, float y, int px, int py, int seed)
+        {
+            var fx = Mathf.FloorToInt(x);
+            var fy = Mathf.FloorToInt(y);
+            var tx = x - fx;
+            var ty = y - fy;
+            var ux = tx * tx * (3f - 2f * tx);
+            var uy = ty * ty * (3f - 2f * ty);
+
+            var x0 = Wrap(fx, px);
+            var x1 = (x0 + 1) % px;
+            var y0 = Wrap(fy, py);
+            var y1 = (y0 + 1) % py;
+
+            var a = Hash2(x0, y0, seed);
+            var b = Hash2(x1, y0, seed);
+            var c = Hash2(x0, y1, seed);
+            var d = Hash2(x1, y1, seed);
+            return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+        }
+
+        /// <summary>The period doubles with every octave, so the sum still tiles.</summary>
+        static float PeriodicFbm(float u, float v, int basePx, int basePy, int octaves, int seed)
+        {
+            var sum = 0f;
+            var amp = 0.5f;
+            var norm = 0f;
+            var px = basePx;
+            var py = basePy;
+            for (var o = 0; o < octaves; o++)
+            {
+                sum += amp * PeriodicNoise(u * px, v * py, px, py, seed + o * 31);
+                norm += amp;
+                amp *= 0.5f;
+                px *= 2;
+                py *= 2;
+            }
+            return sum / norm;
+        }
+
+        static float PeriodicVoronoiEdge(float u, float v, int px, int py, int seed)
+        {
+            var x = u * px;
+            var y = v * py;
+            var ix = Mathf.FloorToInt(x);
+            var iy = Mathf.FloorToInt(y);
+            var d1 = 10f;
+            var d2 = 10f;
+            for (var oy = -1; oy <= 1; oy++)
+            {
+                for (var ox = -1; ox <= 1; ox++)
+                {
+                    var cx = Wrap(ix + ox, px);
+                    var cy = Wrap(iy + oy, py);
+                    var dx = ix + ox + Hash2(cx, cy, seed) - x;
+                    var dy = iy + oy + Hash2(cx, cy, seed + 17) - y;
+                    var dist = Mathf.Sqrt(dx * dx + dy * dy);
+                    if (dist < d1)
+                    {
+                        d2 = d1;
+                        d1 = dist;
+                    }
+                    else if (dist < d2) d2 = dist;
+                }
+            }
+            return Mathf.Clamp01(1f - (d2 - d1) * 2.5f);
+        }
+
+        static byte Byte(float value01) => (byte)Mathf.RoundToInt(Mathf.Clamp01(value01) * 255f);
+
+        static Texture2D Finish(string name, Color32[] pixels, int size, TextureWrapMode wrap)
+        {
+            // Data, not colour: linear, with mips, and not kept in memory once it is on the GPU.
+            var texture = new Texture2D(size, size, TextureFormat.RGBA32, true, true)
+            {
+                name = name,
+                wrapMode = wrap,
+                filterMode = FilterMode.Trilinear,
+                anisoLevel = 2,
+                hideFlags = HideFlags.DontSave,
+            };
+            texture.SetPixels32(pixels);
+            texture.Apply(true, true);
+            return texture;
+        }
+
+        public static Texture2D CreateNoiseAtlas(int size = 320)
+        {
+            var pixels = new Color32[size * size];
+            for (var y = 0; y < size; y++)
+            {
+                var v = y / (float)size;
+                for (var x = 0; x < size; x++)
+                {
+                    var u = x / (float)size;
+                    var wx = PeriodicFbm(u, v, 4, 4, 3, 11) - 0.5f;
+                    var wy = PeriodicFbm(u, v, 4, 4, 3, 29) - 0.5f;
+
+                    var r = PeriodicFbm(u + wx * 0.26f, v + wy * 0.26f, 5, 5, 4, 47);
+                    var gWarp = (PeriodicFbm(u, v, 3, 8, 2, 71) - 0.5f) * 0.15f;
+                    var g = PeriodicFbm(u + gWarp * 0.4f, v + gWarp * 0.15f, 3, 14, 4, 103);
+                    var bRaw = PeriodicFbm(u, v + wy * 0.08f, 4, 24, 3, 157);
+                    var b = (bRaw - 0.27f) * 2.15f;
+                    var a = PeriodicVoronoiEdge(u + wx * 0.08f, v + wy * 0.08f, 7, 7, 211);
+                    pixels[y * size + x] = new Color32(Byte(r), Byte(g), Byte(b), Byte(a));
+                }
+            }
+            return Finish("VFX Noise Atlas", pixels, size, TextureWrapMode.Repeat);
+        }
+
+        public static Texture2D CreateFlowmap(int size = 256)
+        {
+            var psi = new float[size * size];
+            for (var y = 0; y < size; y++)
+            for (var x = 0; x < size; x++)
+                psi[y * size + x] = PeriodicFbm(x / (float)size, y / (float)size, 4, 4, 4, 521);
+
+            // The velocity is the curl of the stream function, so it has no divergence: nothing piles up or thins out.
+            var pixels = new Color32[size * size];
+            for (var y = 0; y < size; y++)
+            {
+                var ym = (y - 1 + size) % size;
+                var yp = (y + 1) % size;
+                for (var x = 0; x < size; x++)
+                {
+                    var xm = (x - 1 + size) % size;
+                    var xp = (x + 1) % size;
+                    var dPsiDx = (psi[y * size + xp] - psi[y * size + xm]) * size * 0.14f;
+                    var dPsiDy = (psi[yp * size + x] - psi[ym * size + x]) * size * 0.14f;
+                    var vx = Mathf.Clamp(dPsiDy, -1f, 1f);
+                    var vy = Mathf.Clamp(-dPsiDx, -1f, 1f);
+                    var mag = Mathf.Min(1f, Mathf.Sqrt(vx * vx + vy * vy));
+                    pixels[y * size + x] = new Color32(Byte(vx * 0.5f + 0.5f), Byte(vy * 0.5f + 0.5f), Byte(mag), Byte(psi[y * size + x]));
+                }
+            }
+            return Finish("VFX Flowmap", pixels, size, TextureWrapMode.Repeat);
+        }
+
+        public static Texture2D CreateSmokePuff(int size = 256)
+        {
+            var pixels = new Color32[size * size];
+            for (var y = 0; y < size; y++)
+            {
+                var ny = y / (float)size * 2f - 1f;
+                var v = y / (float)size;
+                for (var x = 0; x < size; x++)
+                {
+                    var nx = x / (float)size * 2f - 1f;
+                    var u = x / (float)size;
+                    var r = Mathf.Sqrt(nx * nx + ny * ny);
+                    var fbm = PeriodicFbm(u, v, 4, 4, 4, 313);
+                    var fine = PeriodicFbm(u, v, 8, 8, 3, 409);
+                    var shape = (1f - r) * 1.18f + (fbm - 0.48f) * 0.68f;
+                    // Lit from above: texture rows run bottom to top in Unity, so the top of the puff is +ny.
+                    var topLit = 0.38f + (0.5f + ny * 0.48f) * 0.48f + (fine - 0.5f) * 0.42f;
+                    pixels[y * size + x] = new Color32(Byte(topLit), Byte(fbm), Byte(fine), Byte(shape));
+                }
+            }
+            return Finish("VFX Smoke Puff", pixels, size, TextureWrapMode.Clamp);
+        }
+
+        public static Texture2D CreateStarGlint(int size = 128)
+        {
+            var pixels = new Color32[size * size];
+            for (var y = 0; y < size; y++)
+            {
+                var ny = (y + 0.5f) / size * 2f - 1f;
+                for (var x = 0; x < size; x++)
+                {
+                    var nx = (x + 0.5f) / size * 2f - 1f;
+                    var r = Mathf.Sqrt(nx * nx + ny * ny);
+                    var ax = Mathf.Abs(nx);
+                    var ay = Mathf.Abs(ny);
+                    var core = Mathf.Exp(-r * r * 28f);
+                    var spikeX = Mathf.Exp(-ay * 18f) * Mathf.Max(0f, 1f - ax * 1.04f);
+                    var spikeY = Mathf.Exp(-ax * 18f) * Mathf.Max(0f, 1f - ay * 1.04f);
+                    var spikes = Mathf.Pow(Mathf.Max(0.0001f, Mathf.Max(spikeX, spikeY)), 1.35f) * 0.92f;
+                    var halo = Mathf.Exp(-r * r * 6.5f) * 0.32f * Mathf.Max(0f, 1f - r);
+                    var edgeFade = Mathf.Clamp01((1f - r) * 4.5f);
+                    var value = Byte((core + spikes + halo) * edgeFade);
+                    pixels[y * size + x] = new Color32(value, value, value, value);
+                }
+            }
+            return Finish("VFX Star Glint", pixels, size, TextureWrapMode.Clamp);
+        }
+    }
+}

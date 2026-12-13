@@ -1,0 +1,355 @@
+// Uncomment to use TextMeshPro for every label (the same line is at the top of each UI script that has labels).
+// #define GAME_UI_TMP
+
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using UnityEngine;
+using UnityEngine.UI;
+#if GAME_UI_TMP
+using Label = TMPro.TMP_Text;
+#else
+using Label = UnityEngine.UI.Text;
+#endif
+
+namespace Game.UI
+{
+    /// <summary>
+    /// The in-game HUD. It shows what it is told and decides nothing: the game calls the setters (from its own
+    /// events, never by the HUD reading the simulation), and <see cref="ResetAll"/> on a restart so no value is
+    /// left over from the last run. Every part is optional; leave a field empty and its setter does nothing.
+    ///
+    /// Meters fill by moving the fill's right anchor (anchorMin.x 0, anchorMax.x = value), so they need no sprite.
+    /// Text is written only when the value it shows changes, and all motion runs on unscaled time so the HUD keeps
+    /// moving through a pause or a hit-stop.
+    /// </summary>
+    public class HudView : MonoBehaviour
+    {
+        [Serializable]
+        public class Meter
+        {
+            [Tooltip("The name the game uses: \"boost\", \"shield\", \"ammo\".")]
+            public string id = "boost";
+            public RectTransform fill;
+            public Graphic tint;
+            public UiRole role = UiRole.Boost;
+            [Range(0f, 1f)] public float resetValue = 1f;
+            [NonSerialized] public float target = 1f;
+            [NonSerialized] public float shown = 1f;
+        }
+
+        public UiTheme theme;
+
+        [Header("Health")]
+        public RectTransform healthFill;
+        [Tooltip("A second fill behind the first that follows late, so a hit shows how much was lost.")]
+        public RectTransform healthLag;
+        public Graphic healthTint;
+        public Label healthLabel;
+        [Range(0f, 1f)] public float lowHealth = 0.25f;
+        [Tooltip("A full-screen edge image that flashes when health drops. Its alpha is driven; keep raycastTarget off.")]
+        public Graphic damageFlash;
+        [Range(0f, 1f)] public float damageFlashAlpha = 0.45f;
+
+        [Header("Score")]
+        public Label scoreLabel;
+        [Tooltip("Zero-padded so the number never changes width.")]
+        [Range(1, 10)] public int scoreDigits = 6;
+        public float scoreCountSeconds = 0.4f;
+        public RectTransform scorePulse;
+        public Label bestLabel;
+
+        [Header("Objective and timer")]
+        public Label objectiveLabel;
+        public Label timerLabel;
+        [Tooltip("Show tenths of a second.")]
+        public bool timerTenths;
+
+        [Header("Combo")]
+        public GameObject comboRoot;
+        public Label comboLabel;
+        public RectTransform comboPulse;
+        [Tooltip("The combo is hidden below this.")]
+        public int comboFrom = 2;
+
+        [Header("Cooldown")]
+        [Tooltip("An Image of type Filled / Radial 360 (it needs a sprite). 1 = just used, 0 = ready.")]
+        public Image cooldownRing;
+
+        [Header("Other meters")]
+        public List<Meter> meters = new List<Meter>();
+
+        [Header("Prompt and banner")]
+        public CanvasGroup promptGroup;
+        public Label promptLabel;
+        public CanvasGroup bannerGroup;
+        public Label bannerLabel;
+        public Graphic bannerTint;
+
+        [Header("Motion")]
+        [Tooltip("How fast a meter moves to its value, in full bars per second.")]
+        public float meterSpeed = 5f;
+        public float lagDelay = 0.35f;
+        public float lagSpeed = 0.8f;
+        public float fadeSeconds = 0.15f;
+        [Tooltip("Accessibility: no flashing on damage or low health.")]
+        public bool reduceFlashing;
+
+        float health = 1f, healthShown = 1f, lagShown = 1f, lagWait;
+        int healthNow = int.MinValue, healthMax = int.MinValue;
+        int score, scoreFrom, scoreText = int.MinValue;
+        float scoreShown, scoreClock;
+        int timerText = int.MinValue;
+        int combo;
+        float flash, scoreKick, comboKick;
+        float bannerLeft, bannerAlpha, promptAlpha;
+        bool promptOn;
+        string scoreFormat, objective, prompt;
+
+        public float Health01 => health;
+        public int Score => score;
+        public bool BannerShowing => bannerLeft > 0f;
+        public bool PromptShowing => promptOn;
+
+        void Awake()
+        {
+            scoreFormat = "D" + Mathf.Clamp(scoreDigits, 1, 10);
+            foreach (var meter in meters)
+            {
+                meter.target = meter.shown = meter.resetValue;
+                if (meter.tint != null) meter.tint.color = UiTheme.Of(theme, meter.role);
+            }
+            ResetAll();
+        }
+
+        // ─── what the game calls ─────────────────────────────────────────────────
+
+        public void SetHealth(float current, float max)
+        {
+            var next = max > 0f ? Mathf.Clamp01(current / max) : 0f;
+            if (next < health - 0.0005f)
+            {
+                flash = 1f;
+                lagWait = lagDelay;
+            }
+            health = next;
+            int now = Mathf.CeilToInt(Mathf.Max(0f, current)), top = Mathf.CeilToInt(Mathf.Max(0f, max));
+            if (healthLabel != null && (now != healthNow || top != healthMax))
+                healthLabel.text = now.ToString(CultureInfo.InvariantCulture) + " / " + top.ToString(CultureInfo.InvariantCulture);
+            healthNow = now;
+            healthMax = top;
+        }
+
+        public void SetScore(int value)
+        {
+            if (value == score) return;
+            if (value > score) scoreKick = 1f;
+            scoreFrom = Mathf.RoundToInt(scoreShown);
+            scoreClock = 0f;
+            score = value;
+        }
+
+        public void SetBest(int value)
+        {
+            if (bestLabel != null) bestLabel.text = value.ToString(scoreFormat, CultureInfo.InvariantCulture);
+        }
+
+        public void SetObjective(string text)
+        {
+            // Compared with what was last sent, not with the label: a TextFit may have shortened what the label holds.
+            if (objectiveLabel == null || text == objective) return;
+            objective = text;
+            objectiveLabel.text = text ?? "";
+        }
+
+        /// <summary>Seconds, shown as m:ss (or m:ss.t). Written only when the shown digits change.</summary>
+        public void SetTimer(float seconds)
+        {
+            if (timerLabel == null) return;
+            seconds = Mathf.Max(0f, seconds);
+            var tenths = Mathf.FloorToInt(seconds * 10f);
+            var key = timerTenths ? tenths : tenths / 10;
+            if (key == timerText) return;
+            timerText = key;
+            int whole = tenths / 10, minutes = whole / 60, rest = whole % 60;
+            timerLabel.text = timerTenths
+                ? string.Format(CultureInfo.InvariantCulture, "{0}:{1:00}.{2}", minutes, rest, tenths % 10)
+                : string.Format(CultureInfo.InvariantCulture, "{0}:{1:00}", minutes, rest);
+        }
+
+        public void SetCombo(int value)
+        {
+            if (value == combo) return;
+            if (value > combo) comboKick = 1f;
+            combo = value;
+            var show = combo >= comboFrom;
+            if (comboRoot != null && comboRoot.activeSelf != show) comboRoot.SetActive(show);
+            if (comboLabel != null && show) comboLabel.text = "×" + combo.ToString(CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>1 = just used, 0 = ready (the ring is hidden).</summary>
+        public void SetCooldown(float remaining01)
+        {
+            if (cooldownRing == null) return;
+            remaining01 = Mathf.Clamp01(remaining01);
+            cooldownRing.fillAmount = remaining01;
+            var show = remaining01 > 0.001f;
+            if (cooldownRing.enabled != show) cooldownRing.enabled = show;
+        }
+
+        public void SetMeter(string id, float value01)
+        {
+            for (var i = 0; i < meters.Count; i++)
+                if (meters[i].id == id)
+                {
+                    meters[i].target = Mathf.Clamp01(value01);
+                    return;
+                }
+        }
+
+        public void SetMeter(string id, float current, float max)
+        {
+            SetMeter(id, max > 0f ? current / max : 0f);
+        }
+
+        /// <summary>A short line near the bottom: "Hold E to open". Stays until <see cref="HidePrompt"/>.</summary>
+        public void ShowPrompt(string text)
+        {
+            promptOn = !string.IsNullOrEmpty(text);
+            if (!promptOn || promptLabel == null || text == prompt) return;
+            prompt = text;
+            promptLabel.text = text;
+        }
+
+        public void HidePrompt()
+        {
+            promptOn = false;
+        }
+
+        /// <summary>
+        /// One short event line under the top edge: a wave, a warning, a reward. A new banner replaces the one
+        /// showing; banners are never stacked over the play area.
+        /// </summary>
+        public void ShowBanner(string text, UiRole role = UiRole.Objective, float seconds = 1.8f)
+        {
+            if (bannerLabel != null) bannerLabel.text = text ?? "";
+            if (bannerTint != null) bannerTint.color = UiTheme.Of(theme, role);
+            bannerLeft = Mathf.Max(0.2f, seconds);
+        }
+
+        public void HideBanner()
+        {
+            bannerLeft = 0f;
+        }
+
+        /// <summary>For the settings screen's toggle (SettingsPanel.onReduceFlashing).</summary>
+        public void SetReduceFlashing(bool on)
+        {
+            reduceFlashing = on;
+        }
+
+        /// <summary>Back to a fresh run: full health, zero score, nothing showing. Call it on every restart.</summary>
+        public void ResetAll()
+        {
+            health = healthShown = lagShown = 1f;
+            lagWait = 0f;
+            healthNow = healthMax = int.MinValue;
+            if (healthLabel != null) healthLabel.text = "";
+            score = scoreFrom = 0;
+            scoreShown = scoreClock = 0f;
+            scoreText = int.MinValue;
+            timerText = int.MinValue;
+            if (timerLabel != null) timerLabel.text = timerTenths ? "0:00.0" : "0:00";
+            combo = 0;
+            if (comboRoot != null) comboRoot.SetActive(false);
+            flash = scoreKick = comboKick = 0f;
+            bannerLeft = bannerAlpha = promptAlpha = 0f;
+            promptOn = false;
+            prompt = null;
+            if (bannerGroup != null) bannerGroup.alpha = 0f;
+            if (promptGroup != null) promptGroup.alpha = 0f;
+            if (cooldownRing != null) cooldownRing.enabled = false;
+            foreach (var meter in meters) meter.target = meter.shown = meter.resetValue;
+            Draw(0f);
+        }
+
+        // ─── drawing ─────────────────────────────────────────────────────────────
+
+        void Update()
+        {
+            Draw(Mathf.Min(Time.unscaledDeltaTime, 0.1f));
+        }
+
+        void Draw(float dt)
+        {
+            // Health: the fill moves fast, the lag bar waits and then follows, so the lost part stays visible a moment.
+            healthShown = Mathf.MoveTowards(healthShown, health, meterSpeed * dt);
+            if (lagShown < healthShown) lagShown = healthShown;
+            else if ((lagWait -= dt) <= 0f) lagShown = Mathf.MoveTowards(lagShown, healthShown, lagSpeed * dt);
+            Fill(healthFill, healthShown);
+            Fill(healthLag, lagShown);
+            if (healthTint != null)
+            {
+                var low = health <= lowHealth;
+                var colour = UiTheme.Of(theme, low ? UiRole.Danger : UiRole.Neutral);
+                if (low && !reduceFlashing) colour = Color.Lerp(colour, Color.white, 0.35f * (0.5f + 0.5f * Mathf.Sin(Time.unscaledTime * 9f)));
+                healthTint.color = colour;
+            }
+            flash = Mathf.MoveTowards(flash, 0f, dt / 0.35f);
+            if (damageFlash != null)
+            {
+                var colour = UiTheme.Of(theme, UiRole.Danger);
+                colour.a = reduceFlashing ? 0f : flash * flash * damageFlashAlpha;
+                damageFlash.color = colour;
+            }
+
+            // Score: counts up to its value, in a box that never changes width.
+            if (scoreShown != score)
+            {
+                scoreClock += dt;
+                var t = scoreCountSeconds > 0f ? Mathf.Clamp01(scoreClock / scoreCountSeconds) : 1f;
+                scoreShown = t >= 1f ? score : Mathf.Lerp(scoreFrom, score, 1f - (1f - t) * (1f - t) * (1f - t));
+            }
+            var digits = Mathf.RoundToInt(scoreShown);
+            if (scoreLabel != null && digits != scoreText)
+            {
+                scoreText = digits;
+                scoreLabel.text = digits.ToString(scoreFormat ?? "D6", CultureInfo.InvariantCulture);
+            }
+            scoreKick = Mathf.MoveTowards(scoreKick, 0f, dt / 0.18f);
+            comboKick = Mathf.MoveTowards(comboKick, 0f, dt / 0.22f);
+            Kick(scorePulse, scoreKick, 0.12f);
+            Kick(comboPulse, comboKick, 0.3f);
+
+            for (var i = 0; i < meters.Count; i++)
+            {
+                var meter = meters[i];
+                meter.shown = Mathf.MoveTowards(meter.shown, meter.target, meterSpeed * dt);
+                Fill(meter.fill, meter.shown);
+            }
+
+            var fade = fadeSeconds > 0f ? dt / fadeSeconds : 1f;
+            if (bannerLeft > 0f) bannerLeft -= dt;
+            bannerAlpha = Mathf.MoveTowards(bannerAlpha, bannerLeft > 0f ? 1f : 0f, fade);
+            promptAlpha = Mathf.MoveTowards(promptAlpha, promptOn ? 1f : 0f, fade);
+            if (bannerGroup != null && bannerGroup.alpha != bannerAlpha) bannerGroup.alpha = bannerAlpha;
+            if (promptGroup != null && promptGroup.alpha != promptAlpha) promptGroup.alpha = promptAlpha;
+        }
+
+        static void Fill(RectTransform fill, float value)
+        {
+            if (fill == null) return;
+            var max = fill.anchorMax;
+            if (Mathf.Approximately(max.x, value)) return;
+            max.x = value;
+            fill.anchorMax = max;
+        }
+
+        static void Kick(RectTransform target, float amount, float size)
+        {
+            if (target == null) return;
+            var scale = 1f + amount * amount * size;
+            if (!Mathf.Approximately(target.localScale.x, scale)) target.localScale = new Vector3(scale, scale, 1f);
+        }
+    }
+}

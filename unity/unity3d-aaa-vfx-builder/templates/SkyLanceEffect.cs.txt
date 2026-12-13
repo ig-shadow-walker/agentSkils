@@ -1,0 +1,456 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Events;
+
+namespace Game.Vfx
+{
+    /// <summary>
+    /// A worked example on the kit, to copy and reshape: a lance of energy called down onto a point on the ground.
+    ///
+    ///   Topology   a sculpted vertical drop — a column and its crown, not a ring on the floor.
+    ///   Beats      anticipation: motes are drawn into the socket, a sigil converges on the target
+    ///              telegraph:    the ground outline of the area appears, crisp rim, almost no fill; a thin arc
+    ///                            links socket and target
+    ///              hold:         everything drops toward nothing for 80 ms
+    ///              climax:       the lance lands — impact frame, flash, shockwave, the light at its brightest
+    ///              payload:      lance and helix, the crown bursting outward, sparks, debris, smoke
+    ///              aftermath:    the ground disc erodes behind a hot edge, embers rise, smoke thins, light fades
+    ///   Layers     nine renderers at most (nine draw calls), one pooled light, the shared screen pass.
+    ///
+    /// Everything on screen is a function of the effect's time and its seed: <see cref="Evaluate"/> draws any moment
+    /// without playing, and the same seed always draws the same effect. Keep the object unrotated and unscaled; put
+    /// it where the effect should land.
+    /// </summary>
+    [DefaultExecutionOrder(100)] // drawn late in the frame: after the Animator has posed the socket and the camera has moved
+    public sealed class SkyLanceEffect : MonoBehaviour, IVfxEffect
+    {
+        [Header("Look")]
+        public VfxPalette palette = VfxPalette.Teal;
+        [Range(0, 5)] public int sigilStyle = 2;
+        public ImpactFrameMode impactFrame = ImpactFrameMode.EclipseCorona;
+        [Min(0.5f)] public float radius = 3f;
+        [Min(1f)] public float height = 9f;
+        [Min(0f)] public float lightIntensity = 3f;
+
+        [Header("Timing")]
+        [Tooltip("Seconds, start to finish. The five beats are laid out inside it.")]
+        [Range(1f, 2.2f)] public float duration = 1.6f;
+
+        [Tooltip("Ignore hitstop and slow motion. Leave off so the effect freezes with the game.")]
+        public bool unscaledTime;
+
+        public bool playOnStart;
+        public int seed = 7;
+
+        [Header("Coupling")]
+        [Tooltip("Where the energy gathers before the strike: a hand, a staff tip, a muzzle. Empty = above the target.")]
+        public Transform socket;
+
+        [Tooltip("The moment of impact: answer with hitstop, camera shake, a FOV punch and the impact sound.")]
+        public UnityEvent onClimax = new UnityEvent();
+
+        public UnityEvent onFinished = new UnityEvent();
+
+        /// <summary>Timeline cues as they are crossed — cast, telegraph, climax, payload, aftermath — for sound.</summary>
+        public event Action<VfxCue> CueFired;
+
+        public VfxBeatPlan Plan => plan;
+        public bool Playing => timeline != null && timeline.Playing;
+
+        /// <summary>Seconds into the effect.</summary>
+        public float Time => timeline != null ? timeline.Time : 0f;
+
+        /// <summary>
+        /// The effect's brightness right now, on the curve its light follows: 0 at rest, about 2.75 at the strike,
+        /// 1 through the payload. Drive a rim glow on the caster and the target with it.
+        /// </summary>
+        public float Intensity => Alive ? plan.Intensity(timeline.Time) : 0f;
+
+        bool Alive => built && (timeline.Playing || held) && plan.BeatAt(timeline.Time) != VfxBeat.Done;
+
+        Vector3 GatherPoint => socket != null ? socket.position : origin + Vector3.up * (height * 0.5f);
+
+        /// <summary>
+        /// The push this effect puts on loose things — capes, hair, cloth, grass — at a point in the world: a gentle
+        /// pull toward the gathering point before the strike, a sharp blast away from the impact after it. Metres
+        /// per second squared; feed it to whatever sways.
+        /// </summary>
+        public Vector3 WindAt(Vector3 worldPosition)
+        {
+            if (!Alive) return Vector3.zero;
+            var since = timeline.Time - plan.StartOf(VfxBeat.Climax);
+            if (since < 0f)
+            {
+                var pull = GatherPoint - worldPosition;
+                var reach = pull.magnitude;
+                return reach < 1e-4f ? Vector3.zero : pull / reach * (1.5f * plan.Intensity(timeline.Time) / (1f + reach));
+            }
+            var away = worldPosition - origin;
+            away.y = 0f;
+            var distance = away.magnitude;
+            return distance < 1e-4f ? Vector3.zero : away / distance * (12f * VfxMath.Impact(since, 0.03f, 0.45f) / (1f + distance * 0.5f));
+        }
+
+        VfxBeatPlan plan;
+        VfxTimeline timeline;
+        readonly List<VfxCue> cues = new List<VfxCue>(4);
+        Action<VfxCue> fireCue;
+        Transform worldRoot;
+        Vector3 origin;
+        bool built;
+        bool held;
+        bool reduced;
+        int lightSlot = -1;
+
+        Mesh sigilMesh, vortexMesh, lanceMesh, helixMesh, crownMesh, chunkMesh;
+        Material sigilMat, vortexMat, lanceMat, helixMat, crownMat, arcMat, glintMat, smokeMat, chunkMat;
+        MeshRenderer sigil, vortex, lance, helix, crown, arc, glints, smoke, chunks;
+        VfxQuadBatch glintBatch, smokeBatch;
+        VfxMeshBatch chunkBatch;
+        VfxSparkField motes, sparks, embers, puffs, debris;
+        VfxLightningStrip bolt;
+
+        static readonly Quaternion Upright = Quaternion.Euler(-90f, 0f, 0f); // meshes built along +Z, stood up along +Y
+
+        void Awake()
+        {
+            Build();
+        }
+
+        void Start()
+        {
+            if (playOnStart) Trigger(transform.position, seed);
+        }
+
+        void Build()
+        {
+            if (built) return;
+            built = true;
+            plan = VfxBeatPlan.Standard(duration);
+            timeline = new VfxTimeline(plan.Duration);
+            fireCue = OnCue;
+            var layer = gameObject.layer;
+            worldRoot = VfxObjects.CreateWorldRoot(name + " (world space)");
+
+            // Meshes and materials are made here, once. Nothing below this method allocates.
+            sigilMesh = VfxGeometry.Quad();
+            vortexMesh = VfxGeometry.PolarRing(radius * 0.12f, radius, 96, 10, 0.04f);
+            lanceMesh = VfxGeometry.Beam(height, 0.22f, 0.5f, 16, 12);
+            helixMesh = VfxGeometry.BeamHelix(height, 0.75f, 3.2f, 0.5f, 64);
+            crownMesh = VfxGeometry.MuzzleRing(1f, 0.55f, Mathf.PI * 2f, 64);
+            chunkMesh = VfxGeometry.DebrisChunk();
+
+            sigilMat = VfxMaterials.SdfSigil(sigilStyle, palette);
+            vortexMat = VfxMaterials.GroundVortex(palette);
+            lanceMat = VfxMaterials.EnergyRibbon(palette, true, 3.4f, 1.6f);
+            helixMat = VfxMaterials.EnergyRibbon(palette, true, -2.2f, 1.3f);
+            crownMat = VfxMaterials.EnergyRibbon(palette, true, 1.2f, 1.5f);
+            arcMat = VfxMaterials.EnergyRibbon(palette, true, 6f, 1.8f);
+            glintMat = VfxMaterials.Glint();
+            smokeMat = VfxMaterials.SoftSmoke(Color.Lerp(palette.dark, Color.black, 0.55f), Color.Lerp(palette.dark, Color.white, 0.45f));
+            chunkMat = VfxMaterials.Lit(Color.Lerp(palette.dark, Color.black, 0.6f));
+
+            glintBatch = new VfxQuadBatch(96);
+            smokeBatch = new VfxQuadBatch(12);
+            chunkBatch = new VfxMeshBatch(chunkMesh, 16);
+            motes = new VfxSparkField(40, seed);
+            sparks = new VfxSparkField(48, seed + 1);
+            embers = new VfxSparkField(24, seed + 2);
+            puffs = new VfxSparkField(10, seed + 3);
+            debris = new VfxSparkField(14, seed + 4);
+            bolt = new VfxLightningStrip(18);
+
+            sigil = VfxObjects.Create("Sigil", transform, sigilMesh, sigilMat, layer);
+            sigil.transform.localPosition = Vector3.up * 0.03f;
+            sigil.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
+            vortex = VfxObjects.Create("Ground Vortex", transform, vortexMesh, vortexMat, layer);
+            vortex.transform.localPosition = Vector3.up * 0.02f;
+            lance = VfxObjects.Create("Lance", transform, lanceMesh, lanceMat, layer);
+            lance.transform.localRotation = Upright;
+            helix = VfxObjects.Create("Lance Helix", transform, helixMesh, helixMat, layer);
+            crown = VfxObjects.Create("Crown", transform, crownMesh, crownMat, layer);
+            crown.transform.localPosition = Vector3.up * 0.1f;
+            crown.transform.localRotation = Upright;
+            arc = VfxObjects.Create("Arc", worldRoot, bolt.Mesh, arcMat, layer);
+            glints = VfxObjects.Create("Glints", worldRoot, glintBatch.Mesh, glintMat, layer);
+            smoke = VfxObjects.Create("Smoke", worldRoot, smokeBatch.Mesh, smokeMat, layer);
+            chunks = VfxObjects.Create("Debris", worldRoot, chunkBatch.Mesh, chunkMat, layer);
+        }
+
+        // ─── IVfxEffect ──────────────────────────────────────────────────────────
+
+        public void Trigger(Vector3 position, int newSeed)
+        {
+            Build();
+            transform.position = position;
+            origin = position;
+            seed = newSeed;
+            motes.Seed(seed, 0.2f);
+            sparks.Seed(seed + 1, 0.55f);
+            embers.Seed(seed + 2, 0.3f);
+            puffs.Seed(seed + 3, 0.3f);
+            debris.Seed(seed + 4, 0.65f);
+
+            plan = VfxBeatPlan.Standard(duration);
+            timeline.Duration = plan.Duration;
+            cues.Clear();
+            cues.Add(new VfxCue("telegraph", plan.StartOf(VfxBeat.Telegraph), 0.7f, 0.04f));
+            cues.Add(new VfxCue("climax", plan.StartOf(VfxBeat.Climax), 1f, 0.06f));
+            cues.Add(new VfxCue("payload", plan.StartOf(VfxBeat.Payload), 0.8f, 0.04f));
+            cues.Add(new VfxCue("aftermath", plan.StartOf(VfxBeat.Aftermath), 0.5f, 0.04f));
+
+            if (lightSlot < 0) lightSlot = VfxLightPool.Acquire();
+            held = false;
+            timeline.Play();
+            CueFired?.Invoke(new VfxCue("cast", 0f, 0.8f, 0.04f));
+            Draw(0f);
+        }
+
+        public void Evaluate(float time)
+        {
+            Build();
+            origin = transform.position;
+            if (lightSlot < 0) lightSlot = VfxLightPool.Acquire();
+            held = true;
+            timeline.Scrub(time);
+            Draw(timeline.Time);
+        }
+
+        public void Stop()
+        {
+            held = false;
+            if (timeline != null) timeline.Stop();
+            Hide();
+        }
+
+        public void SetReducedMotion(bool on)
+        {
+            reduced = on;
+        }
+
+        public int Checksum()
+        {
+            if (!built) return 0;
+            var hash = VfxObjects.Hash(17, timeline.Time);
+            hash = hash * 31 + glintBatch.Checksum();
+            hash = hash * 31 + smokeBatch.Checksum();
+            hash = hash * 31 + chunkBatch.Checksum();
+            hash = hash * 31 + (lance.enabled ? 1 : 0) + (vortex.enabled ? 2 : 0) + (sigil.enabled ? 4 : 0) + (crown.enabled ? 8 : 0);
+            return hash;
+        }
+
+        // ─── the frame ───────────────────────────────────────────────────────────
+
+        void LateUpdate()
+        {
+            if (!built) return;
+            if (timeline.Playing)
+            {
+                var step = unscaledTime ? UnityEngine.Time.unscaledDeltaTime : UnityEngine.Time.deltaTime;
+                // The strike always gets a frame of its own: a slow frame lands inside the climax instead of stepping over it.
+                var strike = plan.StartOf(VfxBeat.Climax);
+                if (timeline.Time < strike && timeline.Time + step >= strike + plan.climax) step = strike - timeline.Time + plan.climax * 0.5f;
+                var more = timeline.Advance(step);
+                timeline.FireCrossedCues(cues, fireCue);
+                Draw(timeline.Time);
+                if (!more)
+                {
+                    Hide();
+                    onFinished.Invoke();
+                }
+            }
+            else if (held) Draw(timeline.Time); // a scrubbed moment is redrawn so the screen pass and the camera-facing layers stay right
+        }
+
+        void OnCue(VfxCue cue)
+        {
+            if (cue.id == "climax") onClimax.Invoke();
+            CueFired?.Invoke(cue);
+        }
+
+        static void Show(Renderer renderer, bool on)
+        {
+            // The null check is for the end of play and scene unloads: the world-space layers live on an object of
+            // their own, and Unity may destroy it before this effect's OnDisable runs.
+            if (renderer != null && renderer.enabled != on) renderer.enabled = on;
+        }
+
+        /// <summary>The whole effect at <paramref name="t"/> seconds. No state is carried from one call to the next.</summary>
+        void Draw(float t)
+        {
+            var beat = plan.BeatAt(t);
+            if (beat == VfxBeat.Done)
+            {
+                Hide();
+                return;
+            }
+
+            var camera = Camera.main;
+            var up = Vector3.up;
+            var calm = reduced || VfxKit.ReducedMotion;
+            var intensity = plan.Intensity(t);
+            var a = plan.Progress(VfxBeat.Anticipation, t);
+            var b = plan.Progress(VfxBeat.Telegraph, t);
+            var p = plan.Progress(VfxBeat.Payload, t);
+            var q = plan.Progress(VfxBeat.Aftermath, t);
+            var since = t - plan.StartOf(VfxBeat.Climax); // seconds since the strike landed; negative before it
+            var before = since < 0f;
+            var after = plan.payload + plan.aftermath;
+            // The hold: what has gathered drops toward nothing, so the strike lands out of stillness.
+            var dip = beat == VfxBeat.Hold ? 1f - 0.92f * VfxMath.EaseOutExpo(plan.Progress(VfxBeat.Hold, t)) : 1f;
+            var gather = GatherPoint;
+
+            // 1. Sigil: converges on the target, flares at the strike, gone 120 ms later.
+            var sigilOn = before ? VfxMath.EaseOutCubic(a * 2f) * dip : 2f * (1f - VfxMath.Smoothstep(0f, 0.12f, since));
+            Show(sigil, sigilOn > 0.01f);
+            sigil.transform.localScale = Vector3.one * (radius * 2.2f * Mathf.Lerp(1.3f, 1f, VfxMath.EaseOutCubic(a)));
+            sigilMat.SetFloat(VfxMaterials.VfxTime, t);
+            sigilMat.SetFloat(VfxMaterials.Intensity, sigilOn);
+
+            // 2. Ground disc: a crisp outline while it warns, the full body once it lands, eroding as it cools.
+            float discOpacity;
+            float discDissolve;
+            if (before)
+            {
+                discOpacity = 0.6f * VfxMath.EaseOutCubic(b) * dip;
+                discDissolve = Mathf.Lerp(0.62f, 0.46f, b);
+            }
+            else
+            {
+                discOpacity = 1f;
+                discDissolve = beat == VfxBeat.Aftermath ? Mathf.Lerp(0.08f, 1.05f, VfxMath.EaseInQuad(q)) : 0.08f;
+            }
+            Show(vortex, discOpacity > 0.01f && discDissolve < 1.04f);
+            vortexMat.SetFloat(VfxMaterials.VfxTime, t);
+            vortexMat.SetFloat(VfxMaterials.Opacity, discOpacity);
+            vortexMat.SetFloat(VfxMaterials.Dissolve, discDissolve);
+            vortexMat.SetFloat(VfxMaterials.HdrBoost, Mathf.Lerp(1.25f, 2.4f, Mathf.Clamp01(intensity - 1f)));
+
+            // 3. Lance and helix: slam in wide, settle, thin out and tear apart.
+            var lanceOn = before ? 0f : 1f - VfxMath.Smoothstep(0.45f, 1f, p);
+            var lanceWidth = before ? 0f : Mathf.Lerp(2.2f, 1f, VfxMath.EaseOutExpo(since / 0.18f)) * (1f - 0.5f * p);
+            Show(lance, lanceOn > 0.01f);
+            Show(helix, lanceOn > 0.01f);
+            lance.transform.localScale = new Vector3(lanceWidth, lanceWidth, 1f);
+            helix.transform.localScale = new Vector3(lanceWidth, lanceWidth, 1f);
+            helix.transform.localRotation = Upright * Quaternion.Euler(0f, 0f, t * 220f);
+            lanceMat.SetFloat(VfxMaterials.VfxTime, t);
+            lanceMat.SetFloat(VfxMaterials.Opacity, lanceOn);
+            lanceMat.SetFloat(VfxMaterials.Dissolve, 0.7f * VfxMath.EaseInCubic(p));
+            lanceMat.SetFloat(VfxMaterials.HdrBoost, 1.6f * Mathf.Lerp(1f, 2f, Mathf.Clamp01((intensity - 1f) / 1.75f)));
+            helixMat.SetFloat(VfxMaterials.VfxTime, t);
+            helixMat.SetFloat(VfxMaterials.Opacity, lanceOn * 0.9f);
+            helixMat.SetFloat(VfxMaterials.Dissolve, 0.8f * VfxMath.EaseInCubic(p));
+
+            // 4. Crown: a flared ring thrown outward from the base.
+            var crownOn = before ? 0f : 1f - VfxMath.Smoothstep(0.15f, 0.6f, since);
+            Show(crown, crownOn > 0.01f);
+            crown.transform.localScale = Vector3.one * (radius * Mathf.Lerp(0.25f, 1.25f, before ? 0f : VfxMath.EaseOutExpo(since / 0.45f)));
+            crownMat.SetFloat(VfxMaterials.VfxTime, t);
+            crownMat.SetFloat(VfxMaterials.Opacity, crownOn);
+            crownMat.SetFloat(VfxMaterials.Dissolve, 0.6f * VfxMath.Smoothstep(0.2f, 0.6f, since));
+
+            // 5. Arc from the socket to the target: a thin threat first, a thick discharge at the strike.
+            //    Its shape is re-rolled 24 times a second, whatever the frame rate.
+            var arcOn = before ? 0.7f * VfxMath.Smoothstep(0f, 0.3f, b) * dip : 1f - VfxMath.Smoothstep(0.1f, 0.5f, since);
+            if (arcOn > 0.02f && camera != null)
+            {
+                bolt.Update(gather, origin + up * 0.05f, camera.transform.position, seed * 131 + Mathf.FloorToInt(t * 24f),
+                    before ? 0.35f : 0.6f, before ? 0.12f : 0.3f, 0.05f);
+                arcMat.SetFloat(VfxMaterials.VfxTime, t);
+                arcMat.SetFloat(VfxMaterials.Opacity, arcOn);
+                Show(arc, bolt.Visible);
+            }
+            else Show(arc, false);
+
+            // 6. Glints: motes pulled into the socket, then sparks thrown from the strike, then embers.
+            glintBatch.Begin(camera);
+            if (before)
+                motes.Suction(glintBatch, gather, t, radius * 0.9f, 0.9f, 0.32f, palette.inner, VfxMath.EaseOutCubic(a * 2f) * dip);
+            else
+            {
+                sparks.Burst(glintBatch, origin + up * 0.2f, since, 11f, -14f, 0.9f, 0.34f, palette.hot, origin.y);
+                embers.Embers(glintBatch, origin, since - 0.15f, radius * 0.8f, 1.1f, after - 0.15f, 0.2f, palette.inner);
+            }
+            glintBatch.End();
+            Show(glints, glintBatch.Count > 0);
+
+            // 7. Smoke, softened where it meets the ground.
+            smokeBatch.Begin(camera);
+            if (!before) puffs.Puffs(smokeBatch, origin, since, radius * 0.9f, 1.6f, after, radius * 0.75f, Color.white);
+            smokeBatch.End();
+            Show(smoke, smokeBatch.Count > 0);
+
+            // 8. Debris.
+            chunkBatch.Begin();
+            if (!before) debris.Shards(chunkBatch, origin + up * 0.1f, since, 7.5f, -18f, after, 0.42f, origin.y);
+            chunkBatch.End();
+            Show(chunks, chunkBatch.Count > 0);
+
+            // 9. One pooled light on the same curve as everything else: it ends at exactly zero.
+            VfxLightPool.Set(lightSlot, before ? gather : origin + up * 1.2f, before ? palette.mid : palette.hot, intensity * lightIntensity, radius * 3.5f);
+
+            // 10. The screen. Asked for every frame it is wanted; nothing to switch off afterwards.
+            if (!before && ImpactPost.Target(origin + up * 0.5f))
+            {
+                if (since < plan.climax && !calm)
+                {
+                    ImpactPost.ImpactFrame(1f, impactFrame);
+                    ImpactPost.Chroma(0.006f);
+                }
+                ImpactPost.Flash(0.9f * VfxMath.Impact(since, 0.03f, 0.35f));
+                ImpactPost.ColorWash(0.18f * VfxMath.Impact(since, 0.03f, 0.5f), palette.mid, palette.hot);
+                if (since < 0.6f) ImpactPost.Shockwave(VfxMath.EaseOutCubic(since / 0.6f), 1f);
+                ImpactPost.HeatHaze(0.7f * (1f - VfxMath.Smoothstep(0f, plan.payload + plan.aftermath * 0.5f, since)));
+            }
+        }
+
+        void Hide()
+        {
+            if (!built) return;
+            Show(sigil, false);
+            Show(vortex, false);
+            Show(lance, false);
+            Show(helix, false);
+            Show(crown, false);
+            Show(arc, false);
+            Show(glints, false);
+            Show(smoke, false);
+            Show(chunks, false);
+            VfxLightPool.Release(lightSlot);
+            lightSlot = -1;
+        }
+
+        void OnDisable()
+        {
+            Stop();
+        }
+
+        void OnDestroy()
+        {
+            if (!built) return;
+            VfxLightPool.Release(lightSlot);
+            if (worldRoot != null) VfxObjects.Kill(worldRoot.gameObject);
+            glintBatch.Dispose();
+            smokeBatch.Dispose();
+            chunkBatch.Dispose();
+            bolt.Dispose();
+            VfxObjects.Kill(sigilMesh);
+            VfxObjects.Kill(vortexMesh);
+            VfxObjects.Kill(lanceMesh);
+            VfxObjects.Kill(helixMesh);
+            VfxObjects.Kill(crownMesh);
+            VfxObjects.Kill(chunkMesh);
+            VfxObjects.Kill(sigilMat);
+            VfxObjects.Kill(vortexMat);
+            VfxObjects.Kill(lanceMat);
+            VfxObjects.Kill(helixMat);
+            VfxObjects.Kill(crownMat);
+            VfxObjects.Kill(arcMat);
+            VfxObjects.Kill(glintMat);
+            VfxObjects.Kill(smokeMat);
+            VfxObjects.Kill(chunkMat);
+        }
+    }
+}

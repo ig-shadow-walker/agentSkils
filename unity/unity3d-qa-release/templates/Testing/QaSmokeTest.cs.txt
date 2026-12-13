@@ -1,0 +1,93 @@
+using System.Collections;
+using UnityEngine;
+
+namespace Game.Testing
+{
+    /// <summary>
+    /// The shortest proof that the scene is a game somebody can play: it renders something, the loop runs, real input
+    /// moves the player, and nothing errors. For a narrow change this may be the whole check; for a release it comes
+    /// before the evidence run and the bot. Run play_test with captures: 0.
+    /// </summary>
+    public class QaSmokeTest : TestRun
+    {
+        [Tooltip("The IQaHooks state to start in. Empty: the scene as it opens.")]
+        public string startState = "";
+        public int seed = 12345;
+
+        [Tooltip("Move held to prove input reaches the player.")]
+        public Vector2 move = new Vector2(0f, 1f);
+
+        [Tooltip("Real seconds the move is held.")]
+        public float holdSeconds = 0.8f;
+
+        [Tooltip("Distance the player must cover in that time.")]
+        public float minMove = 0.3f;
+
+        [Tooltip("Screen shape for the picture, e.g. 9x16. Empty: the Game view's own.")]
+        public string shape = "";
+
+        QaErrors errors;
+
+        void OnDisable()
+        {
+            errors?.Dispose();
+            errors = null;
+        }
+
+        protected override IEnumerator Run()
+        {
+            errors = new QaErrors();
+            var startFrame = Time.frameCount;
+
+            if (!string.IsNullOrEmpty(startState))
+            {
+                var result = new StateResult();
+                yield return QaRig.Apply(QaLocator.Find<IQaHooks>(), startState, seed, 10f, result);
+                Check(result.Ok, $"smoke: starts in {startState}", result.Problem);
+            }
+
+            yield return Until(() => Time.frameCount > startFrame + 10, 5f);
+            Check(Held, "smoke: the loop advances", "fewer than 10 frames in 5 s");
+
+            var camera = Camera.main;
+            if (Check(camera != null, "smoke: a camera is tagged MainCamera"))
+            {
+                var frame = QaMetrics.MeasureFrame(camera);
+                Info($"smoke: {frame}");
+                Check(frame.ok, "smoke: the frame is not blank", frame.reason);
+            }
+
+            var listeners = QaLocator.All<AudioListener>().FindAll(l => l.enabled).Count;
+            Check(listeners == 1, "smoke: exactly one AudioListener", $"{listeners} enabled");
+
+            var eventSystems = 0;
+            foreach (var behaviour in QaLocator.All<MonoBehaviour>())
+                if (behaviour.GetType().Name == "EventSystem" && behaviour.isActiveAndEnabled)
+                    eventSystems++;
+            Check(eventSystems <= 1, "smoke: at most one EventSystem", $"{eventSystems} active");
+
+            // Real input, through the same path a player's hands take.
+            var probe = QaRig.Probe(out var defaultProbe);
+            var blind = defaultProbe && !((TagBotProbe)probe).HasPlayer;
+            if (blind)
+                Fail("smoke: input moves the player", "no IBotProbe in the scene and nothing is tagged \"Player\"");
+            else
+            {
+                var controls = QaRig.Controls(gameObject, out var problem);
+                if (Check(controls != null, "smoke: real input available", problem))
+                {
+                    yield return Frames(2);
+                    var from = probe.Position;
+                    controls.SetMove(move);
+                    yield return RealSeconds(holdSeconds);
+                    controls.ReleaseAll();
+                    yield return Frames(2);
+                    CheckAtLeast(Vector3.Distance(from, probe.Position), minMove, "smoke: input moves the player");
+                }
+            }
+
+            yield return Capture("smoke: after input", string.IsNullOrEmpty(shape) ? null : shape);
+            Check(errors.Count == 0, "smoke: no errors logged", $"{errors.Count}, first: {errors.First}");
+        }
+    }
+}

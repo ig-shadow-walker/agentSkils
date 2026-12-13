@@ -1,0 +1,127 @@
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Game.Rendering
+{
+    /// <summary>
+    /// A worked example of a model factory: a hover craft about four metres long, nose towards +Z. It shows the
+    /// pattern to copy for the game's own hero, hazards and props, not a model to ship as it is:
+    /// a lofted hull instead of a box, wings and a fin cut from outlines, engines turned on a lathe, rails and skids
+    /// swept along curves, one material role per merged mesh (few draw calls), named parts gameplay can reach,
+    /// sockets for effects, and a collision proxy apart from the visual meshes.
+    /// </summary>
+    public static class ExampleHoverCraft
+    {
+#if UNITY_EDITOR
+        /// <summary>Builds the example in the open scene, with the project's material kit when there is one.</summary>
+        [UnityEditor.MenuItem("Tools/Game/Graphics/Models/Build Example Hover Craft")]
+        static void BuildInScene()
+        {
+            var kit = UnityEditor.AssetDatabase.LoadAssetAtPath<MaterialKit>("Assets/Art/Materials/Kit/MaterialKit.asset");
+            var build = Build(kit);
+            UnityEditor.Undo.RegisterCreatedObjectUndo(build.Root, "Build Example Hover Craft");
+            UnityEditor.Selection.activeGameObject = build.Root;
+            Debug.Log($"[GameLook] Example hover craft built{(kit != null ? " with the project's material kit" : " with in-memory materials")}: {build.Diagnostics}; " +
+                      $"size {build.Bounds.size}. Its meshes are in memory only: Tools/Game/Graphics/Models/Bake Selection To Prefab saves them.");
+        }
+#endif
+
+        public static ModelBuild Build(MaterialKit kit, Transform parent = null)
+        {
+            if (kit == null) kit = MaterialKit.CreateRuntime();
+            var root = ModelKit.Root("HoverCraft", parent);
+            var lieFlat = Quaternion.Euler(90f, 0f, 0f);    // an outline's Y becomes forward, its thickness vertical
+            var standUp = Quaternion.Euler(0f, -90f, 0f);   // an outline's X becomes forward, its thickness sideways
+            var mirror = Matrix4x4.Scale(new Vector3(-1f, 1f, 1f));
+
+            // Body: everything that is the dominant shell, joined into one mesh.
+            var body = new MeshBuilder();
+            body.Append(ProcMesh.Hull(new List<HullStation>
+            {
+                new HullStation(-1.9f, 0.38f, 0.2f, 0.06f), new HullStation(-1.2f, 0.72f, 0.32f, 0.05f), new HullStation(0f, 0.8f, 0.36f),
+                new HullStation(1f, 0.56f, 0.27f, -0.03f), new HullStation(1.75f, 0.24f, 0.12f, -0.08f), new HullStation(2.05f, 0f, 0f, -0.1f),
+            }, 20, 3.2f));
+            var wing = ProcMesh.Extrude(new List<Vector2>
+            {
+                new Vector2(0f, -0.55f), new Vector2(1.25f, -0.95f), new Vector2(1.5f, -0.7f), new Vector2(0.75f, 0.35f), new Vector2(0f, 0.75f),
+            }, 0.07f, 0.02f);
+            var wingPlace = Matrix4x4.TRS(new Vector3(0.55f, 0f, -0.3f), lieFlat, Vector3.one);
+            body.Append(wing, wingPlace).Append(wing, mirror * wingPlace);
+            body.Append(ProcMesh.Extrude(new List<Vector2>
+            {
+                new Vector2(-0.5f, 0f), new Vector2(-0.75f, 0.6f), new Vector2(-0.45f, 0.65f), new Vector2(0.3f, 0f),
+            }, 0.06f, 0.015f), new Vector3(0f, 0.3f, -1.2f), standUp, Vector3.one);
+            body.BakeVertexAO(0.3f, 0.2f);
+            ModelKit.Part(root.transform, "hull", body.ToMesh("HoverCraft_Body"), kit.bodyPrimary);
+
+            // Panel contrast: plates that sit a little proud of the shell, intakes, struts.
+            var panels = new MeshBuilder();
+            panels.Append(ProcMesh.BevelBox(new Vector3(0.5f, 0.04f, 1.4f), 0.015f), new Vector3(0f, 0.37f, -0.6f), Quaternion.identity, Vector3.one);
+            foreach (var side in new[] { -1f, 1f })
+            {
+                panels.Append(ProcMesh.BevelBox(new Vector3(0.18f, 0.2f, 0.7f), 0.04f), new Vector3(0.78f * side, 0f, -0.2f), Quaternion.identity, Vector3.one);
+                panels.Append(ProcMesh.BevelBox(new Vector3(0.06f, 0.3f, 0.06f), 0.01f, 1), new Vector3(0.45f * side, -0.42f, -0.6f), Quaternion.identity, Vector3.one);
+                panels.Append(ProcMesh.BevelBox(new Vector3(0.06f, 0.3f, 0.06f), 0.01f, 1), new Vector3(0.45f * side, -0.42f, 0.6f), Quaternion.identity, Vector3.one);
+            }
+            ModelKit.Part(root.transform, "panels", panels.ToMesh("HoverCraft_Panels"), kit.bodySecondary);
+
+            // Trim: rails along the flanks and the landing skids, swept along smoothed paths.
+            var trim = new MeshBuilder();
+            var skid = ProcMesh.Tube(ProcMesh.SmoothPath(new List<Vector3>
+            {
+                new Vector3(0.45f, -0.5f, -1.05f), new Vector3(0.45f, -0.6f, -0.6f), new Vector3(0.45f, -0.6f, 0.6f), new Vector3(0.45f, -0.48f, 1.05f),
+            }, 5), 0.04f, 8);
+            var rail = ProcMesh.Tube(ProcMesh.SmoothPath(new List<Vector3>
+            {
+                new Vector3(0.64f, 0.12f, -1.4f), new Vector3(0.84f, 0.1f, -0.3f), new Vector3(0.7f, 0.05f, 0.8f), new Vector3(0.4f, -0.02f, 1.5f),
+            }, 6), 0.025f, 6);
+            trim.Append(skid).Append(skid, mirror).Append(rail).Append(rail, mirror);
+            ModelKit.Part(root.transform, "trim", trim.ToMesh("HoverCraft_Trim"), kit.trim);
+
+            // The canopy: its own named part, so a hit or a shield can swap its material.
+            var canopy = ProcMesh.Hull(new List<HullStation>
+            {
+                new HullStation(-0.15f, 0f, 0f, 0.3f), new HullStation(0.1f, 0.3f, 0.2f, 0.33f), new HullStation(0.5f, 0.36f, 0.24f, 0.3f),
+                new HullStation(0.9f, 0.24f, 0.14f, 0.2f), new HullStation(1.15f, 0f, 0f, 0.12f),
+            }, 16, 2.2f);
+            ModelKit.Part(root.transform, "cockpitGlass", canopy.ToMesh("HoverCraft_Canopy"), kit.glass, castShadows: false);
+
+            // Signals: glow that says something — where the nose is, how wide the wings are.
+            var signals = new MeshBuilder();
+            signals.Append(ProcMesh.BevelBox(new Vector3(0.34f, 0.035f, 0.12f), 0.01f, 1), new Vector3(0f, -0.05f, 1.8f), Quaternion.identity, Vector3.one);
+            foreach (var side in new[] { -1f, 1f })
+                signals.Append(ProcMesh.BevelBox(new Vector3(0.08f, 0.05f, 0.25f), 0.015f, 1), new Vector3(2f * side, 0f, -1.1f), Quaternion.identity, Vector3.one);
+            ModelKit.Part(root.transform, "signalStrips", signals.ToMesh("HoverCraft_Signals"), kit.emissiveSignal, castShadows: false);
+
+            // Engines: one mesh used twice. Turned on a lathe around Y, then laid along Z with the nozzle to the rear.
+            var engine = ProcMesh.Lathe(new List<Vector2>
+            {
+                new Vector2(0f, 0.18f), new Vector2(0.15f, 0.16f), new Vector2(0.19f, 0f), new Vector2(0.23f, 0.02f),
+                new Vector2(0.25f, 0.5f), new Vector2(0.21f, 0.9f), new Vector2(0.1f, 1.05f), new Vector2(0f, 1.1f),
+            }, 20);
+            engine.Append(ProcMesh.Ring(0.24f, 0.03f, 20, 6), new Vector3(0f, 0.03f, 0f), Quaternion.identity, Vector3.one);
+            for (var fin = 0; fin < 4; fin++)
+            {
+                engine.Append(ProcMesh.BevelBox(new Vector3(0.05f, 0.4f, 0.12f), 0.012f, 1),
+                    Quaternion.Euler(0f, 45f + fin * 90f, 0f) * new Vector3(0f, 0.45f, 0.26f), Quaternion.Euler(0f, 45f + fin * 90f, 0f), Vector3.one);
+            }
+            var engineMesh = engine.ToMesh("HoverCraft_Engine");
+            var coreMesh = ProcMesh.Disc(0.14f, 16).ToMesh("HoverCraft_EngineCore");
+            foreach (var side in new[] { -1f, 1f })
+            {
+                var name = side < 0f ? "leftEngine" : "rightEngine";
+                var part = ModelKit.Part(root.transform, name, engineMesh, kit.trim, new Vector3(0.95f * side, 0.05f, -1.75f), lieFlat);
+                // The disc faces up; turned over it faces out of the nozzle.
+                ModelKit.Part(part.transform, "engineCore", coreMesh, kit.emissiveSignal, new Vector3(0f, 0.14f, 0f), Quaternion.Euler(180f, 0f, 0f), castShadows: false);
+                ModelKit.Socket(root.transform, side < 0f ? "trailSocketLeft" : "trailSocketRight", new Vector3(0.95f * side, 0.05f, -1.8f));
+            }
+
+            ModelKit.Socket(root.transform, "shieldSocket", Vector3.zero);
+            ModelKit.Socket(root.transform, "muzzleSocket", new Vector3(0f, -0.08f, 2.1f));
+
+            // Gameplay collides with this, never with the meshes above.
+            var collision = ModelKit.CapsuleProxy(root, 0.75f, 4.1f, new Vector3(0f, 0f, 0.05f), 2);
+            return ModelKit.Finish(root, collision);
+        }
+    }
+}

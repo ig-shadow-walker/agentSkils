@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "runId": "pass-1",
+  "seed": 12345,
+  "captures": [
+    {
+      "mode": "desktop",
+      "state": "active-play",
+      "shape": "16x9",
+      "baseline": "",
+      "expect": "player, objective, a threat, a reward and the whole HUD, mid-play"
+    },
+    {
+      "mode": "mobile",
+      "state": "active-play",
+      "shape": "9x16",
+      "baseline": "",
+      "expect": "the same moment upright: touch controls reachable, HUD inside the safe area, no clipped text"
+    },
+    {
+      "mode": "desktop",
+      "state": "paused",
+      "shape": "16x9",
+      "baseline": "",
+      "expect": "the pause menu over the frozen game: every label fits, focus is visible"
+    },
+    {
+      "mode": "desktop",
+      "state": "lost",
+      "shape": "16x9",
+      "baseline": "",
+      "expect": "the fail screen with the result and a clear way to retry"
+    }
+  ],
+  "artifacts": []
+}

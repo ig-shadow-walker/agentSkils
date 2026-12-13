@@ -1,0 +1,6 @@
+{
+  "name": "My Skill",
+  "author": "Your name",
+  "description": "One or two sentences on the jobs this skill is for. The agent picks skills by this line, so name the requests that should trigger it (\"a save system\", \"save and load the game\").",
+  "version": "1.0.0"
+}

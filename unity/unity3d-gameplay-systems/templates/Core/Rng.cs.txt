@@ -1,0 +1,89 @@
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Game.Core
+{
+    /// <summary>
+    /// Seeded random numbers (mulberry32). Every random choice in gameplay and effects goes through one of these —
+    /// never UnityEngine.Random or System.Random — so a run with the same seed plays out the same way, and a test or
+    /// a picture can be repeated.
+    /// </summary>
+    public sealed class Rng
+    {
+        /// <summary>The run's generator. GameFlow.StartRun replaces it with a fresh one from the run's seed.</summary>
+        public static Rng Game = new Rng(1);
+
+        uint state;
+
+        public Rng(uint seed)
+        {
+            state = seed;
+        }
+
+        public Rng(int seed) : this(unchecked((uint)seed))
+        {
+        }
+
+        public uint NextUInt()
+        {
+            unchecked
+            {
+                state += 0x6D2B79F5u;
+                var t = state;
+                t = (t ^ (t >> 15)) * (t | 1u);
+                t ^= t + (t ^ (t >> 7)) * (t | 61u);
+                return t ^ (t >> 14);
+            }
+        }
+
+        /// <summary>0 (inclusive) to 1 (exclusive).</summary>
+        public float Next() => (NextUInt() >> 8) * (1f / 16777216f);
+
+        public float Range(float min, float max) => min + (max - min) * Next();
+
+        /// <summary>min (inclusive) to max (exclusive), like UnityEngine.Random.Range for ints.</summary>
+        public int Range(int min, int max) => max <= min ? min : min + (int)(NextUInt() % (uint)(max - min));
+
+        public bool Chance(float probability) => Next() < probability;
+
+        /// <summary>-1 to 1: pitch and position jitter.</summary>
+        public float Signed() => Next() * 2f - 1f;
+
+        public T Pick<T>(IList<T> items) => items == null || items.Count == 0 ? default : items[Range(0, items.Count)];
+
+        public void Shuffle<T>(IList<T> items)
+        {
+            for (var i = items.Count - 1; i > 0; i--)
+            {
+                var j = Range(0, i + 1);
+                var swap = items[i];
+                items[i] = items[j];
+                items[j] = swap;
+            }
+        }
+
+        public Vector2 InsideCircle(float radius = 1f)
+        {
+            var angle = Next() * Mathf.PI * 2f;
+            var r = Mathf.Sqrt(Next()) * radius;
+            return new Vector2(Mathf.Cos(angle) * r, Mathf.Sin(angle) * r);
+        }
+
+        /// <summary>
+        /// A separate stream for one system ("spawns", "loot"), so adding a roll in one place does not shift every
+        /// other system's numbers.
+        /// </summary>
+        public Rng Fork(string label)
+        {
+            unchecked
+            {
+                var hash = 2166136261u;
+                foreach (var c in label ?? "") hash = (hash ^ c) * 16777619u;
+                return new Rng(hash ^ NextUInt());
+            }
+        }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics() => Game = new Rng(1);
+    }
+}

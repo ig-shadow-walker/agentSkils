@@ -1,0 +1,391 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using Game.Testing;
+using Unity.Profiling;
+using UnityEngine;
+using UnityEngine.Profiling;
+using UnityEngine.SceneManagement;
+
+namespace Game.Vfx
+{
+    /// <summary>
+    /// The evidence for one effect, gathered in a single play test. Put it on an object in a scene that holds the
+    /// effect (a component that implements <see cref="IVfxEffect"/>) and a VFX Kit, then run play_test with
+    /// captures: 0 and about 25 seconds.
+    ///
+    /// Motion cannot be judged from one picture, so the run does two things. It measures what can be measured and
+    /// logs PASS or FAIL: the five-beat timing, the same seed drawing the same effect, extra draw calls against the
+    /// tier's budget, pooled lights, shared textures, memory allocated while drawing (none), no NaN reaching a
+    /// transform, a mesh or a light, and nothing left on screen, lit or warping once the effect is over. Then it
+    /// holds the effect still on four beats — telegraph, climax, payload, aftermath — and pictures each one.
+    /// </summary>
+    public sealed class VfxEvidenceTest : TestRun
+    {
+        const int Steps = 48;
+        const int MaxSamples = 2048;
+
+        [Tooltip("The effect under test: a component that implements IVfxEffect. Empty = the first one in the scene.")]
+        public MonoBehaviour effect;
+
+        [Tooltip("The same seed every run, so two runs can be compared picture for picture.")]
+        public int seed = 7;
+
+        [Tooltip("Put the main camera in front of the effect for the run. Off = the game's own camera and framing.")]
+        public bool frameCamera = true;
+
+        public Vector3 cameraOffset = new Vector3(0f, 3.5f, -10f);
+        public float lookHeight = 2f;
+
+        [Tooltip("Picture four beats. Off = numbers only.")]
+        public bool pictures = true;
+
+        [Tooltip("Fail when no impact post pass is linked. Off for a pipeline without the Full Screen Pass feature.")]
+        public bool requirePostPass = true;
+
+        static readonly int ImpactFrameId = Shader.PropertyToID("_VfxImpactFrame");
+        static readonly int ChromaId = Shader.PropertyToID("_VfxChroma");
+
+        readonly List<Renderer> renderers = new List<Renderer>(256);
+        readonly List<Renderer> found = new List<Renderer>(64);
+        readonly List<ParticleSystem> particleSystems = new List<ParticleSystem>(16);
+        readonly List<Transform> ownTransforms = new List<Transform>(32);
+        readonly List<Light> lights = new List<Light>(8);
+        readonly long[] samples = new long[MaxSamples];
+        bool[] onAtRest;
+        int[] triangleCounts;
+        ProfilerRecorder drawCalls;
+        ProfilerRecorder frameMemory;
+        string badNumber;
+        int peakOn, peakTriangles, peakParticles, peakLights;
+        float peakPost;
+
+        void OnDisable()
+        {
+            if (drawCalls.Valid) drawCalls.Dispose();
+            if (frameMemory.Valid) frameMemory.Dispose();
+        }
+
+        protected override IEnumerator Run()
+        {
+            var fx = Find();
+            if (fx == null)
+            {
+                Fail("an effect to test", effect != null
+                    ? $"{effect.GetType().Name} does not implement IVfxEffect"
+                    : "no component that implements IVfxEffect is in the scene");
+                yield break;
+            }
+
+            var host = (Component)fx;
+            var at = host.transform.position;
+            var plan = fx.Plan;
+            Info("effect", host.GetType().Name);
+            Info("tier", VfxKit.Tier);
+            Info("seed", seed);
+
+            // ── set-up ──
+            Check(VfxKit.Instance != null, "a VFX Kit is in the scene", "run Tools > Game > VFX > Set Up Scene Kit, so builds keep the shaders and the tier is set");
+            var post = ImpactPost.Instance;
+            if (requirePostPass)
+                Check(post != null && post.HasPass, "the impact post pass is linked",
+                    post == null ? "no ImpactPost in the scene: run Tools > Game > VFX > Set Up Scene Kit" : "run Tools > Game > VFX > Set Up Impact Post Pass");
+            else Info("impactPostPass", post != null && post.HasPass ? "linked" : "not linked");
+            Info("depthFade", VfxKit.Instance != null && VfxKit.Instance.DepthActive ? "on" : "off");
+
+            // ── timing ──
+            var problems = plan.Problems();
+            Check(problems == null, "the timing follows the five beats", problems);
+            var d = Mathf.Max(0.0001f, plan.Duration);
+            Info("duration", Num(plan.Duration));
+            Info("beats", $"anticipation {plan.anticipation / d * 100f:0}% | telegraph {plan.telegraph / d * 100f:0}% | hold {plan.hold * 1000f:0} ms + climax {plan.climax * 1000f:0} ms | " +
+                          $"payload {plan.payload / d * 100f:0}% | aftermath {plan.aftermath / d * 100f:0}%");
+
+            // ── camera ──
+            var camera = Camera.main;
+            var cameraPosition = Vector3.zero;
+            var cameraRotation = Quaternion.identity;
+            if (camera != null)
+            {
+                cameraPosition = camera.transform.position;
+                cameraRotation = camera.transform.rotation;
+                if (frameCamera)
+                {
+                    camera.transform.position = at + cameraOffset;
+                    camera.transform.LookAt(at + Vector3.up * lookHeight);
+                }
+            }
+            else Fail("a camera to look through", "no enabled camera is tagged MainCamera");
+
+            // Everything the effect owns exists after one draw; then it rests.
+            fx.Trigger(at, seed);
+            fx.Stop();
+            yield return null;
+            Collect(host);
+
+            // ── at rest ──
+            drawCalls = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Draw Calls Count");
+            frameMemory = ProfilerRecorder.StartNew(ProfilerCategory.Memory, "GC Allocated In Frame");
+            yield return Frames(4);
+            var restFrames = 0;
+            var restMemoryFloor = long.MaxValue;
+            for (var i = 0; i < 24; i++)
+            {
+                yield return null;
+                samples[restFrames++] = drawCalls.Valid ? drawCalls.LastValue : 0;
+                if (frameMemory.Valid) restMemoryFloor = Math.Min(restMemoryFloor, frameMemory.LastValue);
+            }
+            var restDrawCalls = Percentile(restFrames, 0.5f);
+            var restLights = VfxLightPool.Instance != null ? VfxLightPool.Instance.ActiveCount : 0;
+
+            // ── the same seed draws the same effect ──
+            var probe = plan.StartOf(VfxBeat.Payload) + plan.payload * 0.3f;
+            fx.Trigger(at, seed);
+            fx.Evaluate(probe);
+            var first = fx.Checksum();
+            fx.Evaluate(plan.MiddleOf(VfxBeat.Anticipation));
+            var earlier = fx.Checksum();
+            fx.Evaluate(probe);
+            var again = fx.Checksum();
+            fx.Trigger(at, seed + 1);
+            fx.Evaluate(probe);
+            var otherSeed = fx.Checksum();
+            Check(first == again, "the same seed and time draw the same effect", "the effect keeps state between frames: draw it from its time alone");
+            Check(first != earlier, "the effect changes over its length", "two moments of the effect have the same checksum");
+            Check(first != otherSeed, "another seed draws a variation", "the seed changes nothing");
+
+            // ── memory: drawing a frame allocates nothing ──
+            fx.Trigger(at, seed);
+            for (var i = 0; i <= Steps; i++) fx.Evaluate(plan.Duration * i / Steps); // first use of everything is over
+            var allocations = CountAllocations(fx, plan.Duration);
+            if (allocations < 0) Info("allocationsWhileDrawing", "not measured in this build");
+            else
+                Check(allocations == 0, "drawing a frame allocates no memory",
+                    $"{allocations} allocations over {Steps + 1} frames: look for new, LINQ, closures, string building or boxing in the per-frame path");
+            fx.Stop();
+            yield return Frames(2);
+
+            // ── a live play, start to finish ──
+            peakOn = peakTriangles = peakParticles = peakLights = 0;
+            peakPost = 0f;
+            badNumber = null;
+            var playFrames = 0;
+            var playMemoryFloor = long.MaxValue;
+            var gameStart = Time.time;
+            var realStart = Time.realtimeSinceStartup;
+            fx.Trigger(at, seed);
+            while (fx.Playing && Time.realtimeSinceStartup - realStart < plan.Duration * 4f + 3f)
+            {
+                yield return null;
+                // At a very high frame rate the sample buffer fills before the effect ends: keep waiting, stop sampling.
+                if (playFrames < MaxSamples) samples[playFrames++] = drawCalls.Valid ? drawCalls.LastValue : 0;
+                if (frameMemory.Valid) playMemoryFloor = Math.Min(playMemoryFloor, frameMemory.LastValue);
+                Watch();
+            }
+            var played = Time.time - gameStart;
+            Check(!fx.Playing, "the effect ends by itself", "still playing after four times its length");
+            CheckNear(played, plan.Duration, 0.2f, "it plays for its planned length");
+
+            var busyDrawCalls = Percentile(playFrames, 0.9f);
+            var extraDrawCalls = Mathf.Max(0f, busyDrawCalls - restDrawCalls);
+            if (busyDrawCalls <= 0 && restDrawCalls <= 0) Info("extraDrawCalls", "not measured: nothing was drawn (is the Game view open?)");
+            else
+            {
+                CheckAtMost(extraDrawCalls, VfxKit.DrawCallBudget, $"extra draw calls stay within the budget of {VfxKit.DrawCallBudget}");
+                Info("extraDrawCalls", extraDrawCalls);
+                Info("drawCallsAtRest", restDrawCalls);
+            }
+            CheckAtMost(peakOn, VfxKit.DrawCallBudget, "renderers switched on at the peak stay within the budget");
+            Info("peakRenderers", peakOn);
+            Info("peakTriangles", peakTriangles);
+            if (particleSystems.Count > 0) Info("peakParticles", peakParticles);
+            CheckAtMost(peakLights - restLights, VfxKit.LightBudget, $"pooled lights stay within the budget of {VfxKit.LightBudget}");
+            CheckAtMost(VfxTextures.Count, 4, "the effect shares the four procedural textures");
+            Info("peakScreenPass", Num(peakPost));
+            if (frameMemory.Valid && restMemoryFloor != long.MaxValue && playMemoryFloor != long.MaxValue)
+                Info("frameMemoryFloor", $"{restMemoryFloor} bytes at rest, {playMemoryFloor} bytes while playing (the Editor's own allocations are in both)");
+
+            // ── nothing is left behind ──
+            yield return Frames(3);
+            Watch();
+            var stillOn = CountOn(out _);
+            Check(stillOn == 0, "nothing is left on screen after the effect", $"{stillOn} renderers are still switched on");
+            var lightsNow = VfxLightPool.Instance != null ? VfxLightPool.Instance.ActiveCount : 0;
+            Check(lightsNow <= restLights, "its lights are given back", $"{lightsNow - restLights} pooled lights are still on");
+            Check(ImpactPost.ShaderActivity() <= 0.0001f, "the screen is clean after the effect", "the impact post pass is still being asked for something");
+
+            // ── hostile times ──
+            fx.Evaluate(-5f);
+            Watch();
+            fx.Evaluate(plan.Duration * 100f);
+            Watch();
+            fx.Evaluate(float.NaN);
+            Watch();
+            fx.Evaluate(float.PositiveInfinity);
+            Watch();
+            Check(badNumber == null, "no NaN or infinite number reaches a transform, a mesh or a light", badNumber);
+
+            // ── flashing off ──
+            if (post != null && VfxKit.Tier == VfxTier.High && !VfxKit.ReducedMotion)
+            {
+                var strike = plan.MiddleOf(VfxBeat.Climax);
+                fx.SetReducedMotion(false);
+                fx.Evaluate(strike);
+                yield return Frames(2);
+                Info("impactFrameAtClimax", Num(Shader.GetGlobalFloat(ImpactFrameId)));
+                fx.SetReducedMotion(true);
+                fx.Evaluate(strike);
+                yield return Frames(2);
+                var flashing = Shader.GetGlobalFloat(ImpactFrameId) + Shader.GetGlobalFloat(ChromaId);
+                fx.SetReducedMotion(false);
+                Check(flashing <= 0.0001f, "reduced motion removes the impact frame and the colour fringe", "they are still asked for with reduced motion on");
+            }
+
+            // ── four beats, held still ──
+            if (pictures)
+            {
+                yield return Picture(fx, plan, "1-telegraph", plan.EndOf(VfxBeat.Telegraph) - Mathf.Min(0.02f, plan.telegraph * 0.2f));
+                yield return Picture(fx, plan, "2-climax", plan.MiddleOf(VfxBeat.Climax));
+                yield return Picture(fx, plan, "3-payload", plan.StartOf(VfxBeat.Payload) + plan.payload * 0.3f);
+                yield return Picture(fx, plan, "4-aftermath", plan.StartOf(VfxBeat.Aftermath) + plan.aftermath * 0.45f);
+            }
+
+            fx.Stop();
+            if (camera != null && frameCamera) camera.transform.SetPositionAndRotation(cameraPosition, cameraRotation);
+            if (drawCalls.Valid) drawCalls.Dispose();
+            if (frameMemory.Valid) frameMemory.Dispose();
+        }
+
+        IEnumerator Picture(IVfxEffect fx, VfxBeatPlan plan, string pictureName, float time)
+        {
+            fx.Evaluate(time);
+            yield return null;
+            var on = CountOn(out var triangles);
+            var lit = VfxLightPool.Instance != null ? VfxLightPool.Instance.ActiveCount : 0;
+            Info(pictureName, $"t={Num(time)} s | beat={plan.BeatAt(time)} | intensity={Num(plan.Intensity(time))} | renderers={on} | triangles={triangles} | lights={lit}");
+            yield return Capture(pictureName);
+        }
+
+        IVfxEffect Find()
+        {
+            if (effect != null) return effect as IVfxEffect;
+            foreach (var root in SceneManager.GetActiveScene().GetRootGameObjects())
+            {
+                var candidate = root.GetComponentInChildren<IVfxEffect>(true);
+                if (candidate != null) return candidate;
+            }
+            return null;
+        }
+
+        /// <summary>Every renderer in the scene, which of them are on while the effect rests, and what the effect owns.</summary>
+        void Collect(Component host)
+        {
+            renderers.Clear();
+            particleSystems.Clear();
+            lights.Clear();
+            foreach (var root in SceneManager.GetActiveScene().GetRootGameObjects())
+            {
+                root.GetComponentsInChildren(true, found);
+                renderers.AddRange(found);
+            }
+            onAtRest = new bool[renderers.Count];
+            triangleCounts = new int[renderers.Count];
+            for (var i = 0; i < renderers.Count; i++)
+            {
+                onAtRest[i] = renderers[i].enabled && renderers[i].gameObject.activeInHierarchy;
+                triangleCounts[i] = -1;
+            }
+            host.GetComponentsInChildren(true, ownTransforms);
+            host.GetComponentsInChildren(true, particleSystems);
+            if (VfxLightPool.Instance != null) VfxLightPool.Instance.GetComponentsInChildren(true, lights);
+        }
+
+        /// <summary>Renderers that are on now and were off while the effect rested: the effect's own.</summary>
+        int CountOn(out int triangles)
+        {
+            var on = 0;
+            triangles = 0;
+            for (var i = 0; i < renderers.Count; i++)
+            {
+                var r = renderers[i];
+                if (r == null || onAtRest[i] || !r.enabled || !r.gameObject.activeInHierarchy) continue;
+                on++;
+                triangles += Triangles(i);
+                if (badNumber != null) continue;
+                var bounds = r.bounds;
+                if (!VfxMath.IsFinite(bounds.center) || !VfxMath.IsFinite(bounds.size)) badNumber = $"the bounds of {r.name} are not finite";
+            }
+            return on;
+        }
+
+        int Triangles(int index)
+        {
+            if (triangleCounts[index] >= 0) return triangleCounts[index];
+            var count = 0;
+            var filter = renderers[index].GetComponent<MeshFilter>();
+            var mesh = filter != null ? filter.sharedMesh : null;
+            if (mesh != null)
+                for (var s = 0; s < mesh.subMeshCount; s++) count += (int)(mesh.GetIndexCount(s) / 3);
+            triangleCounts[index] = count;
+            return count;
+        }
+
+        /// <summary>One frame's reading: peaks, and the first number that is not finite.</summary>
+        void Watch()
+        {
+            var on = CountOn(out var triangles);
+            peakOn = Mathf.Max(peakOn, on);
+            peakTriangles = Mathf.Max(peakTriangles, triangles);
+            var alive = 0;
+            for (var i = 0; i < particleSystems.Count; i++)
+                if (particleSystems[i] != null) alive += particleSystems[i].particleCount;
+            peakParticles = Mathf.Max(peakParticles, alive);
+            if (VfxLightPool.Instance != null) peakLights = Mathf.Max(peakLights, VfxLightPool.Instance.ActiveCount);
+            if (ImpactPost.Instance != null) peakPost = Mathf.Max(peakPost, ImpactPost.Instance.Activity);
+            if (badNumber != null) return;
+
+            for (var i = 0; i < ownTransforms.Count; i++)
+            {
+                var t = ownTransforms[i];
+                if (t == null) continue;
+                var q = t.localRotation;
+                if (VfxMath.IsFinite(t.localPosition) && VfxMath.IsFinite(t.localScale) && VfxMath.IsFinite(q.x + q.y + q.z + q.w)) continue;
+                badNumber = $"the transform of {t.name} is not finite";
+                return;
+            }
+            for (var i = 0; i < lights.Count; i++)
+            {
+                var l = lights[i];
+                if (l == null || !l.enabled) continue;
+                if (VfxMath.IsFinite(l.intensity) && VfxMath.IsFinite(l.range) && VfxMath.IsFinite(l.transform.position)) continue;
+                badNumber = $"the light {l.name} has a number that is not finite";
+                return;
+            }
+        }
+
+        /// <summary>
+        /// How many times the main thread asked for managed memory while the effect was drawn across its whole
+        /// length. -1 where the counter is not available (a release build).
+        /// </summary>
+        static int CountAllocations(IVfxEffect fx, float duration)
+        {
+            var recorder = Recorder.Get("GC.Alloc");
+            if (recorder == null || !recorder.isValid) return -1;
+            recorder.enabled = false;
+            recorder.FilterToCurrentThread();
+            recorder.enabled = true;
+            for (var i = 0; i <= Steps; i++) fx.Evaluate(duration * i / Steps);
+            recorder.enabled = false;
+            recorder.CollectFromAllThreads();
+            return recorder.sampleBlockCount;
+        }
+
+        /// <summary>The value below which <paramref name="share"/> of the first <paramref name="count"/> samples fall.</summary>
+        float Percentile(int count, float share)
+        {
+            if (count <= 0) return 0f;
+            Array.Sort(samples, 0, count);
+            return samples[Mathf.Clamp(Mathf.RoundToInt((count - 1) * share), 0, count - 1)];
+        }
+    }
+}

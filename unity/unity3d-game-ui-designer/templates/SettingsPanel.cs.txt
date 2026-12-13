@@ -1,0 +1,132 @@
+using System;
+using UnityEngine;
+using UnityEngine.Events;
+using UnityEngine.UI;
+
+namespace Game.UI
+{
+    /// <summary>
+    /// The settings screen's values: master, music and effects volume, screen shake and reduced flashing. Each is
+    /// kept in PlayerPrefs and sent out as an event when it changes and once at start, so the audio and the camera
+    /// read their settings from one place. Master volume is applied to AudioListener.volume here; music and effects
+    /// go to whatever plays them (an AudioMixer's exposed parameters, or the game's audio script).
+    /// </summary>
+    public class SettingsPanel : MonoBehaviour
+    {
+        [Serializable]
+        public class FloatEvent : UnityEvent<float> { }
+
+        [Serializable]
+        public class BoolEvent : UnityEvent<bool> { }
+
+        [Header("Controls (any may be left empty)")]
+        public Slider master;
+        public Slider music;
+        public Slider effects;
+        public Toggle screenShake;
+        public Toggle reduceFlashing;
+
+        [Header("Applied by the game")]
+        public FloatEvent onMaster = new FloatEvent();
+        public FloatEvent onMusic = new FloatEvent();
+        public FloatEvent onEffects = new FloatEvent();
+        public BoolEvent onScreenShake = new BoolEvent();
+        public BoolEvent onReduceFlashing = new BoolEvent();
+
+        [Tooltip("PlayerPrefs keys start with this.")]
+        public string prefsPrefix = "settings.";
+
+        public float Master { get; private set; } = 1f;
+        public float Music { get; private set; } = 0.8f;
+        public float Effects { get; private set; } = 1f;
+        public bool ScreenShake { get; private set; } = true;
+        public bool ReduceFlashing { get; private set; }
+
+        bool loading;
+
+        void Awake()
+        {
+            Master = PlayerPrefs.GetFloat(prefsPrefix + "master", 1f);
+            Music = PlayerPrefs.GetFloat(prefsPrefix + "music", 0.8f);
+            Effects = PlayerPrefs.GetFloat(prefsPrefix + "effects", 1f);
+            ScreenShake = PlayerPrefs.GetInt(prefsPrefix + "shake", 1) != 0;
+            ReduceFlashing = PlayerPrefs.GetInt(prefsPrefix + "calm", 0) != 0;
+
+            loading = true;
+            if (master != null) { master.value = Master; master.onValueChanged.AddListener(SetMaster); }
+            if (music != null) { music.value = Music; music.onValueChanged.AddListener(SetMusic); }
+            if (effects != null) { effects.value = Effects; effects.onValueChanged.AddListener(SetEffects); }
+            if (screenShake != null) { screenShake.isOn = ScreenShake; screenShake.onValueChanged.AddListener(SetScreenShake); }
+            if (reduceFlashing != null) { reduceFlashing.isOn = ReduceFlashing; reduceFlashing.onValueChanged.AddListener(SetReduceFlashing); }
+            loading = false;
+        }
+
+        // The settings screen starts hidden; the game still needs its values at launch.
+        void Start()
+        {
+            Apply();
+        }
+
+        /// <summary>Sends every value out again: call it after a scene load or when a new listener appears.</summary>
+        public void Apply()
+        {
+            AudioListener.volume = Master;
+            onMaster.Invoke(Master);
+            onMusic.Invoke(Music);
+            onEffects.Invoke(Effects);
+            onScreenShake.Invoke(ScreenShake);
+            onReduceFlashing.Invoke(ReduceFlashing);
+        }
+
+        public void SetMaster(float value)
+        {
+            Master = Mathf.Clamp01(value);
+            AudioListener.volume = Master;
+            Save("master", Master);
+            onMaster.Invoke(Master);
+        }
+
+        public void SetMusic(float value)
+        {
+            Music = Mathf.Clamp01(value);
+            Save("music", Music);
+            onMusic.Invoke(Music);
+        }
+
+        public void SetEffects(float value)
+        {
+            Effects = Mathf.Clamp01(value);
+            Save("effects", Effects);
+            onEffects.Invoke(Effects);
+        }
+
+        public void SetScreenShake(bool on)
+        {
+            ScreenShake = on;
+            Save("shake", on ? 1 : 0);
+            onScreenShake.Invoke(on);
+        }
+
+        public void SetReduceFlashing(bool on)
+        {
+            ReduceFlashing = on;
+            Save("calm", on ? 1 : 0);
+            onReduceFlashing.Invoke(on);
+        }
+
+        void Save(string key, float value)
+        {
+            if (!loading) PlayerPrefs.SetFloat(prefsPrefix + key, value);
+        }
+
+        void Save(string key, int value)
+        {
+            if (!loading) PlayerPrefs.SetInt(prefsPrefix + key, value);
+        }
+
+        void OnDisable()
+        {
+            PlayerPrefs.Save();
+        }
+    }
+}

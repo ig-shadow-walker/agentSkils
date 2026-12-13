@@ -1,0 +1,95 @@
+// Energy ribbon: slashes, beams, helices, weapon trails, lightning. For any mesh whose U runs along its length and V
+// across its width. A bright band down the middle, torn by scrolling streaks, fading at both ends; _Dissolve erodes
+// it. Universal Render Pipeline. Save as VfxEnergyRibbon.shader.
+Shader "Game/VFX/Energy Ribbon"
+{
+    Properties
+    {
+        [NoScaleOffset] _NoiseTex ("Noise Atlas", 2D) = "gray" {}
+        _VfxTime ("Effect Time", Float) = 0
+        _Opacity ("Opacity", Range(0, 1)) = 1
+        _Dissolve ("Dissolve", Range(0, 1.2)) = 0
+        _ScrollSpeed ("Scroll Speed", Float) = 2.4
+        _HdrBoost ("HDR Boost", Range(0, 6)) = 1.45
+        _ColorOuter ("Dark Backing", Color) = (0.04, 0.37, 0.47, 1)
+        _ColorMid ("Body", Color) = (0.13, 0.89, 0.78, 1)
+        _ColorHot ("Hot Core", Color) = (0.96, 1, 0.92, 1)
+        [Enum(UnityEngine.Rendering.BlendMode)] _SrcBlend ("Source Blend", Float) = 5
+        [Enum(UnityEngine.Rendering.BlendMode)] _DstBlend ("Destination Blend", Float) = 1
+    }
+    SubShader
+    {
+        Tags { "RenderPipeline" = "UniversalPipeline" "RenderType" = "Transparent" "Queue" = "Transparent" "IgnoreProjector" = "True" }
+        Pass
+        {
+            Name "Vfx"
+            Blend [_SrcBlend] [_DstBlend]
+            ZWrite Off
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex Vert
+            #pragma fragment Frag
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+
+            TEXTURE2D(_NoiseTex); SAMPLER(sampler_NoiseTex);
+
+            CBUFFER_START(UnityPerMaterial)
+                float _VfxTime;
+                float _Opacity;
+                float _Dissolve;
+                float _ScrollSpeed;
+                float _HdrBoost;
+                float4 _ColorOuter;
+                float4 _ColorMid;
+                float4 _ColorHot;
+            CBUFFER_END
+
+            struct Attributes
+            {
+                float4 positionOS : POSITION;
+                float2 uv : TEXCOORD0;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float2 uv : TEXCOORD0;
+                UNITY_VERTEX_OUTPUT_STEREO
+            };
+
+            Varyings Vert(Attributes input)
+            {
+                Varyings output;
+                UNITY_SETUP_INSTANCE_ID(input);
+                UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(output);
+                output.positionCS = TransformObjectToHClip(input.positionOS.xyz);
+                output.uv = input.uv;
+                return output;
+            }
+
+            float4 Frag(Varyings input) : SV_Target
+            {
+                float2 uv = input.uv;
+                float4 n = SAMPLE_TEXTURE2D(_NoiseTex, sampler_NoiseTex, float2(uv.x * 2.2 - _VfxTime * _ScrollSpeed, uv.y * 1.15));
+
+                float endFade = smoothstep(0.0, 0.14, uv.x) * (1.0 - smoothstep(0.76, 1.0, uv.x));
+                float crossCenter = 1.0 - abs(uv.y * 2.0 - 1.0);
+                float coreBand = pow(max(0.0001, crossCenter), 1.65);
+
+                float energy = saturate((coreBand * 0.72 + n.g * 0.35 + n.b * 0.25) * endFade);
+                float mask = smoothstep(_Dissolve, _Dissolve + 0.18, energy);
+
+                float3 col = lerp(_ColorOuter.rgb, _ColorMid.rgb, smoothstep(0.18, 0.56, energy));
+                col = lerp(col, _ColorHot.rgb * _HdrBoost, smoothstep(0.56, 0.88, energy));
+
+                float alpha = saturate(mask * _Opacity);
+                clip(alpha - 0.01);
+                return float4(col, alpha);
+            }
+            ENDHLSL
+        }
+    }
+    Fallback Off
+}

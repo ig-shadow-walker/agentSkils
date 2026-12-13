@@ -1,0 +1,80 @@
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace Game.Diagnostics.Authoring
+{
+    /// <summary>
+    /// Tools ▸ Game ▸ Diagnostics: puts the measuring objects into the open scene and takes them out again. Each is
+    /// one object named "Diagnostics: …" so nothing is left behind by accident.
+    /// </summary>
+    public static class DiagnosticsMenu
+    {
+        const string Prefix = "Diagnostics: ";
+
+        [MenuItem("Tools/Game/Diagnostics/Add Perf Probe")]
+        public static void AddPerfProbe()
+        {
+            var probe = Add<PerfProbe>("Perf Probe");
+            if (probe != null) Debug.Log("[Diagnostics] Added 'Diagnostics: Perf Probe' (PerfProbe: 2 s warm-up, 5 s sampled, report only). Set its label and budget, then run play_test with seconds: 12, captures: 0.");
+        }
+
+        [MenuItem("Tools/Game/Diagnostics/Add Leak Check")]
+        public static void AddLeakCheck()
+        {
+            var check = Add<LeakCheck>("Leak Check");
+            if (check != null) Debug.Log("[Diagnostics] Added 'Diagnostics: Leak Check' (LeakCheck: reloads the scene 1 + 4 times). Save the scene, then run play_test with seconds: 40, captures: 0.");
+        }
+
+        [MenuItem("Tools/Game/Diagnostics/Add Debug Overlay and Guards")]
+        public static void AddOverlay()
+        {
+            var overlay = Add<DebugOverlay>("Overlay and Guards");
+            if (overlay == null) return;
+            overlay.gameObject.AddComponent<SlowFrameLogger>();
+            overlay.gameObject.AddComponent<TransformGuard>();
+            Debug.Log("[Diagnostics] Added 'Diagnostics: Overlay and Guards' (DebugOverlay on F3, SlowFrameLogger, TransformGuard). The overlay removes itself from release builds.");
+        }
+
+        [MenuItem("Tools/Game/Diagnostics/Remove Diagnostics Objects")]
+        public static void Remove()
+        {
+            var removed = 0;
+            for (var i = 0; i < SceneManager.sceneCount; i++)
+            {
+                var scene = SceneManager.GetSceneAt(i);
+                if (!scene.isLoaded) continue;
+                foreach (var root in scene.GetRootGameObjects())
+                {
+                    if (!root.name.StartsWith(Prefix)) continue;
+                    Undo.DestroyObjectImmediate(root);
+                    removed++;
+                }
+            }
+            Debug.Log($"[Diagnostics] Removed {removed} diagnostics object(s).");
+        }
+
+        static T Add<T>(string name) where T : Component
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                Debug.LogWarning("[Diagnostics] Exit Play mode first.");
+                return null;
+            }
+            var existing = GameObject.Find(Prefix + name);
+            if (existing != null)
+            {
+                Selection.activeGameObject = existing;
+                Debug.LogWarning($"[Diagnostics] '{Prefix}{name}' is already in the scene.");
+                return null;
+            }
+            var go = new GameObject(Prefix + name);
+            Undo.RegisterCreatedObjectUndo(go, "Add " + name);
+            var component = go.AddComponent<T>();
+            EditorSceneManager.MarkSceneDirty(go.scene);
+            Selection.activeGameObject = go;
+            return component;
+        }
+    }
+}

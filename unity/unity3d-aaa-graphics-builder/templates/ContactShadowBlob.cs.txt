@@ -1,0 +1,97 @@
+using UnityEngine;
+
+namespace Game.Rendering
+{
+    /// <summary>
+    /// A soft dark disc on the ground under an object: the cheap contact shadow. It anchors hovering and moving
+    /// things (pickups, drones, projectiles, small props) so their position reads, for one draw call and no shadow
+    /// map. It grows and fades as the object rises. Give it a material that uses the Game/Contact Shadow shader.
+    /// Real shadows stay for the hero, major hazards and large world anchors.
+    /// </summary>
+    [ExecuteAlways]
+    [RequireComponent(typeof(MeshFilter), typeof(MeshRenderer))]
+    public sealed class ContactShadowBlob : MonoBehaviour
+    {
+        static readonly int OpacityId = Shader.PropertyToID("_Opacity");
+
+        [Tooltip("The object the shadow belongs to. Empty: this object's parent.")]
+        public Transform target;
+
+        [Tooltip("The blob's radius when the object touches the ground.")]
+        public float radius = 0.6f;
+
+        [Tooltip("Height at which the shadow has faded out.")]
+        public float maxHeight = 3f;
+
+        [Range(0f, 1f)] public float opacity = 0.55f;
+
+        [Tooltip("What counts as ground. Leave the object's own layer out.")]
+        public LayerMask ground = ~0;
+
+        [Tooltip("Lift off the surface, against z-fighting.")]
+        public float lift = 0.02f;
+
+        MeshRenderer blobRenderer;
+        MaterialPropertyBlock block;
+        Mesh quad;
+
+        /// <summary>Adds a blob under <paramref name="target"/>, as a child of it.</summary>
+        public static ContactShadowBlob Attach(Transform target, Material material, float radius)
+        {
+            var go = new GameObject("contactShadow");
+            go.transform.SetParent(target, false);
+            var blob = go.AddComponent<ContactShadowBlob>();
+            blob.target = target;
+            blob.radius = radius;
+            blob.GetComponent<MeshRenderer>().sharedMaterial = material;
+            return blob;
+        }
+
+        void OnEnable()
+        {
+            blobRenderer = GetComponent<MeshRenderer>();
+            blobRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            blobRenderer.receiveShadows = false;
+            block = new MaterialPropertyBlock();
+            if (quad == null)
+            {
+                quad = new Mesh { name = "ContactShadowQuad", hideFlags = HideFlags.HideAndDontSave };
+                quad.SetVertices(new[] { new Vector3(-1f, 0f, -1f), new Vector3(-1f, 0f, 1f), new Vector3(1f, 0f, 1f), new Vector3(1f, 0f, -1f) });
+                quad.SetNormals(new[] { Vector3.up, Vector3.up, Vector3.up, Vector3.up });
+                quad.SetUVs(0, new[] { new Vector2(0f, 0f), new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(1f, 0f) });
+                quad.SetTriangles(new[] { 0, 1, 2, 0, 2, 3 }, 0);
+                quad.RecalculateBounds();
+            }
+            GetComponent<MeshFilter>().sharedMesh = quad;
+        }
+
+        void OnDestroy()
+        {
+            if (quad == null) return;
+            if (Application.isPlaying) Destroy(quad);
+            else DestroyImmediate(quad);
+        }
+
+        void LateUpdate()
+        {
+            var owner = target != null ? target : transform.parent;
+            if (owner == null || blobRenderer == null) return;
+            var origin = owner.position + Vector3.up * 0.05f;
+            if (!Physics.Raycast(origin, Vector3.down, out var hit, maxHeight + 0.05f, ground, QueryTriggerInteraction.Ignore))
+            {
+                blobRenderer.enabled = false;
+                return;
+            }
+            var rise = Mathf.Clamp01((hit.distance - 0.05f) / Mathf.Max(0.01f, maxHeight));
+            blobRenderer.enabled = true;
+            transform.SetPositionAndRotation(hit.point + hit.normal * lift, Quaternion.FromToRotation(Vector3.up, hit.normal));
+            // World size regardless of the parent's scale.
+            var size = radius * (1f + rise * 0.6f);
+            var parentScale = transform.parent != null ? transform.parent.lossyScale : Vector3.one;
+            transform.localScale = new Vector3(size / Mathf.Max(1e-4f, Mathf.Abs(parentScale.x)), 1f, size / Mathf.Max(1e-4f, Mathf.Abs(parentScale.z)));
+            blobRenderer.GetPropertyBlock(block);
+            block.SetFloat(OpacityId, opacity * (1f - rise) * (1f - rise));
+            blobRenderer.SetPropertyBlock(block);
+        }
+    }
+}

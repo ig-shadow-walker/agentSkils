@@ -1,0 +1,71 @@
+using System;
+using UnityEngine;
+
+namespace Game.Core
+{
+    /// <summary>Hit points for anything that can be hurt. Raises a Hit event when damaged and a Kill event when it dies.</summary>
+    public sealed class Health : MonoBehaviour
+    {
+        public float max = 3f;
+
+        [Tooltip("Seconds after a hit during which further hits do nothing, so one contact is one hit.")]
+        public float invulnerableFor = 0.6f;
+
+        [Tooltip("The player's death loses the run.")]
+        public bool losesRunOnDeath;
+
+        public float Current { get; private set; }
+        public bool Dead => Current <= 0f;
+
+        /// <summary>(current, max).</summary>
+        public event Action<float, float> Changed;
+        public event Action Died;
+
+        float safeUntil;
+
+        void Awake() => Current = max;
+
+        void OnEnable()
+        {
+            if (GameFlow.Instance != null) GameFlow.Instance.RunStarted += ResetFull;
+        }
+
+        void OnDisable()
+        {
+            if (GameFlow.Instance != null) GameFlow.Instance.RunStarted -= ResetFull;
+        }
+
+        public void ResetFull()
+        {
+            Current = max;
+            safeUntil = 0f;
+            Changed?.Invoke(Current, max);
+        }
+
+        /// <summary>False when the hit did nothing (already dead, or still inside the invulnerable window).</summary>
+        public bool Damage(float amount, Vector3? at = null)
+        {
+            if (Dead || amount <= 0f || Time.time < safeUntil) return false;
+            Current = Mathf.Max(0f, Current - amount);
+            safeUntil = Time.time + invulnerableFor;
+            Changed?.Invoke(Current, max);
+            var position = at ?? transform.position;
+            if (Dead)
+            {
+                GameEvents.Raise(GameEventType.Kill, position, 1f, gameObject);
+                Died?.Invoke();
+                if (losesRunOnDeath && GameFlow.Instance != null) GameFlow.Instance.Lose();
+            }
+            else
+                GameEvents.Raise(GameEventType.Hit, position, 1f, gameObject);
+            return true;
+        }
+
+        public void Heal(float amount)
+        {
+            if (Dead || amount <= 0f) return;
+            Current = Mathf.Min(max, Current + amount);
+            Changed?.Invoke(Current, max);
+        }
+    }
+}

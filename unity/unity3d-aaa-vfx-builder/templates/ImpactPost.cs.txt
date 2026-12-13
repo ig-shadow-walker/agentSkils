@@ -1,0 +1,308 @@
+using System;
+using System.Reflection;
+using UnityEngine;
+
+namespace Game.Vfx
+{
+    /// <summary>The graphic one-to-three-frame picture a heavy hit flashes on screen.</summary>
+    public enum ImpactFrameMode
+    {
+        ClockworkDial = 0,
+        SlashCut = 1,
+        EclipseCorona = 2,
+        CrystalFracture = 3,
+        ScanGlitch = 4,
+    }
+
+    /// <summary>
+    /// Drives the one full-screen pass all effects share: shockwave refraction, heat haze, bubble refraction,
+    /// gravitational lensing, colour wash, flash, chromatic fringe and impact frames.
+    ///
+    /// Effects do not own the screen. Every frame an effect is alive it asks for what it needs
+    /// (<see cref="Shockwave"/>, <see cref="Flash"/> …); this component takes the strongest of the requests, hands
+    /// them to the shader after everything has updated, and then forgets them. An effect that ends, is destroyed or
+    /// is restarted therefore can never leave the screen warped. While nothing asks, the pass is switched off.
+    ///
+    /// The pass itself is the pipeline's Full Screen Pass renderer feature with the "Hidden/Game/VFX/Impact Post"
+    /// material; Tools › Game › VFX › Set Up Impact Post Pass adds it and links it here.
+    /// </summary>
+    [DefaultExecutionOrder(10000)]
+    [DisallowMultipleComponent]
+    public sealed class ImpactPost : MonoBehaviour
+    {
+        static readonly int ImpactFrameId = Shader.PropertyToID("_VfxImpactFrame");
+        static readonly int ImpactModeId = Shader.PropertyToID("_VfxImpactMode");
+        static readonly int ImpactAngleId = Shader.PropertyToID("_VfxImpactAngle");
+        static readonly int ColorWashId = Shader.PropertyToID("_VfxColorWash");
+        static readonly int WashColorAId = Shader.PropertyToID("_VfxWashColorA");
+        static readonly int WashColorBId = Shader.PropertyToID("_VfxWashColorB");
+        static readonly int ChromaId = Shader.PropertyToID("_VfxChroma");
+        static readonly int FlashId = Shader.PropertyToID("_VfxFlash");
+        static readonly int ShockwaveProgressId = Shader.PropertyToID("_VfxShockwaveProgress");
+        static readonly int ShockwaveStrengthId = Shader.PropertyToID("_VfxShockwaveStrength");
+        static readonly int HeatHazeId = Shader.PropertyToID("_VfxHeatHaze");
+        static readonly int BubbleDistortId = Shader.PropertyToID("_VfxBubbleDistort");
+        static readonly int BubbleRadiusId = Shader.PropertyToID("_VfxBubbleRadius");
+        static readonly int BlackHoleMassId = Shader.PropertyToID("_VfxBlackHoleMass");
+        static readonly int BlackHoleRadiusId = Shader.PropertyToID("_VfxBlackHoleRadius");
+        static readonly int TargetUvId = Shader.PropertyToID("_VfxTargetUV");
+        static readonly int PostTimeId = Shader.PropertyToID("_VfxPostTime");
+
+        public static ImpactPost Instance { get; private set; }
+
+        [Tooltip("The Full Screen Pass renderer features that draw the pass, one per renderer. Linked by Tools › Game › VFX › Set Up Impact Post Pass; switched off while no effect needs them.")]
+        public ScriptableObject[] rendererFeatures = new ScriptableObject[0];
+
+        [Tooltip("The camera targets are projected through. Empty = Camera.main.")]
+        public Camera targetCamera;
+
+        [Header("Ceilings")]
+        [Range(0f, 1f)] public float maxImpactFrame = 1f;
+        [Range(0f, 0.03f)] public float maxChroma = 0.012f;
+
+        // What was asked for this frame.
+        float impactFrame, impactMode, impactAngle, colorWash, chroma, flash;
+        float shockwaveProgress, shockwaveStrength, heatHaze, bubbleDistort, bubbleRadius, blackHoleMass, blackHoleRadius;
+        Color washA = new Color(0.125f, 0.88f, 0.75f);
+        Color washB = new Color(0.96f, 0.97f, 0.69f);
+        Vector2 targetUv = new Vector2(0.5f, 0.5f);
+        float targetWeight;
+
+        Action<bool>[] setFeatureActive = new Action<bool>[0];
+        bool featureActive = true;
+
+        /// <summary>How strongly the pass is working right now: 0 when nothing asked this frame.</summary>
+        public float Activity { get; private set; }
+
+        /// <summary>True when a pass is linked. Without one the requests are accepted and nothing is drawn.</summary>
+        public bool HasPass
+        {
+            get
+            {
+                if (rendererFeatures == null) return false;
+                for (var i = 0; i < rendererFeatures.Length; i++)
+                    if (rendererFeatures[i] != null) return true;
+                return false;
+            }
+        }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics()
+        {
+            Instance = null;
+            ClearShader();
+        }
+
+        void Awake()
+        {
+            if (Instance != null && Instance != this) return;
+            Instance = this;
+            BindFeature();
+            ClearShader();
+            SetFeature(false);
+        }
+
+        void OnDisable()
+        {
+            ClearRequests();
+            ClearShader();
+            SetFeature(false);
+        }
+
+        void OnDestroy()
+        {
+            if (Instance == this) Instance = null;
+        }
+
+        /// <summary>SetActive(bool) of the renderer feature, found by name so this compiles without the pipeline's package.</summary>
+        void BindFeature()
+        {
+            var count = rendererFeatures != null ? rendererFeatures.Length : 0;
+            setFeatureActive = new Action<bool>[count];
+            for (var i = 0; i < count; i++)
+            {
+                var feature = rendererFeatures[i];
+                if (feature == null) continue;
+                var method = feature.GetType().GetMethod("SetActive", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(bool) }, null);
+                if (method != null) setFeatureActive[i] = (Action<bool>)Delegate.CreateDelegate(typeof(Action<bool>), feature, method);
+            }
+        }
+
+        void SetFeature(bool on)
+        {
+            if (featureActive == on) return;
+            featureActive = on;
+            for (var i = 0; i < setFeatureActive.Length; i++)
+                if (setFeatureActive[i] != null) setFeatureActive[i](on);
+        }
+
+        // ─── requests (call every frame the effect needs them) ─────────────────────
+
+        /// <summary>
+        /// Where on screen the optics centre, from a point in the world. False when the point is behind the camera:
+        /// skip the request then, or the warp appears mirrored on the wrong side.
+        /// </summary>
+        public static bool Target(Vector3 worldPosition)
+        {
+            var post = Instance;
+            if (post == null) return false;
+            var camera = post.targetCamera != null ? post.targetCamera : Camera.main;
+            if (camera == null || !VfxMath.IsFinite(worldPosition)) return false;
+            var viewport = camera.WorldToViewportPoint(worldPosition);
+            if (viewport.z <= 0f) return false;
+            post.targetUv = new Vector2(viewport.x, viewport.y);
+            post.targetWeight = 1f;
+            return true;
+        }
+
+        /// <summary>An expanding ring that bends the scene. <paramref name="progress"/> runs 0 → 1 as it travels out.</summary>
+        public static void Shockwave(float progress, float strength)
+        {
+            var post = Instance;
+            if (post == null || strength <= post.shockwaveStrength) return;
+            post.shockwaveProgress = Mathf.Clamp01(progress);
+            post.shockwaveStrength = Mathf.Clamp(strength, 0f, 2f);
+        }
+
+        /// <summary>Rising shimmer around the target: craters, exhausts, burn zones.</summary>
+        public static void HeatHaze(float amount)
+        {
+            var post = Instance;
+            if (post != null) post.heatHaze = Mathf.Max(post.heatHaze, Mathf.Clamp(amount, 0f, 2f));
+        }
+
+        /// <summary>A lens around the target: shields, stasis bubbles. <paramref name="radius"/> is in screen heights.</summary>
+        public static void Bubble(float amount, float radius)
+        {
+            var post = Instance;
+            if (post == null || amount <= post.bubbleDistort) return;
+            post.bubbleDistort = Mathf.Clamp(amount, 0f, 2f);
+            post.bubbleRadius = Mathf.Clamp(radius, 0.02f, 1.5f);
+        }
+
+        /// <summary>Light bending around a black centre with a bright ring: black holes, void implosions.</summary>
+        public static void Lensing(float mass, float radius)
+        {
+            var post = Instance;
+            if (post == null || mass <= post.blackHoleMass) return;
+            post.blackHoleMass = Mathf.Clamp(mass, 0f, 2f);
+            post.blackHoleRadius = Mathf.Clamp(radius, 0.02f, 1f);
+        }
+
+        /// <summary>Tints the screen toward the effect's two colours.</summary>
+        public static void ColorWash(float amount, Color a, Color b)
+        {
+            var post = Instance;
+            if (post == null || amount <= post.colorWash) return;
+            post.colorWash = Mathf.Clamp01(amount);
+            post.washA = a;
+            post.washB = b;
+        }
+
+        /// <summary>A brief burst of light around the target.</summary>
+        public static void Flash(float amount)
+        {
+            var post = Instance;
+            if (post != null) post.flash = Mathf.Max(post.flash, Mathf.Clamp(amount, 0f, 2f));
+        }
+
+        /// <summary>Colour fringing away from the target. Dropped under reduced motion.</summary>
+        public static void Chroma(float amount)
+        {
+            var post = Instance;
+            if (post != null) post.chroma = Mathf.Max(post.chroma, Mathf.Max(0f, amount));
+        }
+
+        /// <summary>
+        /// The graphic impact frame. Ask for it for one to three frames at the climax, never longer. Dropped under
+        /// reduced motion. <paramref name="angle"/> turns the slash cut, in radians.
+        /// </summary>
+        public static void ImpactFrame(float amount, ImpactFrameMode mode, float angle = -0.45f)
+        {
+            var post = Instance;
+            if (post == null || amount <= post.impactFrame) return;
+            post.impactFrame = Mathf.Clamp01(amount);
+            post.impactMode = (float)mode;
+            post.impactAngle = angle;
+        }
+
+        // ─── the frame ───────────────────────────────────────────────────────────
+
+        void LateUpdate()
+        {
+            if (Instance != this) return;
+            var reduced = VfxKit.ReducedMotion;
+            var tier = VfxKit.Tier;
+            var frame = reduced ? 0f : Mathf.Min(impactFrame, maxImpactFrame);
+            var fringe = reduced ? 0f : Mathf.Min(chroma, maxChroma);
+            var haze = heatHaze;
+            var bubble = bubbleDistort;
+            var mass = blackHoleMass;
+            var wave = reduced ? shockwaveStrength * 0.5f : shockwaveStrength;
+            var burst = reduced ? flash * 0.35f : flash;
+            if (tier == VfxTier.Mobile)
+            {
+                // Mobile keeps the shockwave and the wash; the heavier optics are left out.
+                frame = 0f;
+                fringe = 0f;
+                haze = 0f;
+                bubble = 0f;
+                mass = 0f;
+            }
+
+            Activity = tier == VfxTier.Low ? 0f : frame + colorWash + fringe + burst + wave + haze + bubble + mass;
+            if (float.IsNaN(Activity) || float.IsInfinity(Activity)) Activity = 0f;
+            var on = Activity > 0.001f;
+            if (on)
+            {
+                Shader.SetGlobalFloat(ImpactFrameId, frame);
+                Shader.SetGlobalFloat(ImpactModeId, impactMode);
+                Shader.SetGlobalFloat(ImpactAngleId, impactAngle);
+                Shader.SetGlobalFloat(ColorWashId, colorWash);
+                Shader.SetGlobalColor(WashColorAId, washA);
+                Shader.SetGlobalColor(WashColorBId, washB);
+                Shader.SetGlobalFloat(ChromaId, fringe);
+                Shader.SetGlobalFloat(FlashId, burst);
+                Shader.SetGlobalFloat(ShockwaveProgressId, shockwaveProgress);
+                Shader.SetGlobalFloat(ShockwaveStrengthId, wave);
+                Shader.SetGlobalFloat(HeatHazeId, haze);
+                Shader.SetGlobalFloat(BubbleDistortId, bubble);
+                Shader.SetGlobalFloat(BubbleRadiusId, bubbleRadius);
+                Shader.SetGlobalFloat(BlackHoleMassId, mass);
+                Shader.SetGlobalFloat(BlackHoleRadiusId, blackHoleRadius);
+                Shader.SetGlobalVector(TargetUvId, new Vector4(targetUv.x, targetUv.y, targetWeight, 0f));
+                // Wrapped so the shimmer never loses precision in a long session.
+                Shader.SetGlobalFloat(PostTimeId, Mathf.Repeat(Time.time, 3600f));
+            }
+            else ClearShader();
+            SetFeature(on);
+            ClearRequests();
+        }
+
+        void ClearRequests()
+        {
+            impactFrame = colorWash = chroma = flash = 0f;
+            shockwaveProgress = shockwaveStrength = heatHaze = bubbleDistort = blackHoleMass = 0f;
+            targetWeight = 0f;
+        }
+
+        static void ClearShader()
+        {
+            Shader.SetGlobalFloat(ImpactFrameId, 0f);
+            Shader.SetGlobalFloat(ColorWashId, 0f);
+            Shader.SetGlobalFloat(ChromaId, 0f);
+            Shader.SetGlobalFloat(FlashId, 0f);
+            Shader.SetGlobalFloat(ShockwaveProgressId, 0f);
+            Shader.SetGlobalFloat(ShockwaveStrengthId, 0f);
+            Shader.SetGlobalFloat(HeatHazeId, 0f);
+            Shader.SetGlobalFloat(BubbleDistortId, 0f);
+            Shader.SetGlobalFloat(BlackHoleMassId, 0f);
+        }
+
+        /// <summary>The sum the shader would see right now: 0 means the screen is clean. For tests.</summary>
+        public static float ShaderActivity() =>
+            Shader.GetGlobalFloat(ImpactFrameId) + Shader.GetGlobalFloat(ColorWashId) + Shader.GetGlobalFloat(ChromaId) +
+            Shader.GetGlobalFloat(FlashId) + Shader.GetGlobalFloat(ShockwaveStrengthId) + Shader.GetGlobalFloat(HeatHazeId) +
+            Shader.GetGlobalFloat(BubbleDistortId) + Shader.GetGlobalFloat(BlackHoleMassId);
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Unity 3D QA Release",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "Proving a Unity game works and is ready to ship: \"test the game\", \"QA pass\", \"is it release ready\", a bot playtest, evidence pictures of every state on desktop and phone shapes, visual baselines, motion checks, a release audit of the project, and a build check with its known risks.",
+  "version": "1.0.0"
+}

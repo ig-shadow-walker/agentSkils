@@ -1,0 +1,674 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.SceneManagement;
+
+namespace Game.Vfx.Editor
+{
+    /// <summary>
+    /// One-step project set-up for the VFX kit, as menu items under Tools › Game › VFX. Every item can be run again
+    /// safely, and every item ends with one "[GameVFX]" line in the Console saying what it did or what stopped it.
+    ///
+    /// Pipeline types are found by name and their settings written through SerializedObject, so this file compiles
+    /// in a project with or without the Universal Render Pipeline package. Save as Editor/VfxSetup.cs.
+    /// </summary>
+    public static class VfxSetup
+    {
+        const string Menu = "Tools/Game/VFX/";
+        const string Tag = "[GameVFX]";
+        const string PostShaderName = "Hidden/Game/VFX/Impact Post";
+        const string FeatureName = "VFX Impact Post (switched on by ImpactPost)";
+
+        // Selective bloom: only pixels brighter than white bloom, in a tight halo.
+        const float BloomThreshold = 1.06f;
+        const float BloomThresholdFloor = 1.05f;
+        const float BloomIntensity = 0.32f;
+        const float BloomScatter = 0.5f;
+
+        static readonly string[] KitShaders =
+        {
+            VfxKit.GroundVortexShader, VfxKit.EnergyRibbonShader, VfxKit.EnergyDomeShader,
+            VfxKit.SoftSmokeShader, VfxKit.SdfSigilShader, VfxKit.GlintShader, PostShaderName,
+        };
+
+        // ─── menu ────────────────────────────────────────────────────────────────
+
+        [MenuItem(Menu + "Set Up Everything", priority = 0)]
+        public static void SetUpEverything()
+        {
+            SetUpSceneKit();
+            EnableHdrAndDepthTexture();
+            SetUpImpactPostPass();
+            SetUpSelectiveBloom();
+            Report();
+        }
+
+        /// <summary>A "VFX Kit" object in the scene with VfxKit, ImpactPost and VfxLightPool, shader slots filled.</summary>
+        [MenuItem(Menu + "Set Up Scene Kit", priority = 20)]
+        public static void SetUpSceneKit()
+        {
+            var kit = EnsureKit(out var created);
+            var problems = new List<string>();
+            Undo.RecordObject(kit, "Set Up VFX Kit");
+            kit.groundVortex = FindShader(VfxKit.GroundVortexShader, problems);
+            kit.energyRibbon = FindShader(VfxKit.EnergyRibbonShader, problems);
+            kit.energyDome = FindShader(VfxKit.EnergyDomeShader, problems);
+            kit.softSmoke = FindShader(VfxKit.SoftSmokeShader, problems);
+            kit.sdfSigil = FindShader(VfxKit.SdfSigilShader, problems);
+            kit.glint = FindShader(VfxKit.GlintShader, problems);
+            Touch(kit);
+            var what = $"{(created ? "created" : "updated")} the \"{kit.name}\" object (tier {kit.tier})";
+            if (problems.Count == 0) Debug.Log($"{Tag} Scene kit: {what}; all six shaders linked.");
+            else Debug.LogWarning($"{Tag} Scene kit: {what}, but these shaders are not usable — {string.Join("; ", problems)}. Write the .shader files, then run this again.");
+        }
+
+        /// <summary>HDR and the camera depth texture on, for every Universal Render Pipeline asset the project uses.</summary>
+        [MenuItem(Menu + "Enable HDR And Depth Texture", priority = 21)]
+        public static void EnableHdrAndDepthTexture()
+        {
+            var changed = new List<string>();
+            var found = 0;
+            foreach (var asset in PipelineAssets())
+            {
+                if (!IsUniversal(asset)) continue;
+                found++;
+                var so = new SerializedObject(asset);
+                var hdr = so.FindProperty("m_SupportsHDR");
+                var depth = so.FindProperty("m_RequireDepthTexture");
+                var before = $"HDR {OnOff(hdr)}, depth texture {OnOff(depth)}";
+                var dirty = false;
+                if (hdr != null && !hdr.boolValue) { hdr.boolValue = true; dirty = true; }
+                if (depth != null && !depth.boolValue) { depth.boolValue = true; dirty = true; }
+                if (!dirty) continue;
+                so.ApplyModifiedProperties();
+                EditorUtility.SetDirty(asset);
+                changed.Add($"\"{asset.name}\" (was {before})");
+            }
+            AssetDatabase.SaveAssets();
+            if (found == 0) Debug.LogWarning($"{Tag} HDR and depth: this project does not use the Universal Render Pipeline. {OtherPipelineNote()}");
+            else if (changed.Count == 0) Debug.Log($"{Tag} HDR and depth: already on in all {found} pipeline asset(s).");
+            else Debug.Log($"{Tag} HDR and depth: switched on in {string.Join(", ", changed)}.");
+        }
+
+        /// <summary>
+        /// The impact post material, a Full Screen Pass renderer feature using it on every renderer the project's
+        /// pipeline assets list, and the link from the scene's ImpactPost to those features.
+        /// </summary>
+        [MenuItem(Menu + "Set Up Impact Post Pass", priority = 22)]
+        public static void SetUpImpactPostPass()
+        {
+            var shader = Shader.Find(PostShaderName);
+            if (shader == null)
+            {
+                Debug.LogError($"{Tag} Impact post pass: the shader \"{PostShaderName}\" is not in the project. Write ImpactPost.shader first.");
+                return;
+            }
+            if (ShaderUtil.ShaderHasError(shader))
+            {
+                Debug.LogError($"{Tag} Impact post pass: the shader \"{PostShaderName}\" has compile errors — {Messages(shader)}");
+                return;
+            }
+            var featureType = FindType("FullScreenPassRendererFeature", typeof(ScriptableObject), false);
+            if (featureType == null)
+            {
+                Debug.LogWarning($"{Tag} Impact post pass: this project has no Full Screen Pass renderer feature (Universal Render Pipeline 14 or newer has it). " +
+                                 "Effects still draw; shockwave, haze, lensing and impact frames are left out. " + OtherPipelineNote());
+                return;
+            }
+
+            var material = EnsurePostMaterial(shader);
+            var features = new List<ScriptableObject>();
+            var names = new List<string>();
+            var seen = new HashSet<ScriptableObject>();
+            foreach (var asset in PipelineAssets())
+            {
+                if (!IsUniversal(asset)) continue;
+                foreach (var data in RendererDatas(asset))
+                {
+                    if (!seen.Add(data)) continue;
+                    var feature = EnsureFeature(data, featureType, material);
+                    if (feature == null) continue;
+                    features.Add(feature);
+                    names.Add($"\"{data.name}\"");
+                }
+            }
+            if (features.Count == 0)
+            {
+                Debug.LogWarning($"{Tag} Impact post pass: no Universal Render Pipeline renderer to add the pass to. {OtherPipelineNote()}");
+                return;
+            }
+
+            EnsureKit(out _);
+            var post = FindInScene<ImpactPost>();
+            Undo.RecordObject(post, "Link VFX Impact Post");
+            post.rendererFeatures = features.ToArray();
+            Touch(post);
+            AssetDatabase.SaveAssets();
+            Debug.Log($"{Tag} Impact post pass: material at {AssetDatabase.GetAssetPath(material)}; Full Screen Pass (after post-processing) on renderer(s) {string.Join(", ", names)}; " +
+                      $"linked to ImpactPost on \"{post.name}\". The feature shows as switched off: ImpactPost switches it on only while an effect asks.");
+        }
+
+        /// <summary>
+        /// A global Volume with a Bloom override that only blooms what is brighter than white, and post-processing on
+        /// for the main camera. An existing Bloom keeps its look; only a threshold below 1.05 is raised.
+        /// </summary>
+        [MenuItem(Menu + "Set Up Selective Bloom", priority = 23)]
+        public static void SetUpSelectiveBloom()
+        {
+            var volumeType = FindType("UnityEngine.Rendering.Volume", typeof(MonoBehaviour), true);
+            var profileType = FindType("UnityEngine.Rendering.VolumeProfile", typeof(ScriptableObject), true);
+            var bloomType = FindType("UnityEngine.Rendering.Universal.Bloom", typeof(ScriptableObject), true);
+            if (volumeType == null || profileType == null || bloomType == null)
+            {
+                Debug.LogWarning($"{Tag} Bloom: this project has no Bloom volume override (the Universal Render Pipeline has it). {OtherPipelineNote()}");
+                return;
+            }
+
+            // The global volume that already blooms, else any global volume whose profile can be edited.
+            Component volume = null;
+            ScriptableObject profile = null;
+            ScriptableObject bloom = null;
+            foreach (var candidate in InScene(volumeType))
+            {
+                var so = new SerializedObject(candidate);
+                var global = so.FindProperty("m_IsGlobal") ?? so.FindProperty("isGlobal");
+                if (global != null && !global.boolValue) continue;
+                var shared = so.FindProperty("sharedProfile");
+                var candidateProfile = shared != null ? shared.objectReferenceValue as ScriptableObject : null;
+                if (candidateProfile != null && !Editable(candidateProfile)) continue;
+                var candidateBloom = candidateProfile != null ? ProfileComponent(candidateProfile, bloomType) : null;
+                if (volume != null && (bloom != null || candidateBloom == null)) continue;
+                volume = candidate;
+                profile = candidateProfile;
+                bloom = candidateBloom;
+            }
+
+            var made = new List<string>();
+            if (volume == null)
+            {
+                var go = new GameObject("VFX Bloom Volume");
+                Undo.RegisterCreatedObjectUndo(go, "Set Up VFX Bloom");
+                volume = go.AddComponent(volumeType);
+                made.Add("a global Volume");
+            }
+            if (profile == null)
+            {
+                profile = ScriptableObject.CreateInstance(profileType);
+                var path = AssetDatabase.GenerateUniqueAssetPath(KitFolder() + "/VfxBloomProfile.asset");
+                AssetDatabase.CreateAsset(profile, path);
+                var so = new SerializedObject(volume);
+                var shared = so.FindProperty("sharedProfile");
+                if (shared != null) shared.objectReferenceValue = profile;
+                so.ApplyModifiedProperties();
+                Touch(volume);
+                made.Add($"a profile at {path}");
+            }
+            var created = bloom == null;
+            if (created)
+            {
+                var add = profileType.GetMethod("Add", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(Type), typeof(bool) }, null);
+                bloom = add != null ? add.Invoke(profile, new object[] { bloomType, false }) as ScriptableObject : null;
+                if (bloom == null)
+                {
+                    Debug.LogError($"{Tag} Bloom: could not add a Bloom override to \"{profile.name}\". Add one by hand: threshold {BloomThreshold}, intensity {BloomIntensity}, scatter {BloomScatter}.");
+                    return;
+                }
+                bloom.name = "Bloom";
+                bloom.hideFlags = HideFlags.HideInInspector | HideFlags.HideInHierarchy;
+                if (EditorUtility.IsPersistent(profile)) AssetDatabase.AddObjectToAsset(bloom, profile);
+                made.Add("a Bloom override");
+            }
+
+            var bso = new SerializedObject(bloom);
+            var activeFlag = bso.FindProperty("active");
+            if (activeFlag != null) activeFlag.boolValue = true;
+            var threshold = ReadParameter(bso, "threshold", out var thresholdOn);
+            var intensity = ReadParameter(bso, "intensity", out var intensityOn);
+            var notes = new List<string>();
+            if (created || !thresholdOn || threshold < BloomThresholdFloor)
+            {
+                WriteParameter(bso, "threshold", BloomThreshold);
+                notes.Add(created ? $"threshold {BloomThreshold}" : $"threshold {(thresholdOn ? threshold : 0.9f):0.##} → {BloomThreshold}");
+            }
+            if (created || !intensityOn || intensity <= 0f)
+            {
+                WriteParameter(bso, "intensity", BloomIntensity);
+                notes.Add($"intensity {BloomIntensity}");
+            }
+            if (created)
+            {
+                WriteParameter(bso, "scatter", BloomScatter);
+                notes.Add($"scatter {BloomScatter}");
+            }
+            bso.ApplyModifiedProperties();
+            EditorUtility.SetDirty(bloom);
+            EditorUtility.SetDirty(profile);
+            AssetDatabase.SaveAssets();
+
+            var cameraNote = EnableCameraPostProcessing();
+            var madeText = made.Count > 0 ? "made " + string.Join(", ", made) + "; " : "";
+            var changeText = notes.Count > 0 ? "set " + string.Join(", ", notes) : "the existing Bloom already keeps its threshold at or above " + BloomThresholdFloor;
+            Debug.Log($"{Tag} Bloom: {madeText}{changeText} on \"{volume.name}\". {cameraNote}{(AnyHdrOff() ? " HDR is off in a pipeline asset: run Enable HDR And Depth Texture, or nothing is brighter than white." : "")}");
+        }
+
+        /// <summary>What the kit needs and what the project has, with every shader compiled now and its errors listed.</summary>
+        [MenuItem(Menu + "Report", priority = 40)]
+        public static void Report()
+        {
+            var text = new StringBuilder();
+            var problems = 0;
+            text.AppendLine($"{Tag} REPORT");
+
+            var current = GraphicsSettings.currentRenderPipeline;
+            text.AppendLine(current == null
+                ? "pipeline: Built-in (the kit's shaders need the Universal Render Pipeline)"
+                : $"pipeline: {current.GetType().Name} \"{current.name}\"");
+            if (!IsUniversal(current)) problems++;
+            text.AppendLine($"colour space: {PlayerSettings.colorSpace}{(PlayerSettings.colorSpace == ColorSpace.Linear ? "" : " (use Linear: HDR colour and bloom are wrong in Gamma)")}");
+            if (PlayerSettings.colorSpace != ColorSpace.Linear) problems++;
+
+            var featureType = FindType("FullScreenPassRendererFeature", typeof(ScriptableObject), false);
+            foreach (var asset in PipelineAssets())
+            {
+                if (!IsUniversal(asset)) continue;
+                var so = new SerializedObject(asset);
+                var hdr = so.FindProperty("m_SupportsHDR");
+                var depth = so.FindProperty("m_RequireDepthTexture");
+                text.AppendLine($"pipeline asset \"{asset.name}\": HDR {OnOff(hdr)}, depth texture {OnOff(depth)}");
+                if (hdr != null && !hdr.boolValue) problems++;
+                foreach (var data in RendererDatas(asset))
+                {
+                    var has = featureType != null && FindFeature(data, featureType, null) != null;
+                    text.AppendLine($"  renderer \"{data.name}\": impact post pass {(has ? "present" : "missing")}");
+                    if (!has) problems++;
+                }
+            }
+
+            foreach (var shaderName in KitShaders)
+            {
+                var shader = Shader.Find(shaderName);
+                if (shader == null)
+                {
+                    text.AppendLine($"shader {shaderName}: not in the project");
+                    problems++;
+                    continue;
+                }
+                CompileNow(shader);
+                if (ShaderUtil.ShaderHasError(shader))
+                {
+                    text.AppendLine($"shader {shaderName}: ERRORS — {Messages(shader)}");
+                    problems++;
+                }
+                else text.AppendLine($"shader {shaderName}: ok");
+            }
+
+            var kit = FindInScene<VfxKit>();
+            if (kit == null)
+            {
+                text.AppendLine("scene kit: missing (run Set Up Scene Kit)");
+                problems++;
+            }
+            else
+            {
+                var slots = (kit.groundVortex != null ? 1 : 0) + (kit.energyRibbon != null ? 1 : 0) + (kit.energyDome != null ? 1 : 0) +
+                            (kit.softSmoke != null ? 1 : 0) + (kit.sdfSigil != null ? 1 : 0) + (kit.glint != null ? 1 : 0);
+                text.AppendLine($"scene kit: \"{kit.name}\", tier {kit.tier}, {slots}/6 shader slots, depth fade {(kit.depthFade ? "on" : "off")}, reduced motion {(kit.reducedMotion ? "on" : "off")}");
+                if (slots < 6) problems++;
+            }
+            var post = FindInScene<ImpactPost>();
+            text.AppendLine(post == null ? "impact post: no ImpactPost in the scene" : $"impact post: {(post.HasPass ? $"linked to {post.rendererFeatures.Length} renderer feature(s)" : "not linked (run Set Up Impact Post Pass)")}");
+            if (post == null || !post.HasPass) problems++;
+            text.AppendLine(FindInScene<VfxLightPool>() == null ? "light pool: missing (effects draw without lights)" : "light pool: present");
+            text.AppendLine(BloomLine(ref problems));
+            text.Append(problems == 0 ? "result: ready" : $"result: {problems} thing(s) to fix above");
+            if (problems == 0) Debug.Log(text.ToString());
+            else Debug.LogWarning(text.ToString());
+        }
+
+        // ─── scene ───────────────────────────────────────────────────────────────
+
+        static VfxKit EnsureKit(out bool created)
+        {
+            created = false;
+            var kit = FindInScene<VfxKit>();
+            if (kit == null)
+            {
+                var go = new GameObject("VFX Kit");
+                Undo.RegisterCreatedObjectUndo(go, "Set Up VFX Kit");
+                kit = go.AddComponent<VfxKit>();
+                var target = EditorUserBuildSettings.activeBuildTarget;
+                if (target == BuildTarget.Android || target == BuildTarget.iOS) kit.tier = VfxTier.Mobile;
+                created = true;
+            }
+            if (FindInScene<ImpactPost>() == null) Undo.AddComponent<ImpactPost>(kit.gameObject);
+            if (FindInScene<VfxLightPool>() == null) Undo.AddComponent<VfxLightPool>(kit.gameObject);
+            Touch(kit);
+            return kit;
+        }
+
+        static T FindInScene<T>() where T : Component
+        {
+            for (var s = 0; s < SceneManager.sceneCount; s++)
+            {
+                var scene = SceneManager.GetSceneAt(s);
+                if (!scene.isLoaded) continue;
+                foreach (var root in scene.GetRootGameObjects())
+                {
+                    var component = root.GetComponentInChildren<T>(true);
+                    if (component != null) return component;
+                }
+            }
+            return null;
+        }
+
+        static List<Component> InScene(Type type)
+        {
+            var result = new List<Component>();
+            for (var s = 0; s < SceneManager.sceneCount; s++)
+            {
+                var scene = SceneManager.GetSceneAt(s);
+                if (!scene.isLoaded) continue;
+                foreach (var root in scene.GetRootGameObjects()) result.AddRange(root.GetComponentsInChildren(type, true));
+            }
+            return result;
+        }
+
+        static void Touch(Component component)
+        {
+            EditorUtility.SetDirty(component);
+            if (!Application.isPlaying && component.gameObject.scene.IsValid()) EditorSceneManager.MarkSceneDirty(component.gameObject.scene);
+        }
+
+        // ─── pipeline ────────────────────────────────────────────────────────────
+
+        static List<RenderPipelineAsset> PipelineAssets()
+        {
+            var list = new List<RenderPipelineAsset>();
+            void Add(RenderPipelineAsset asset)
+            {
+                if (asset != null && !list.Contains(asset)) list.Add(asset);
+            }
+
+            Add(GraphicsSettings.currentRenderPipeline);
+            Add(GraphicsSettings.defaultRenderPipeline);
+            var levels = QualitySettings.names.Length;
+            for (var i = 0; i < levels; i++) Add(QualitySettings.GetRenderPipelineAssetAt(i));
+            return list;
+        }
+
+        static bool IsUniversal(RenderPipelineAsset asset) => asset != null && asset.GetType().Name == "UniversalRenderPipelineAsset";
+
+        static bool AnyHdrOff()
+        {
+            foreach (var asset in PipelineAssets())
+            {
+                if (!IsUniversal(asset)) continue;
+                var hdr = new SerializedObject(asset).FindProperty("m_SupportsHDR");
+                if (hdr != null && !hdr.boolValue) return true;
+            }
+            return false;
+        }
+
+        static List<ScriptableObject> RendererDatas(RenderPipelineAsset asset)
+        {
+            var result = new List<ScriptableObject>();
+            var list = new SerializedObject(asset).FindProperty("m_RendererDataList");
+            if (list == null || !list.isArray) return result;
+            for (var i = 0; i < list.arraySize; i++)
+            {
+                var data = list.GetArrayElementAtIndex(i).objectReferenceValue as ScriptableObject;
+                if (data != null && !result.Contains(data)) result.Add(data);
+            }
+            return result;
+        }
+
+        /// <summary>The Full Screen Pass feature on this renderer that uses <paramref name="material"/> (any kit pass when null).</summary>
+        static ScriptableObject FindFeature(ScriptableObject data, Type featureType, Material material)
+        {
+            var list = new SerializedObject(data).FindProperty("m_RendererFeatures");
+            if (list == null || !list.isArray) return null;
+            for (var i = 0; i < list.arraySize; i++)
+            {
+                var feature = list.GetArrayElementAtIndex(i).objectReferenceValue as ScriptableObject;
+                if (feature == null || feature.GetType() != featureType) continue;
+                var pass = new SerializedObject(feature).FindProperty("passMaterial");
+                var used = pass != null ? pass.objectReferenceValue as Material : null;
+                if (used == null) continue;
+                if (material != null ? used == material : used.shader != null && used.shader.name == PostShaderName) return feature;
+            }
+            return null;
+        }
+
+        static ScriptableObject EnsureFeature(ScriptableObject data, Type featureType, Material material)
+        {
+            var feature = FindFeature(data, featureType, material);
+            if (feature == null)
+            {
+                var so = new SerializedObject(data);
+                var list = so.FindProperty("m_RendererFeatures");
+                var map = so.FindProperty("m_RendererFeatureMap");
+                if (list == null || !list.isArray) return null;
+
+                // The same steps the renderer's own Inspector takes for Add Renderer Feature.
+                feature = ScriptableObject.CreateInstance(featureType);
+                feature.name = FeatureName;
+                Undo.RegisterCreatedObjectUndo(feature, "Add VFX Impact Post");
+                if (EditorUtility.IsPersistent(data)) AssetDatabase.AddObjectToAsset(feature, data);
+                AssetDatabase.TryGetGUIDAndLocalFileIdentifier(feature, out string _, out long localId);
+                list.arraySize++;
+                list.GetArrayElementAtIndex(list.arraySize - 1).objectReferenceValue = feature;
+                if (map != null && map.isArray)
+                {
+                    map.arraySize++;
+                    map.GetArrayElementAtIndex(map.arraySize - 1).longValue = localId;
+                }
+                so.ApplyModifiedProperties();
+            }
+
+            var settings = new SerializedObject(feature);
+            var pass = settings.FindProperty("passMaterial");
+            if (pass != null) pass.objectReferenceValue = material;
+            SetInt(settings, "injectionPoint", 600); // After Rendering Post Processing
+            SetInt(settings, "passIndex", 0);
+            var fetch = settings.FindProperty("fetchColorBuffer");
+            if (fetch != null)
+            {
+                fetch.boolValue = true;
+                SetInt(settings, "requirements", 0);
+            }
+            else SetInt(settings, "requirements", 4); // older pipeline versions: "Color" is what fetches the screen
+            SetBool(settings, "bindDepthStencilAttachment", false);
+            SetBool(settings, "m_Active", false); // off at rest; ImpactPost switches it on while an effect asks
+            settings.ApplyModifiedProperties();
+            EditorUtility.SetDirty(feature);
+            EditorUtility.SetDirty(data);
+
+            // The renderer rebuilds its list of features when its data says it changed.
+            var setDirty = data.GetType().GetMethod("SetDirty", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            if (setDirty != null) setDirty.Invoke(data, null);
+            return feature;
+        }
+
+        static Material EnsurePostMaterial(Shader shader)
+        {
+            var path = KitFolder() + "/ImpactPost.mat";
+            var material = AssetDatabase.LoadAssetAtPath<Material>(path);
+            if (material == null)
+            {
+                material = new Material(shader) { name = "ImpactPost" };
+                AssetDatabase.CreateAsset(material, path);
+            }
+            else if (material.shader != shader)
+            {
+                material.shader = shader;
+                EditorUtility.SetDirty(material);
+            }
+            return material;
+        }
+
+        /// <summary>The folder the impact post shader is in, for the assets this script makes.</summary>
+        static string KitFolder()
+        {
+            var shader = Shader.Find(PostShaderName);
+            var path = shader != null ? AssetDatabase.GetAssetPath(shader) : null;
+            if (string.IsNullOrEmpty(path) || !path.StartsWith("Assets/", StringComparison.Ordinal)) return "Assets";
+            var folder = Path.GetDirectoryName(path);
+            return string.IsNullOrEmpty(folder) ? "Assets" : folder.Replace('\\', '/');
+        }
+
+        static string OtherPipelineNote() =>
+            "On the Built-in or High Definition pipeline the C# kit (timeline, geometry, textures, bursts, lights) still works; the shaders and the screen pass have to be rewritten for that pipeline.";
+
+        // ─── bloom ───────────────────────────────────────────────────────────────
+
+        static bool Editable(UnityEngine.Object asset)
+        {
+            var path = AssetDatabase.GetAssetPath(asset);
+            return string.IsNullOrEmpty(path) || path.StartsWith("Assets/", StringComparison.Ordinal);
+        }
+
+        static ScriptableObject ProfileComponent(ScriptableObject profile, Type type)
+        {
+            var list = new SerializedObject(profile).FindProperty("components");
+            if (list == null || !list.isArray) return null;
+            for (var i = 0; i < list.arraySize; i++)
+            {
+                var component = list.GetArrayElementAtIndex(i).objectReferenceValue as ScriptableObject;
+                if (component != null && component.GetType() == type) return component;
+            }
+            return null;
+        }
+
+        static float ReadParameter(SerializedObject component, string name, out bool overridden)
+        {
+            overridden = false;
+            var parameter = component.FindProperty(name);
+            if (parameter == null) return 0f;
+            var state = parameter.FindPropertyRelative("m_OverrideState");
+            var value = parameter.FindPropertyRelative("m_Value");
+            overridden = state != null && state.boolValue;
+            return value != null ? value.floatValue : 0f;
+        }
+
+        static void WriteParameter(SerializedObject component, string name, float number)
+        {
+            var parameter = component.FindProperty(name);
+            if (parameter == null) return;
+            var state = parameter.FindPropertyRelative("m_OverrideState");
+            var value = parameter.FindPropertyRelative("m_Value");
+            if (state != null) state.boolValue = true;
+            if (value != null) value.floatValue = number;
+        }
+
+        static string EnableCameraPostProcessing()
+        {
+            var camera = Camera.main;
+            if (camera == null) return "No camera is tagged MainCamera: switch Post Processing on for the game camera by hand.";
+            var data = camera.GetComponent("UniversalAdditionalCameraData");
+            if (data == null) return $"Switch Post Processing on for the camera \"{camera.name}\" in its Inspector.";
+            var so = new SerializedObject(data);
+            var flag = so.FindProperty("m_RenderPostProcessing");
+            if (flag == null) return "";
+            if (flag.boolValue) return $"Post-processing was already on for \"{camera.name}\".";
+            flag.boolValue = true;
+            so.ApplyModifiedProperties();
+            Touch(data);
+            return $"Switched post-processing on for the camera \"{camera.name}\".";
+        }
+
+        static string BloomLine(ref int problems)
+        {
+            var volumeType = FindType("UnityEngine.Rendering.Volume", typeof(MonoBehaviour), true);
+            var bloomType = FindType("UnityEngine.Rendering.Universal.Bloom", typeof(ScriptableObject), true);
+            if (volumeType == null || bloomType == null) return "bloom: not available in this pipeline";
+            foreach (var volume in InScene(volumeType))
+            {
+                var shared = new SerializedObject(volume).FindProperty("sharedProfile");
+                var profile = shared != null ? shared.objectReferenceValue as ScriptableObject : null;
+                var bloom = profile != null ? ProfileComponent(profile, bloomType) : null;
+                if (bloom == null) continue;
+                var so = new SerializedObject(bloom);
+                var threshold = ReadParameter(so, "threshold", out var thresholdOn);
+                var intensity = ReadParameter(so, "intensity", out var intensityOn);
+                var scatter = ReadParameter(so, "scatter", out var scatterOn);
+                if (!thresholdOn) threshold = 0.9f;
+                if (!intensityOn) intensity = 0f;
+                if (!scatterOn) scatter = 0.7f;
+                var selective = threshold >= BloomThresholdFloor;
+                if (!selective) problems++;
+                return $"bloom: threshold {threshold:0.##}, intensity {intensity:0.##}, scatter {scatter:0.##} on \"{volume.name}\"" +
+                       (selective ? "" : $" (threshold under {BloomThresholdFloor}: lit surfaces bloom too; run Set Up Selective Bloom)");
+            }
+            problems++;
+            return "bloom: no Volume with a Bloom override in the scene (run Set Up Selective Bloom)";
+        }
+
+        // ─── shaders ─────────────────────────────────────────────────────────────
+
+        static Shader FindShader(string shaderName, List<string> problems)
+        {
+            var shader = Shader.Find(shaderName);
+            if (shader == null) problems.Add($"{shaderName} is not in the project");
+            else if (ShaderUtil.ShaderHasError(shader)) problems.Add($"{shaderName} has compile errors ({Messages(shader)})");
+            return shader;
+        }
+
+        /// <summary>Compiles the shader's first pass now instead of when it is first drawn, so its errors can be read.</summary>
+        static void CompileNow(Shader shader)
+        {
+            var material = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+            try
+            {
+                ShaderUtil.CompilePass(material, 0, true);
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"{Tag} Could not compile \"{shader.name}\" ahead of time: {e.Message}");
+            }
+            UnityEngine.Object.DestroyImmediate(material);
+        }
+
+        static string Messages(Shader shader)
+        {
+            var text = new StringBuilder();
+            var count = 0;
+            foreach (var message in ShaderUtil.GetShaderMessages(shader))
+            {
+                if (message.severity != UnityEditor.Rendering.ShaderCompilerMessageSeverity.Error) continue;
+                if (count++ >= 3) break;
+                if (text.Length > 0) text.Append(" | ");
+                text.Append(message.message).Append(" (line ").Append(message.line).Append(')');
+            }
+            return count == 0 ? "see the Console" : text.ToString();
+        }
+
+        // ─── small things ────────────────────────────────────────────────────────
+
+        static Type FindType(string name, Type baseType, bool fullName)
+        {
+            foreach (var type in TypeCache.GetTypesDerivedFrom(baseType))
+                if (!type.IsAbstract && (fullName ? type.FullName : type.Name) == name) return type;
+            return null;
+        }
+
+        static string OnOff(SerializedProperty flag) => flag == null ? "unknown" : flag.boolValue ? "on" : "off";
+
+        static void SetInt(SerializedObject target, string name, int value)
+        {
+            var property = target.FindProperty(name);
+            if (property != null) property.intValue = value;
+        }
+
+        static void SetBool(SerializedObject target, string name, bool value)
+        {
+            var property = target.FindProperty(name);
+            if (property != null) property.boolValue = value;
+        }
+    }
+}

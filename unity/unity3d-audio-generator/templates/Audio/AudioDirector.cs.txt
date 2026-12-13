@@ -1,0 +1,793 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Audio;
+using UnityEngine.SceneManagement;
+
+namespace Game.Audio
+{
+    /// <summary>The volume groups. Every sound belongs to one; Master scales them all.</summary>
+    public enum AudioBus { Master, Music, Sfx, Ui, Ambience, Voice }
+
+    /// <summary>One game event's sound: its variants and the rules for playing it.</summary>
+    [Serializable]
+    public class AudioCue
+    {
+        [Tooltip("The name the game plays it by: jump, hit, pickup, ui-confirm.")]
+        public string id;
+
+        [Tooltip("Variants. One is picked each time, never the same twice in a row.")]
+        public AudioClip[] clips = new AudioClip[0];
+
+        public AudioBus bus = AudioBus.Sfx;
+        [Range(0f, 1f)] public float volume = 1f;
+
+        [Tooltip("Random pitch change each play, as a fraction: 0.06 is ±6%.")]
+        [Range(0f, 0.5f)] public float pitchVariance = 0.06f;
+
+        [Tooltip("How many of this cue may sound at once. One more replaces the oldest.")]
+        [Range(1, 16)] public int maxVoices = 4;
+
+        [Tooltip("Seconds before the cue may start again. Stops a sound triggered every frame from stacking.")]
+        public float cooldown = 0.03f;
+
+        [Tooltip("0 is the most important and is never replaced by a higher number; 256 the least.")]
+        [Range(0, 256)] public int priority = 128;
+
+        [Tooltip("0 plays the same everywhere (UI, music, the player's own sounds); 1 comes from a place in the world.")]
+        [Range(0f, 1f)] public float spatialBlend;
+
+        public bool loop;
+
+        [Tooltip("How far music and ambience drop while this plays: 0 not at all, 0.6 a big impact or a voice line.")]
+        [Range(0f, 1f)] public float duckMusic;
+
+        [NonSerialized] public float lastPlayedAt = -999f;
+        [NonSerialized] public int lastVariant = -1;
+    }
+
+    /// <summary>A piece of music for a state of the game: menu, explore, combat, boss.</summary>
+    [Serializable]
+    public class MusicState
+    {
+        public string id;
+        public AudioClip loop;
+
+        [Tooltip("Optional lead-in, played once; the loop starts on the sample it ends.")]
+        public AudioClip intro;
+
+        [Range(0f, 1f)] public float volume = 1f;
+
+        [Tooltip("Tempo of the loop, for starting stingers on the beat. 0 = unknown.")]
+        public float bpm;
+    }
+
+    /// <summary>
+    /// The game's one way to make sound: Play("jump") instead of AudioSources scattered through the scene. It owns a
+    /// pool of sources, the volume groups (saved between sessions), per-cue limits, ducking, music states with
+    /// crossfades and sample-accurate loop starts, and pausing. Put one in the first scene; it survives scene loads.
+    /// </summary>
+    [DefaultExecutionOrder(-100)]
+    public class AudioDirector : MonoBehaviour
+    {
+        public static AudioDirector Instance { get; private set; }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics()
+        {
+            // Play mode can start without a domain reload: statics keep their values unless they are reset here.
+            Instance = null;
+        }
+
+        [Header("Sounds")]
+        public List<AudioCue> cues = new List<AudioCue>();
+
+        [Header("Music")]
+        public List<MusicState> music = new List<MusicState>();
+
+        [Tooltip("The music state to start with. Empty: silence until SetMusic is called.")]
+        public string startMusic = "";
+
+        [Tooltip("Keep the music playing while the game is paused.")]
+        public bool musicPlaysWhilePaused = true;
+
+        [Header("Voices")]
+        [Tooltip("How many sounds can play at once, music apart.")]
+        [Range(4, 64)] public int voices = 24;
+        public float minDistance = 2f;
+        public float maxDistance = 40f;
+
+        [Header("Mixer groups (optional)")]
+        [Tooltip("When the project has an AudioMixer, sounds are routed to these groups so its effects apply. Volumes are still set here.")]
+        public AudioMixerGroup musicGroup;
+        public AudioMixerGroup sfxGroup;
+        public AudioMixerGroup uiGroup;
+        public AudioMixerGroup ambienceGroup;
+        public AudioMixerGroup voiceGroup;
+
+        [Header("Behaviour")]
+        public bool keepAcrossScenes = true;
+
+        [Tooltip("Stop effects and looping ambience when a scene loads, so a restart never stacks them.")]
+        public bool stopSoundsOnSceneLoad = true;
+
+        [Tooltip("Effects slow down with Time.timeScale during hit-stop and slow motion.")]
+        public bool followTimeScale = true;
+
+        public bool saveVolumes = true;
+        public string prefsPrefix = "audio.";
+
+        [Tooltip("Seeds the variant and pitch choices, so a run sounds the same twice.")]
+        public int seed = 1;
+
+        class Voice
+        {
+            public AudioSource source;
+            public AudioCue cue;
+            public AudioBus bus;
+            public float baseVolume;
+            public float basePitch;
+            public float startedAt;
+            public bool inUse;
+            public bool paused;
+            public bool ducks;
+        }
+
+        class MusicSlot
+        {
+            public AudioSource intro;
+            public AudioSource loop;
+            public MusicState state;
+            public float gain;
+            public float target;
+            public float speed;
+            public double loopStartDsp;
+            public double pausedAtDsp;
+            public double introLeft;
+            public bool paused;
+        }
+
+        readonly List<Voice> pool = new List<Voice>();
+        readonly MusicSlot[] slots = new MusicSlot[2];
+        readonly Dictionary<string, AudioCue> byId = new Dictionary<string, AudioCue>();
+        readonly HashSet<string> missing = new HashSet<string>();
+        readonly List<UnityEngine.Object> adopted = new List<UnityEngine.Object>();
+        int indexed = -1;
+        readonly float[] volumes = { 1f, 1f, 1f, 1f, 1f, 1f };
+        int currentSlot;
+        bool muted;
+        bool paused;
+        uint random;
+        float duckGain = 1f;
+        float duckDepth;
+        float duckHoldUntil;
+        float duckAttack = 0.03f;
+        float duckRelease = 0.4f;
+
+        // ─── life ────────────────────────────────────────────────────────────────
+
+        void Awake()
+        {
+            if (Instance != null && Instance != this)
+            {
+                // The scene was loaded again while the first director lives on: that one keeps the job.
+                Destroy(this);
+                return;
+            }
+            Instance = this;
+            if (keepAcrossScenes && transform.parent == null) DontDestroyOnLoad(gameObject);
+            random = (uint)seed * 2654435761u + 1u;
+
+            var holder = new GameObject("Voices").transform;
+            holder.SetParent(transform, false);
+            for (var i = 0; i < voices; i++) pool.Add(new Voice { source = NewSource(holder, $"Voice {i + 1}") });
+            for (var i = 0; i < slots.Length; i++)
+                slots[i] = new MusicSlot { intro = NewSource(holder, $"Music {i + 1} intro"), loop = NewSource(holder, $"Music {i + 1} loop") };
+
+            foreach (var cue in cues)
+            {
+                cue.lastPlayedAt = -999f;
+                cue.lastVariant = -1;
+            }
+            RebuildIndex();
+
+            if (saveVolumes)
+            {
+                for (var bus = 0; bus < volumes.Length; bus++)
+                    volumes[bus] = Mathf.Clamp01(PlayerPrefs.GetFloat(prefsPrefix + (AudioBus)bus, 1f));
+                muted = PlayerPrefs.GetInt(prefsPrefix + "muted", 0) == 1;
+            }
+            SceneManager.sceneLoaded += OnSceneLoaded;
+        }
+
+        void Start()
+        {
+            if (Instance != this) return;
+            var listeners = ListenerCount();
+            if (listeners != 1)
+                Debug.LogWarning($"AudioDirector: {listeners} enabled AudioListeners in the scene; there should be exactly one (on the camera or the player).");
+            if (!string.IsNullOrEmpty(startMusic)) SetMusic(startMusic, 0.5f);
+        }
+
+        void OnDestroy()
+        {
+            if (Instance != this) return;
+            SceneManager.sceneLoaded -= OnSceneLoaded;
+            if (saveVolumes) PlayerPrefs.Save();
+            foreach (var made in adopted)
+                if (made != null)
+                    Destroy(made);
+            adopted.Clear();
+            Instance = null;
+        }
+
+        /// <summary>
+        /// Hands the director a clip that was made in memory. Such a clip is not an asset and nothing else frees it:
+        /// the director destroys it when it is destroyed itself.
+        /// </summary>
+        public void Adopt(UnityEngine.Object made)
+        {
+            if (made != null) adopted.Add(made);
+        }
+
+        void OnApplicationPause(bool pause)
+        {
+            if (pause && saveVolumes && Instance == this) PlayerPrefs.Save();
+        }
+
+        void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+        {
+            if (!stopSoundsOnSceneLoad || mode != LoadSceneMode.Single) return;
+            SetPaused(false); // a restart from the pause menu must not leave the new scene holding its breath
+            StopBus(AudioBus.Sfx);
+            StopBus(AudioBus.Ambience);
+            StopBus(AudioBus.Voice);
+        }
+
+        static AudioSource NewSource(Transform parent, string name)
+        {
+            var go = new GameObject(name);
+            go.transform.SetParent(parent, false);
+            var source = go.AddComponent<AudioSource>();
+            source.playOnAwake = false;
+            source.rolloffMode = AudioRolloffMode.Linear;
+            return source;
+        }
+
+        /// <summary>Enabled AudioListeners in the loaded scenes. Unity wants exactly one.</summary>
+        public static int ListenerCount()
+        {
+            var count = 0;
+            foreach (var listener in Resources.FindObjectsOfTypeAll<AudioListener>())
+                if (listener != null && listener.enabled && listener.gameObject.scene.IsValid() && listener.gameObject.activeInHierarchy)
+                    count++;
+            return count;
+        }
+
+        float Next01()
+        {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            return (random >> 8) * (1f / 16777216f);
+        }
+
+        // ─── cues ────────────────────────────────────────────────────────────────
+
+        void RebuildIndex()
+        {
+            indexed = cues.Count;
+            byId.Clear();
+            foreach (var cue in cues)
+                if (cue != null && !string.IsNullOrEmpty(cue.id))
+                    byId[cue.id] = cue;
+        }
+
+        public AudioCue Find(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return null;
+            if (indexed != cues.Count) RebuildIndex();
+            return byId.TryGetValue(id, out var cue) ? cue : null;
+        }
+
+        /// <summary>Adds a cue from code, or replaces the clips of the one with that id.</summary>
+        public AudioCue Register(string id, AudioBus bus, params AudioClip[] clips)
+        {
+            var cue = Find(id);
+            if (cue == null)
+            {
+                cue = new AudioCue { id = id, bus = bus };
+                if (bus == AudioBus.Ui) cue.pitchVariance = 0.02f;
+                cues.Add(cue);
+            }
+            cue.clips = clips ?? new AudioClip[0];
+            cue.bus = bus;
+            RebuildIndex();
+            return cue;
+        }
+
+        public MusicState RegisterMusic(string id, AudioClip loop, float bpm = 0f, AudioClip intro = null)
+        {
+            var state = music.Find(m => m.id == id);
+            if (state == null)
+            {
+                state = new MusicState { id = id };
+                music.Add(state);
+            }
+            state.loop = loop;
+            state.intro = intro;
+            state.bpm = bpm;
+            return state;
+        }
+
+        /// <summary>
+        /// Plays a cue by id. Returns the source it plays on, or null when it did not start: unknown id, still cooling
+        /// down, or no voice free for its priority. A looping cue that is already playing is returned as it is.
+        /// </summary>
+        public AudioSource Play(string id, Vector3? position = null, float volumeScale = 1f)
+        {
+            var cue = Find(id);
+            if (cue == null)
+            {
+                if (missing.Add(id ?? "")) Debug.LogWarning($"AudioDirector: no cue called \"{id}\".");
+                return null;
+            }
+            return Play(cue, position, volumeScale);
+        }
+
+        public AudioSource Play(AudioCue cue, Vector3? position = null, float volumeScale = 1f)
+        {
+            if (cue == null || cue.clips == null || cue.clips.Length == 0) return null;
+            var now = Time.unscaledTime;
+
+            var count = 0;
+            Voice oldest = null;
+            foreach (var voice in pool)
+            {
+                if (voice.cue != cue || !Active(voice)) continue;
+                if (cue.loop) return voice.source;
+                count++;
+                if (oldest == null || voice.startedAt < oldest.startedAt) oldest = voice;
+            }
+            if (now - cue.lastPlayedAt < cue.cooldown) return null;
+
+            var chosen = count >= Mathf.Max(1, cue.maxVoices) ? oldest : FreeVoice(cue.priority);
+            if (chosen == null) return null;
+
+            var index = 0;
+            if (cue.clips.Length > 1)
+            {
+                index = Mathf.Min(cue.clips.Length - 1, (int)(Next01() * cue.clips.Length));
+                if (index == cue.lastVariant) index = (index + 1) % cue.clips.Length;
+            }
+            var clip = cue.clips[index];
+            if (clip == null) return null;
+            cue.lastVariant = index;
+            cue.lastPlayedAt = now;
+
+            var pitch = 1f + (Next01() * 2f - 1f) * cue.pitchVariance;
+            Begin(chosen, clip, cue.bus, cue.volume * volumeScale, pitch, cue.loop, cue.spatialBlend, cue.priority, position);
+            chosen.cue = cue;
+            chosen.source.Play();
+            if (cue.duckMusic > 0f) Duck(cue.duckMusic, 0.03f, Mathf.Min(1.5f, clip.length * 0.6f), 0.4f);
+            return chosen.source;
+        }
+
+        /// <summary>Plays a clip that has no cue. Prefer cues: they carry the limits that keep a mix clean.</summary>
+        public AudioSource PlayClip(AudioClip clip, AudioBus bus = AudioBus.Sfx, float volume = 1f, float pitchVariance = 0.06f, Vector3? position = null)
+        {
+            if (clip == null) return null;
+            var voice = FreeVoice(128);
+            if (voice == null) return null;
+            Begin(voice, clip, bus, volume, 1f + (Next01() * 2f - 1f) * pitchVariance, false, position.HasValue ? 1f : 0f, 128, position);
+            voice.source.Play();
+            return voice.source;
+        }
+
+        void Begin(Voice voice, AudioClip clip, AudioBus bus, float volume, float pitch, bool loop, float spatialBlend, int priority, Vector3? position)
+        {
+            var source = voice.source;
+            source.Stop();
+            voice.cue = null;
+            voice.bus = bus;
+            voice.baseVolume = volume;
+            voice.basePitch = pitch;
+            voice.startedAt = Time.unscaledTime;
+            voice.inUse = true;
+            voice.paused = false;
+            voice.ducks = bus == AudioBus.Music || bus == AudioBus.Ambience;
+            source.clip = clip;
+            source.loop = loop;
+            source.pitch = pitch;
+            source.priority = Mathf.Clamp(priority, 0, 256);
+            source.spatialBlend = position.HasValue ? spatialBlend : 0f;
+            source.minDistance = minDistance;
+            source.maxDistance = maxDistance;
+            source.outputAudioMixerGroup = GroupFor(bus);
+            source.ignoreListenerPause = bus == AudioBus.Ui;
+            source.transform.position = position ?? transform.position;
+            source.volume = VolumeOf(voice);
+        }
+
+        AudioMixerGroup GroupFor(AudioBus bus)
+        {
+            switch (bus)
+            {
+                case AudioBus.Music: return musicGroup;
+                case AudioBus.Ui: return uiGroup;
+                case AudioBus.Ambience: return ambienceGroup;
+                case AudioBus.Voice: return voiceGroup;
+                default: return sfxGroup;
+            }
+        }
+
+        static bool Active(Voice voice) => voice.inUse && (voice.paused || voice.source.isPlaying);
+
+        /// <summary>A silent voice, or the least important playing one that the new sound may replace.</summary>
+        Voice FreeVoice(int priority)
+        {
+            Voice steal = null;
+            foreach (var voice in pool)
+            {
+                if (!Active(voice)) return voice;
+                if (voice.source.loop || voice.source.priority < priority) continue;
+                if (steal == null || voice.source.priority > steal.source.priority ||
+                    (voice.source.priority == steal.source.priority && voice.startedAt < steal.startedAt))
+                    steal = voice;
+            }
+            return steal;
+        }
+
+        float VolumeOf(Voice voice)
+        {
+            if (muted) return 0f;
+            var volume = voice.baseVolume * volumes[(int)voice.bus] * volumes[(int)AudioBus.Master];
+            return voice.ducks ? volume * duckGain : volume;
+        }
+
+        // ─── stopping, pausing ───────────────────────────────────────────────────
+
+        public void Stop(string id)
+        {
+            var cue = Find(id);
+            if (cue == null) return;
+            foreach (var voice in pool)
+                if (voice.cue == cue)
+                    End(voice);
+        }
+
+        public void StopBus(AudioBus bus)
+        {
+            if (bus == AudioBus.Music) StopMusic(0f);
+            foreach (var voice in pool)
+                if (voice.inUse && (voice.bus == bus || bus == AudioBus.Master))
+                    End(voice);
+        }
+
+        public void StopAll(bool musicToo = true)
+        {
+            foreach (var voice in pool) End(voice);
+            if (musicToo) StopMusic(0f);
+        }
+
+        static void End(Voice voice)
+        {
+            voice.source.Stop();
+            voice.inUse = false;
+            voice.paused = false;
+            voice.cue = null;
+        }
+
+        public bool Paused => paused;
+
+        /// <summary>Call from the game's pause state. UI sounds keep playing; everything else holds its place.</summary>
+        public void SetPaused(bool value)
+        {
+            if (paused == value) return;
+            paused = value;
+            foreach (var voice in pool)
+            {
+                if (!voice.inUse || voice.bus == AudioBus.Ui || (voice.bus == AudioBus.Music && musicPlaysWhilePaused)) continue;
+                if (value && voice.source.isPlaying)
+                {
+                    voice.source.Pause();
+                    voice.paused = true;
+                }
+                else if (!value && voice.paused)
+                {
+                    voice.source.UnPause();
+                    voice.paused = false;
+                }
+            }
+            if (musicPlaysWhilePaused) return;
+            var now = AudioSettings.dspTime;
+            foreach (var slot in slots)
+            {
+                if (value && slot.state != null && !slot.paused && (slot.loop.isPlaying || slot.intro.isPlaying))
+                {
+                    slot.paused = true;
+                    slot.pausedAtDsp = now;
+                    var intro = slot.intro.clip;
+                    // Still in the lead-in (or waiting for its scheduled start): the loop is only booked on the audio
+                    // clock, and a booking cannot be paused. Drop it and book it again on resume.
+                    slot.introLeft = intro != null && now < slot.loopStartDsp
+                        ? Math.Min(slot.loopStartDsp - now, (double)intro.samples / intro.frequency)
+                        : 0;
+                    if (slot.introLeft > 0)
+                    {
+                        slot.intro.Pause();
+                        slot.loop.Stop();
+                    }
+                    else
+                    {
+                        slot.loop.Pause();
+                    }
+                }
+                else if (!value && slot.paused)
+                {
+                    slot.paused = false;
+                    if (slot.introLeft > 0)
+                    {
+                        slot.intro.UnPause();
+                        slot.loopStartDsp = now + slot.introLeft;
+                        slot.loop.PlayScheduled(slot.loopStartDsp);
+                    }
+                    else
+                    {
+                        slot.loop.UnPause();
+                        slot.loopStartDsp += now - slot.pausedAtDsp; // beats are counted from here
+                    }
+                }
+            }
+        }
+
+        // ─── volumes ─────────────────────────────────────────────────────────────
+
+        public float GetVolume(AudioBus bus) => volumes[(int)bus];
+
+        /// <summary>0 to 1. A settings slider calls this; it reaches every sound on the bus at once.</summary>
+        public void SetVolume(AudioBus bus, float value)
+        {
+            volumes[(int)bus] = Mathf.Clamp01(value);
+            if (saveVolumes) PlayerPrefs.SetFloat(prefsPrefix + bus, volumes[(int)bus]);
+        }
+
+        public bool Muted
+        {
+            get => muted;
+            set
+            {
+                muted = value;
+                if (saveVolumes) PlayerPrefs.SetInt(prefsPrefix + "muted", value ? 1 : 0);
+            }
+        }
+
+        /// <summary>
+        /// Pushes music and ambience down by <paramref name="depth"/> (0–1) for <paramref name="hold"/> seconds, then
+        /// lets them back up: under a voice line, on a big impact, during hit-stop.
+        /// </summary>
+        public void Duck(float depth, float attack = 0.03f, float hold = 0.25f, float release = 0.4f)
+        {
+            duckDepth = Mathf.Max(Time.unscaledTime < duckHoldUntil ? duckDepth : 0f, Mathf.Clamp01(depth));
+            duckAttack = Mathf.Max(0.005f, attack);
+            duckRelease = Mathf.Max(0.01f, release);
+            duckHoldUntil = Mathf.Max(duckHoldUntil, Time.unscaledTime + hold);
+        }
+
+        public float DuckGain => duckGain;
+
+        // ─── music ───────────────────────────────────────────────────────────────
+
+        public string Music => slots[currentSlot] != null && slots[currentSlot].state != null ? slots[currentSlot].state.id : "";
+
+        /// <summary>
+        /// Crossfades to a music state. Asking for the state that is already playing does nothing, so calling this
+        /// from every state change never restarts or stacks a track. An unknown or empty id fades the music out.
+        /// With <paramref name="inStep"/> the new loop starts at the place in the bar the old one has reached —
+        /// for two versions of one piece (calm and intense) that have the same length, so the beat never slips.
+        /// </summary>
+        public void SetMusic(string id, float fadeSeconds = 1f, bool inStep = false)
+        {
+            var state = string.IsNullOrEmpty(id) ? null : music.Find(m => m.id == id);
+            if (state == null || state.loop == null)
+            {
+                if (!string.IsNullOrEmpty(id) && missing.Add("music:" + id)) Debug.LogWarning($"AudioDirector: no music state called \"{id}\".");
+                StopMusic(fadeSeconds);
+                return;
+            }
+            if (slots[currentSlot].state == state && slots[currentSlot].target > 0f) return;
+
+            var speed = 1f / Mathf.Max(0.01f, fadeSeconds);
+            var previous = slots[currentSlot];
+            previous.target = 0f;
+            previous.speed = speed;
+
+            currentSlot ^= 1;
+            var next = slots[currentSlot];
+            next.intro.Stop();
+            next.loop.Stop();
+            next.state = state;
+            next.paused = false;
+            next.gain = fadeSeconds <= 0f ? 1f : 0f;
+            next.target = 1f;
+            next.speed = speed;
+
+            // Scheduled on the audio clock, not started "now": that is what puts the loop on the exact sample the
+            // intro ends, and what stingers count beats from.
+            var start = AudioSettings.dspTime + 0.05;
+            Prepare(next.loop, state.loop, true);
+            var old = previous.state != null ? previous.state.loop : null;
+            if (inStep && old != null && !previous.paused && previous.loop.isPlaying && start > previous.loopStartDsp &&
+                old.samples == state.loop.samples && old.frequency == state.loop.frequency)
+            {
+                // Where the old loop will be when the new one starts, counted on the audio clock so it is exact.
+                var into = (long)Math.Round((start - previous.loopStartDsp) * old.frequency) % old.samples;
+                next.loop.timeSamples = (int)into;
+                next.loop.PlayScheduled(start);
+                next.loopStartDsp = start - (double)into / old.frequency;
+                ApplyMusicVolume(next);
+                return;
+            }
+            next.loop.timeSamples = 0;
+            if (state.intro != null)
+            {
+                Prepare(next.intro, state.intro, false);
+                next.intro.PlayScheduled(start);
+                start += (double)state.intro.samples / state.intro.frequency;
+            }
+            next.loop.PlayScheduled(start);
+            next.loopStartDsp = start;
+            ApplyMusicVolume(next);
+        }
+
+        void Prepare(AudioSource source, AudioClip clip, bool loop)
+        {
+            source.clip = clip;
+            source.loop = loop;
+            source.pitch = 1f;
+            source.spatialBlend = 0f;
+            source.priority = 0;
+            source.outputAudioMixerGroup = musicGroup;
+            source.ignoreListenerPause = musicPlaysWhilePaused;
+        }
+
+        public void StopMusic(float fadeSeconds = 0.5f)
+        {
+            foreach (var slot in slots)
+            {
+                slot.target = 0f;
+                slot.speed = 1f / Mathf.Max(0.01f, fadeSeconds);
+                if (fadeSeconds > 0f) continue;
+                slot.gain = 0f;
+                slot.intro.Stop();
+                slot.loop.Stop();
+                slot.state = null;
+                slot.paused = false;
+            }
+        }
+
+        /// <summary>A stinger registered as a cue (the bank and the baker register them on the Music bus).</summary>
+        public AudioSource PlayStinger(string id, int quantizeBeats = 1, float duck = 0.5f)
+        {
+            var cue = Find(id);
+            if (cue == null || cue.clips == null || cue.clips.Length == 0 || cue.clips[0] == null)
+            {
+                if (missing.Add("stinger:" + id)) Debug.LogWarning($"AudioDirector: no stinger called \"{id}\".");
+                return null;
+            }
+            return PlayStinger(cue.clips[0], quantizeBeats, duck, cue.volume);
+        }
+
+        /// <summary>
+        /// A short musical phrase over the music, started on the next beat when the playing state has a tempo
+        /// (every <paramref name="quantizeBeats"/> beats; 0 starts it at once). The music ducks under it.
+        /// </summary>
+        public AudioSource PlayStinger(AudioClip clip, int quantizeBeats = 1, float duck = 0.5f, float volume = 1f)
+        {
+            if (clip == null) return null;
+            var voice = FreeVoice(0);
+            if (voice == null) return null;
+            Begin(voice, clip, AudioBus.Music, volume, 1f, false, 0f, 0, null);
+            voice.ducks = false;
+            voice.source.volume = VolumeOf(voice);
+
+            var when = AudioSettings.dspTime + 0.03;
+            var slot = slots[currentSlot];
+            if (quantizeBeats > 0 && slot.state != null && slot.state.bpm > 0f && slot.target > 0f)
+            {
+                var beat = 60.0 / slot.state.bpm * quantizeBeats;
+                var since = when - slot.loopStartDsp;
+                if (since > 0) when = slot.loopStartDsp + Math.Ceiling(since / beat) * beat;
+            }
+            voice.source.PlayScheduled(when);
+            if (duck > 0f) Duck(duck, 0.05f, clip.length * 0.8f, 0.6f);
+            return voice.source;
+        }
+
+        void ApplyMusicVolume(MusicSlot slot)
+        {
+            var volume = muted || slot.state == null
+                ? 0f
+                : slot.state.volume * slot.gain * volumes[(int)AudioBus.Music] * volumes[(int)AudioBus.Master] * duckGain;
+            slot.intro.volume = volume;
+            slot.loop.volume = volume;
+        }
+
+        // ─── every frame ─────────────────────────────────────────────────────────
+
+        void Update()
+        {
+            if (Instance != this) return;
+            var dt = Time.unscaledDeltaTime;
+
+            var target = Time.unscaledTime < duckHoldUntil ? 1f - duckDepth : 1f;
+            duckGain = Mathf.MoveTowards(duckGain, target, dt / (target < duckGain ? duckAttack : duckRelease));
+
+            // Slow motion and hit-stop pull effects down in pitch with the game, within a range that still sounds
+            // like the effect. A full pause is SetPaused's job, not this.
+            var timePitch = followTimeScale && Time.timeScale > 0f ? Mathf.Clamp(Time.timeScale, 0.35f, 1.5f) : 1f;
+
+            foreach (var voice in pool)
+            {
+                if (!voice.inUse) continue;
+                if (!voice.paused && !voice.source.isPlaying)
+                {
+                    voice.inUse = false;
+                    voice.cue = null;
+                    continue;
+                }
+                voice.source.volume = VolumeOf(voice);
+                if (voice.bus == AudioBus.Sfx || voice.bus == AudioBus.Ambience) voice.source.pitch = voice.basePitch * timePitch;
+            }
+
+            foreach (var slot in slots)
+            {
+                slot.gain = Mathf.MoveTowards(slot.gain, slot.target, dt * slot.speed);
+                if (slot.target <= 0f && slot.gain <= 0f && slot.state != null)
+                {
+                    slot.intro.Stop();
+                    slot.loop.Stop();
+                    slot.state = null;
+                    slot.paused = false;
+                }
+                ApplyMusicVolume(slot);
+            }
+        }
+
+        // ─── for tests and debug views ───────────────────────────────────────────
+
+        /// <summary>Voices sounding (or paused mid-sound) for a cue; for every cue when id is null.</summary>
+        public int ActiveVoices(string id = null)
+        {
+            var cue = id == null ? null : Find(id);
+            if (id != null && cue == null) return 0;
+            var count = 0;
+            foreach (var voice in pool)
+                if (Active(voice) && (cue == null || voice.cue == cue))
+                    count++;
+            return count;
+        }
+
+        public int ActiveVoices(AudioBus bus)
+        {
+            var count = 0;
+            foreach (var voice in pool)
+                if (Active(voice) && voice.bus == bus)
+                    count++;
+            return count;
+        }
+
+        /// <summary>Music tracks sounding: 1 normally, 2 during a crossfade, never more.</summary>
+        public int MusicTracksPlaying
+        {
+            get
+            {
+                var count = 0;
+                foreach (var slot in slots)
+                    if (slot.state != null && (slot.paused || slot.loop.isPlaying || slot.intro.isPlaying))
+                        count++;
+                return count;
+            }
+        }
+    }
+}

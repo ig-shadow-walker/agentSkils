@@ -1,0 +1,806 @@
+// Uncomment to use TextMeshPro for every label (the same line is at the top of each UI script that has labels).
+// #define GAME_UI_TMP
+
+using System.Collections.Generic;
+using Game.Testing;
+using UnityEditor;
+using UnityEditor.Events;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.Events;
+using UnityEngine.EventSystems;
+using UnityEngine.UI;
+#if GAME_UI_TMP
+using Label = TMPro.TMP_Text;
+#else
+using Label = UnityEngine.UI.Text;
+#endif
+
+namespace Game.UI.Authoring
+{
+    /// <summary>
+    /// Builds the interface's skeleton in the open scene, wired and ready to restyle, so nobody assembles a hundred
+    /// objects by hand: Tools ▸ Game ▸ UI ▸ Build HUD and Menus, Add Touch Controls, Add Layout Test.
+    ///
+    /// What it makes is plain on purpose: flat panels, one thin edge, the theme's colours. The shapes, icons and
+    /// motifs that make it this game's interface are added afterwards, from the game's art direction. Everything is
+    /// laid out on a 1920 × 1080 reference that also fits an upright phone, inside a SafeAreaFitter.
+    /// </summary>
+    public static class GameUiBuilder
+    {
+        const string RootName = "Game UI";
+        const string ThemePath = "Assets/UI/UiTheme.asset";
+        const string TestName = "UI Layout Test";
+        const float Margin = 40f;
+
+        /// <summary>
+        /// The side of anything a thumb presses, in canvas units. With the scaler matching width and height equally,
+        /// 120 units is at least 44 points on a phone from 16:9 to 21:9, held either way. Buttons, toggles and
+        /// sliders all get at least this.
+        /// </summary>
+        const float Touch = 120f;
+        const float RowGap = 8f;
+
+        /// <summary>
+        /// Everything is laid out to fit 900 × 900 canvas units around the centre: on a 19.5:9 phone the canvas is
+        /// only about 980 units across its short side, whichever way it is held.
+        /// </summary>
+        const float HeadingHeight = 64f;
+        const float HeadingGap = 12f;
+
+        static UiTheme theme;
+
+        // ─── menu items ──────────────────────────────────────────────────────────
+
+        [MenuItem("Tools/Game/UI/Build HUD and Menus")]
+        public static void Build()
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                Debug.LogWarning("[GameUI] Exit Play mode before building the UI.");
+                return;
+            }
+            var existing = GameObject.Find(RootName);
+            if (existing != null && existing.GetComponent<ScreenFlow>() != null)
+            {
+                Selection.activeGameObject = existing;
+                Debug.LogWarning($"[GameUI] '{RootName}' is already in the scene. Delete it to build it again, or edit it in place.");
+                return;
+            }
+
+            theme = LoadOrCreateTheme();
+            var root = new GameObject(RootName, typeof(RectTransform));
+            root.layer = UiLayer;
+            Undo.RegisterCreatedObjectUndo(root, "Build Game UI");
+
+            var canvas = root.AddComponent<Canvas>();
+            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            var scaler = root.AddComponent<CanvasScaler>();
+            scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+            scaler.referenceResolution = new Vector2(1920f, 1080f);
+            scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.MatchWidthOrHeight;
+            scaler.matchWidthOrHeight = 0.5f;
+            root.AddComponent<GraphicRaycaster>();
+
+            // Full-bleed: outside the safe area on purpose.
+            var flash = Box("Damage Flash", root.transform, Clear(theme.danger));
+            Stretch(flash.rectTransform);
+
+            var safe = Stretch(Node("Safe Area", root.transform));
+            safe.gameObject.AddComponent<SafeAreaFitter>();
+
+            var hud = BuildHud(safe, flash, out var pause);
+            var flow = root.AddComponent<ScreenFlow>();
+            flow.hud = hud.GetComponent<CanvasGroup>();
+            UnityEventTools.AddPersistentListener(pause.onClick, new UnityAction(flow.PressPause));
+            var settings = root.AddComponent<SettingsPanel>();
+            BuildScreens(root.transform, flow, settings);
+            Preview(flow, flow.startScreen);
+            UnityEventTools.AddPersistentListener(settings.onReduceFlashing, new UnityAction<bool>(hud.SetReduceFlashing));
+
+            var events = EnsureEventSystem();
+            EditorSceneManager.MarkSceneDirty(root.scene);
+            Selection.activeGameObject = root;
+            Debug.Log($"[GameUI] Built '{RootName}': Canvas (Scale With Screen Size, 1920×1080, match 0.5), Safe Area, HUD (HudView: " +
+                      "Top Left = health, boost meter, cooldown ring, objective, timer; Top Right = score, combo, pause; Banner; Prompt), " +
+                      $"screens Title, Paused, Settings, Lost, Won (ScreenFlow + SettingsPanel on '{RootName}'). EventSystem: {events}. " +
+                      $"Theme: {AssetDatabase.GetAssetPath(theme)}. Text: {TextKind}. The scene shows the start screen " +
+                      $"({flow.startScreen}); Tools ▸ Game ▸ UI ▸ Preview shows another one before Play.");
+        }
+
+        [MenuItem("Tools/Game/UI/Add Touch Controls")]
+        public static void AddTouchControls()
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                Debug.LogWarning("[GameUI] Exit Play mode before adding touch controls.");
+                return;
+            }
+            var safe = FindInScene<SafeAreaFitter>();
+            if (safe == null)
+            {
+                Debug.LogWarning("[GameUI] No SafeAreaFitter in the scene. Run Tools ▸ Game ▸ UI ▸ Build HUD and Menus first, or add a stretched child with SafeAreaFitter to the Canvas.");
+                return;
+            }
+            if (FindInScene<TouchControls>() != null)
+            {
+                Debug.LogWarning("[GameUI] The scene already has TouchControls.");
+                return;
+            }
+            theme = LoadOrCreateTheme();
+            var knob = AssetDatabase.GetBuiltinExtraResource<Sprite>("UI/Skin/Knob.psd");
+
+            var rootRect = Stretch(Node("Touch Controls", safe.transform));
+            Undo.RegisterCreatedObjectUndo(rootRect.gameObject, "Add Touch Controls");
+            var controls = rootRect.gameObject.AddComponent<TouchControls>();
+            controls.group = rootRect.gameObject.AddComponent<CanvasGroup>();
+
+            // The whole lower-left quarter catches the thumb; the stick appears where it lands.
+            var zone = Place(Node("Move Stick", rootRect), new Vector2(0f, 0f), new Vector2(0f, 0f), new Vector2(24f, 24f), new Vector2(440f, 400f));
+            var catcher = zone.gameObject.AddComponent<Image>();
+            catcher.color = new Color(1f, 1f, 1f, 0f);
+            catcher.raycastTarget = true;
+            var stick = zone.gameObject.AddComponent<TouchStick>();
+            var ring = Box("Ring", zone, new Color(1f, 1f, 1f, 0.14f));
+            ring.sprite = knob;
+            Place(ring.rectTransform, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(-60f, -50f), new Vector2(230f, 230f));
+            var handle = Box("Handle", zone, new Color(1f, 1f, 1f, 0.55f));
+            handle.sprite = knob;
+            Place(handle.rectTransform, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(-60f, -50f), new Vector2(100f, 100f));
+            stick.ring = ring.rectTransform;
+            stick.handle = handle.rectTransform;
+            stick.radius = 90f;
+            controls.moveStick = stick;
+
+            // The most used action is the biggest and sits under the thumb; the others fan out around it.
+            var cluster = Place(Node("Action Buttons", rootRect), new Vector2(1f, 0f), new Vector2(1f, 0f), new Vector2(-32f, 32f), new Vector2(340f, 320f));
+            controls.buttons.Add(ActionButton(cluster, "Fire", new Vector2(0f, 0f), 168f, knob));
+            controls.buttons.Add(ActionButton(cluster, "Jump", new Vector2(-196f, 0f), 136f, knob));
+            controls.buttons.Add(ActionButton(cluster, "Dash", new Vector2(-16f, 196f), 120f, knob));
+
+            // On a phone held upright the prompt does not fit between the thumbs: the controls lift it clear.
+            var hud = FindInScene<HudView>();
+            if (hud != null && hud.promptGroup != null) controls.liftAbove.Add((RectTransform)hud.promptGroup.transform);
+
+            EditorSceneManager.MarkSceneDirty(rootRect.gameObject.scene);
+            Selection.activeGameObject = rootRect.gameObject;
+            Debug.Log("[GameUI] Added 'Touch Controls' under the safe area: a floating Move Stick (lower left) and Fire, Jump, Dash buttons (lower right). " +
+                      "They show on touch devices only (TouchControls.show). Read TouchControls.Move / Held(id) / ConsumePress(id) in the game's input script: nothing reads them yet.");
+        }
+
+        [MenuItem("Tools/Game/UI/Add Layout Test")]
+        public static void AddLayoutTest()
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                Debug.LogWarning("[GameUI] Exit Play mode before adding the layout test.");
+                return;
+            }
+            RemoveLayoutTest();
+            var go = new GameObject(TestName);
+            Undo.RegisterCreatedObjectUndo(go, "Add UI Layout Test");
+            var test = go.AddComponent<UiLayoutTest>();
+            test.hud = FindInScene<HudView>();
+            test.flow = FindInScene<ScreenFlow>();
+            test.touch = FindInScene<TouchControls>();
+            var canvas = test.hud != null ? test.hud.GetComponentInParent<Canvas>() : FindInScene<Canvas>();
+            test.canvas = canvas != null ? canvas.rootCanvas : null;
+
+            var zones = new List<RectTransform>();
+            var passing = new List<RectTransform>();
+            var bleed = new List<RectTransform>();
+            if (test.hud != null)
+            {
+                foreach (Transform child in test.hud.transform)
+                {
+                    if (child.name == "Banner" || child.name == "Prompt") passing.Add((RectTransform)child);
+                    else zones.Add((RectTransform)child);
+                }
+                if (test.hud.damageFlash != null) bleed.Add(test.hud.damageFlash.rectTransform);
+                Longest(test, test.hud.scoreLabel, "9999999");
+                Longest(test, test.hud.healthLabel, "9999 / 9999");
+                Longest(test, test.hud.timerLabel, "99:59");
+                Longest(test, test.hud.objectiveLabel, "Escort the last supply convoy through the northern pass (11/12)");
+                Longest(test, test.hud.bannerLabel, "Reinforcements are arriving from the east gate");
+                Longest(test, test.hud.promptLabel, "Hold the interact button to open the maintenance hatch");
+            }
+            if (test.touch != null)
+                foreach (Transform child in test.touch.transform)
+                    zones.Add((RectTransform)child);
+            if (test.flow != null)
+                foreach (var entry in test.flow.screens)
+                {
+                    var scrim = entry.group != null ? entry.group.transform.Find("Scrim") : null;
+                    if (scrim != null) bleed.Add((RectTransform)scrim);
+                }
+            test.zones = zones.ToArray();
+            test.passingZones = passing.ToArray();
+            test.fullBleed = bleed.ToArray();
+
+            EditorSceneManager.MarkSceneDirty(go.scene);
+            Selection.activeGameObject = go;
+            Debug.Log($"[GameUI] Added '{TestName}' (UiLayoutTest): {zones.Count} zones, {passing.Count} passing zones, {test.longestValues.Count} longest values, {test.shots.Count} pictures. " +
+                      "Set the longest values to this game's real ones, then run play_test with captures: 0. Remove it with Tools ▸ Game ▸ UI ▸ Remove Layout Test before shipping.");
+        }
+
+        [MenuItem("Tools/Game/UI/Remove Layout Test")]
+        public static void RemoveLayoutTest()
+        {
+            foreach (var test in FindAllInScene<UiLayoutTest>())
+                Undo.DestroyObjectImmediate(test.gameObject);
+        }
+
+        // ─── one screen at a time, before Play ───────────────────────────────────
+
+        [MenuItem("Tools/Game/UI/Preview/Title")] static void PreviewTitle() => PreviewInScene(UiScreen.Title);
+        [MenuItem("Tools/Game/UI/Preview/Playing")] static void PreviewPlaying() => PreviewInScene(UiScreen.Playing);
+        [MenuItem("Tools/Game/UI/Preview/Paused")] static void PreviewPaused() => PreviewInScene(UiScreen.Paused);
+        [MenuItem("Tools/Game/UI/Preview/Settings")] static void PreviewSettings() => PreviewInScene(UiScreen.Settings);
+        [MenuItem("Tools/Game/UI/Preview/Won")] static void PreviewWon() => PreviewInScene(UiScreen.Won);
+        [MenuItem("Tools/Game/UI/Preview/Lost")] static void PreviewLost() => PreviewInScene(UiScreen.Lost);
+
+        static void PreviewInScene(UiScreen screen)
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                Debug.LogWarning("[GameUI] The preview is for Edit mode. While playing, ScreenFlow.Show(...) changes the screen.");
+                return;
+            }
+            var flow = FindInScene<ScreenFlow>();
+            if (flow == null)
+            {
+                Debug.LogWarning("[GameUI] No ScreenFlow in the scene. Run Tools ▸ Game ▸ UI ▸ Build HUD and Menus first.");
+                return;
+            }
+            Preview(flow, screen);
+            Debug.Log($"[GameUI] Edit-mode preview: {screen}. The other screens are faded out (CanvasGroup alpha 0), not " +
+                      "switched off; in Play, ScreenFlow decides what shows, whatever was previewed.");
+        }
+
+        /// <summary>
+        /// Shows one screen in Edit mode the way ScreenFlow shows it in Play, so the scene and its pictures are not
+        /// every screen stacked on the next. Only CanvasGroup alpha is touched; ScreenFlow sets its own once playing.
+        /// </summary>
+        static void Preview(ScreenFlow flow, UiScreen screen)
+        {
+            foreach (var entry in flow.screens)
+            {
+                if (entry.group == null) continue;
+                Undo.RecordObject(entry.group, "Preview Screen");
+                entry.group.alpha = entry.screen == screen ? 1f : 0f;
+                EditorUtility.SetDirty(entry.group);
+            }
+            if (flow.hud != null)
+            {
+                Undo.RecordObject(flow.hud, "Preview Screen");
+                flow.hud.alpha = screen == UiScreen.Playing ? 1f : screen == UiScreen.Paused ? flow.hudAlphaWhenPaused : 0f;
+                EditorUtility.SetDirty(flow.hud);
+            }
+            EditorSceneManager.MarkSceneDirty(flow.gameObject.scene);
+        }
+
+        // ─── HUD ─────────────────────────────────────────────────────────────────
+
+        static HudView BuildHud(RectTransform safe, Image flash, out Button pause)
+        {
+            var hudRect = Stretch(Node("HUD", safe));
+            hudRect.gameObject.AddComponent<CanvasGroup>();
+            var hud = hudRect.gameObject.AddComponent<HudView>();
+            hud.theme = theme;
+            hud.damageFlash = flash;
+
+            // Top left: survival first, then the objective, then the timer.
+            var left = Place(Node("Top Left", hudRect), new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(Margin, -Margin), new Vector2(440f, 160f));
+            var track = Box("Health Track", left, theme.track);
+            Place(track.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f), Vector2.zero, new Vector2(360f, 24f));
+            var lag = Box("Lag", track.transform, Fade(theme.danger, 0.6f));
+            var fill = Box("Fill", track.transform, theme.text);
+            hud.healthLag = FillRect(lag.rectTransform);
+            hud.healthFill = FillRect(fill.rectTransform);
+            hud.healthTint = fill;
+            hud.healthLabel = MakeLabel("Health Label", left, "100 / 100", 22, theme.textMuted, TextAnchor.MiddleLeft);
+            Place(hud.healthLabel.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(0f, -30f), new Vector2(200f, 28f));
+
+            var boostTrack = Box("Boost Track", left, theme.track);
+            Place(boostTrack.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(0f, -66f), new Vector2(360f, 10f));
+            var boostFill = Box("Fill", boostTrack.transform, theme.boost);
+            hud.meters.Add(new HudView.Meter { id = "boost", fill = FillRect(boostFill.rectTransform), tint = boostFill, role = UiRole.Boost, resetValue = 1f });
+
+            var knob = AssetDatabase.GetBuiltinExtraResource<Sprite>("UI/Skin/Knob.psd");
+            var ringBase = Box("Cooldown", left, theme.track);
+            ringBase.sprite = knob;
+            Place(ringBase.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(376f, 0f), new Vector2(64f, 64f));
+            var ring = Box("Ring", ringBase.transform, theme.shield);
+            ring.sprite = knob;
+            ring.type = Image.Type.Filled;
+            ring.fillMethod = Image.FillMethod.Radial360;
+            ring.fillOrigin = (int)Image.Origin360.Top;
+            ring.fillClockwise = false;
+            ring.fillAmount = 0f;
+            Stretch(ring.rectTransform);
+            hud.cooldownRing = ring;
+
+            hud.objectiveLabel = MakeLabel("Objective", left, "Objective", 26, theme.text, TextAnchor.MiddleLeft);
+            Place(hud.objectiveLabel.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(0f, -86f), new Vector2(440f, 36f));
+            Fit(hud.objectiveLabel, 18);
+            hud.timerLabel = MakeLabel("Timer", left, "0:00", 24, theme.textMuted, TextAnchor.MiddleLeft);
+            Place(hud.timerLabel.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(0f, -126f), new Vector2(200f, 30f));
+
+            // Top right: score in a box that never changes width, combo under it, pause in the corner.
+            var right = Place(Node("Top Right", hudRect), new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(-Margin, -Margin), new Vector2(440f, 150f));
+            hud.scoreLabel = MakeLabel("Score", right, "000000", 52, theme.text, TextAnchor.MiddleRight, true);
+            Place(hud.scoreLabel.rectTransform, new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(-(Touch + 20f), 0f), new Vector2(300f, 64f));
+            hud.scorePulse = hud.scoreLabel.rectTransform;
+            var caption = MakeLabel("Score Caption", right, "SCORE", 18, theme.textMuted, TextAnchor.MiddleRight);
+            Place(caption.rectTransform, new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(-(Touch + 20f), -64f), new Vector2(300f, 24f));
+            hud.comboLabel = MakeLabel("Combo", right, "×2", 34, theme.reward, TextAnchor.MiddleRight, true);
+            Place(hud.comboLabel.rectTransform, new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(-(Touch + 20f), -92f), new Vector2(160f, 44f));
+            hud.comboRoot = hud.comboLabel.gameObject;
+            hud.comboPulse = hud.comboLabel.rectTransform;
+            pause = MakeButton("Pause", right, "II", false);
+            Place((RectTransform)pause.transform, new Vector2(1f, 1f), new Vector2(1f, 1f), Vector2.zero, new Vector2(Touch, Touch));
+            pause.navigation = new Navigation { mode = Navigation.Mode.None }; // a pointer control; Escape and Start pause for keys and pads
+
+            // One event line under the top edge, and one prompt above the bottom edge. Both come and go.
+            var banner = Place(Node("Banner", hudRect), new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0f, -216f), new Vector2(720f, 64f));
+            hud.bannerGroup = banner.gameObject.AddComponent<CanvasGroup>();
+            hud.bannerGroup.alpha = 0f;
+            hud.bannerGroup.blocksRaycasts = false;
+            Stretch(Box("Back", banner, theme.panel).rectTransform);
+            var line = Box("Line", banner, theme.objective);
+            line.rectTransform.anchorMin = new Vector2(0f, 0f);
+            line.rectTransform.anchorMax = new Vector2(1f, 0f);
+            line.rectTransform.pivot = new Vector2(0.5f, 0f);
+            line.rectTransform.sizeDelta = new Vector2(0f, 3f);
+            line.rectTransform.anchoredPosition = Vector2.zero;
+            hud.bannerTint = line;
+            hud.bannerLabel = MakeLabel("Text", banner, "Banner", 34, theme.text, TextAnchor.MiddleCenter, true);
+            Inset(hud.bannerLabel.rectTransform, 24f, 6f);
+            Fit(hud.bannerLabel, 20);
+
+            var prompt = Place(Node("Prompt", hudRect), new Vector2(0.5f, 0f), new Vector2(0.5f, 0f), new Vector2(0f, 150f), new Vector2(640f, 56f));
+            hud.promptGroup = prompt.gameObject.AddComponent<CanvasGroup>();
+            hud.promptGroup.alpha = 0f;
+            hud.promptGroup.blocksRaycasts = false;
+            Stretch(Box("Back", prompt, theme.panel).rectTransform);
+            hud.promptLabel = MakeLabel("Text", prompt, "Prompt", 26, theme.text, TextAnchor.MiddleCenter);
+            Inset(hud.promptLabel.rectTransform, 20f, 4f);
+            Fit(hud.promptLabel, 18);
+
+            return hud;
+        }
+
+        // ─── screens ─────────────────────────────────────────────────────────────
+
+        static void BuildScreens(Transform root, ScreenFlow flow, SettingsPanel settings)
+        {
+            var screens = Stretch(Node("Screens", root));
+
+            // Title: the game's name and the primary action. No panel: the scene behind it is the backdrop.
+            var title = MakeScreen(screens, flow, UiScreen.Title, 0.35f, out var titleBody);
+            var name = MakeLabel("Game Title", titleBody, Application.productName.ToUpperInvariant(), 96, theme.text, TextAnchor.MiddleCenter, true);
+            Place(name.rectTransform, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0f, 230f), new Vector2(880f, 140f));
+            Fit(name, 40);
+            title.firstSelected = Column(titleBody, -10f,
+                Spec("Play", flow.PressPlay, true), Spec("Settings", flow.PressSettings, false), Spec("Quit", flow.PressQuit, false));
+
+            var paused = MakeScreen(screens, flow, UiScreen.Paused, 1f, out var pausedBody);
+            Heading(pausedBody, "PAUSED", theme.text, 4);
+            paused.firstSelected = Column(Panel(pausedBody, 4), 0f,
+                Spec("Resume", flow.PressResume, true), Spec("Restart", flow.PressRetry, false),
+                Spec("Settings", flow.PressSettings, false), Spec("Quit to title", flow.PressTitle, false));
+
+            var lost = MakeScreen(screens, flow, UiScreen.Lost, 1f, out var lostBody);
+            Heading(lostBody, "GAME OVER", theme.danger, 2);
+            lost.firstSelected = Column(Panel(lostBody, 2), 0f,
+                Spec("Retry", flow.PressRetry, true), Spec("Quit to title", flow.PressTitle, false));
+
+            var won = MakeScreen(screens, flow, UiScreen.Won, 1f, out var wonBody);
+            Heading(wonBody, "CLEARED", theme.reward, 2);
+            won.firstSelected = Column(Panel(wonBody, 2), 0f,
+                Spec("Play again", flow.PressRetry, true), Spec("Quit to title", flow.PressTitle, false));
+
+            var options = MakeScreen(screens, flow, UiScreen.Settings, 1f, out var optionsBody);
+            Heading(optionsBody, "SETTINGS", theme.text, 6);
+            var panel = Panel(optionsBody, 6);
+            var rows = new List<Selectable>();
+            settings.master = SliderRow(panel, "Master volume", 0, rows);
+            settings.music = SliderRow(panel, "Music", 1, rows);
+            settings.effects = SliderRow(panel, "Effects", 2, rows);
+            settings.screenShake = ToggleRow(panel, "Screen shake", 3, rows);
+            settings.reduceFlashing = ToggleRow(panel, "Reduce flashing", 4, rows);
+            var back = MakeButton("Back", panel, "Back", true);
+            Place((RectTransform)back.transform, new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0f, -RowY(5)), new Vector2(440f, Touch));
+            UnityEventTools.AddPersistentListener(back.onClick, new UnityAction(flow.PressBack));
+            rows.Add(back);
+            Chain(rows);
+            options.firstSelected = back;
+        }
+
+        struct ButtonSpec
+        {
+            public string Caption;
+            public UnityAction Call;
+            public bool Primary;
+        }
+
+        static ButtonSpec Spec(string caption, UnityAction call, bool primary) =>
+            new ButtonSpec { Caption = caption, Call = call, Primary = primary };
+
+        static float RowY(int row) => 24f + row * (Touch + RowGap);
+
+        /// <summary>A screen: its own CanvasGroup, a scrim that also blocks clicks to the game, and a body inside the safe area.</summary>
+        static ScreenFlow.Entry MakeScreen(RectTransform parent, ScreenFlow flow, UiScreen id, float scrimStrength, out RectTransform body)
+        {
+            var rect = Stretch(Node(id.ToString(), parent));
+            var entry = new ScreenFlow.Entry { screen = id, group = rect.gameObject.AddComponent<CanvasGroup>() };
+            var scrim = Box("Scrim", rect, Fade(theme.scrim, theme.scrim.a * scrimStrength));
+            scrim.raycastTarget = true;
+            Stretch(scrim.rectTransform);
+            body = Stretch(Node("Safe", rect));
+            body.gameObject.AddComponent<SafeAreaFitter>();
+            flow.screens.Add(entry);
+            return entry;
+        }
+
+        /// <summary>The heading and the panel under it are centred together as one block.</summary>
+        static void Heading(RectTransform body, string text, Color color, int rows)
+        {
+            var label = MakeLabel("Heading", body, text, 52, color, TextAnchor.MiddleCenter, true);
+            var bottom = (PanelHeight(rows) - HeadingHeight - HeadingGap) * 0.5f + HeadingGap;
+            Place(label.rectTransform, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0f), new Vector2(0f, bottom), new Vector2(560f, HeadingHeight));
+            Fit(label, 28);
+        }
+
+        static float PanelHeight(int rows) => RowY(rows) + 16f;
+
+        static RectTransform Panel(RectTransform body, int rows)
+        {
+            var panel = Box("Panel", body, theme.panel);
+            Place(panel.rectTransform, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0f, -(HeadingHeight + HeadingGap) * 0.5f), new Vector2(560f, PanelHeight(rows)));
+            var edge = Box("Edge", panel.transform, theme.panelEdge);
+            edge.rectTransform.anchorMin = new Vector2(0f, 1f);
+            edge.rectTransform.anchorMax = new Vector2(1f, 1f);
+            edge.rectTransform.pivot = new Vector2(0.5f, 1f);
+            edge.rectTransform.sizeDelta = new Vector2(0f, 2f);
+            edge.rectTransform.anchoredPosition = Vector2.zero;
+            return panel.rectTransform;
+        }
+
+        /// <summary>Buttons top to bottom, the primary action first; returns the first for focus. Up and down wrap around.</summary>
+        static Selectable Column(RectTransform parent, float top, params ButtonSpec[] specs)
+        {
+            var made = new List<Selectable>();
+            var inPanel = parent.name == "Panel";
+            for (var i = 0; i < specs.Length; i++)
+            {
+                var button = MakeButton(specs[i].Caption, parent, specs[i].Caption, specs[i].Primary);
+                var anchor = inPanel ? new Vector2(0.5f, 1f) : new Vector2(0.5f, 0.5f);
+                Place((RectTransform)button.transform, anchor, new Vector2(0.5f, 1f), new Vector2(0f, top - RowY(i)), new Vector2(440f, Touch));
+                UnityEventTools.AddPersistentListener(button.onClick, specs[i].Call);
+                made.Add(button);
+            }
+            Chain(made);
+            return made.Count > 0 ? made[0] : null;
+        }
+
+        static void Chain(List<Selectable> items)
+        {
+            for (var i = 0; i < items.Count; i++)
+                items[i].navigation = new Navigation
+                {
+                    mode = Navigation.Mode.Explicit,
+                    selectOnUp = items[(i + items.Count - 1) % items.Count],
+                    selectOnDown = items[(i + 1) % items.Count],
+                };
+        }
+
+        static Slider SliderRow(RectTransform panel, string caption, int row, List<Selectable> rows)
+        {
+            var label = MakeLabel(caption + " Label", panel, caption, 26, theme.text, TextAnchor.MiddleLeft);
+            Place(label.rectTransform, new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(-110f, -RowY(row)), new Vector2(220f, Touch));
+            Fit(label, 18);
+            var go = DefaultControls.CreateSlider(new DefaultControls.Resources());
+            go.name = caption;
+            Adopt(go, panel);
+            Place((RectTransform)go.transform, new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(115f, -RowY(row)), new Vector2(210f, Touch));
+            Catch(go);
+            var slider = go.GetComponent<Slider>();
+            slider.minValue = 0f;
+            slider.maxValue = 1f;
+            slider.value = 1f;
+            // A thin track in a row tall enough for a thumb.
+            Band(go.transform.Find("Background"), theme.track);
+            Band(go.transform.Find("Fill Area"), Color.clear);
+            Tint(go.transform.Find("Fill Area/Fill"), theme.text);
+            var handle = go.transform.Find("Handle Slide Area/Handle");
+            Tint(handle, Color.white);
+            if (handle != null) ((RectTransform)handle).sizeDelta = new Vector2(32f, -44f);
+            slider.colors = States(true);
+            rows.Add(slider);
+            return slider;
+        }
+
+        static Toggle ToggleRow(RectTransform panel, string caption, int row, List<Selectable> rows)
+        {
+            var label = MakeLabel(caption + " Label", panel, caption, 26, theme.text, TextAnchor.MiddleLeft);
+            Place(label.rectTransform, new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(-60f, -RowY(row)), new Vector2(320f, Touch));
+            Fit(label, 18);
+            var go = DefaultControls.CreateToggle(new DefaultControls.Resources());
+            go.name = caption;
+            Adopt(go, panel);
+            Place((RectTransform)go.transform, new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(168f, -RowY(row)), new Vector2(Touch, Touch));
+            Catch(go);
+            var own = go.transform.Find("Label");
+            if (own != null) Object.DestroyImmediate(own.gameObject);
+            var back = go.transform.Find("Background");
+            if (back != null)
+            {
+                Place((RectTransform)back, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), Vector2.zero, new Vector2(52f, 52f));
+                Tint(back, Color.white);
+                var mark = back.Find("Checkmark");
+                if (mark != null)
+                {
+                    Inset((RectTransform)mark, 11f, 11f);
+                    Tint(mark, new Color(0.05f, 0.07f, 0.1f, 1f));
+                }
+            }
+            var toggle = go.GetComponent<Toggle>();
+            toggle.colors = States(true);
+            rows.Add(toggle);
+            return toggle;
+        }
+
+        /// <summary>An invisible graphic over the whole control, so all of its rect takes the press, not only the thin art.</summary>
+        static void Catch(GameObject go)
+        {
+            var image = go.AddComponent<Image>();
+            image.color = new Color(1f, 1f, 1f, 0f);
+            image.raycastTarget = true;
+        }
+
+        /// <summary>The middle band of a slider's rect, 14 units tall.</summary>
+        static void Band(Transform target, Color color)
+        {
+            if (target == null) return;
+            var rect = (RectTransform)target;
+            rect.anchorMin = new Vector2(0f, 0.5f);
+            rect.anchorMax = new Vector2(1f, 0.5f);
+            rect.sizeDelta = new Vector2(rect.sizeDelta.x, 14f);
+            rect.anchoredPosition = new Vector2(rect.anchoredPosition.x, 0f);
+            if (color.a > 0f) Tint(target, color);
+        }
+
+        // ─── pieces ──────────────────────────────────────────────────────────────
+
+        static int UiLayer => LayerMask.NameToLayer("UI") >= 0 ? LayerMask.NameToLayer("UI") : 0;
+
+        static RectTransform Node(string name, Transform parent)
+        {
+            var go = new GameObject(name, typeof(RectTransform)) { layer = UiLayer };
+            var rect = (RectTransform)go.transform;
+            rect.SetParent(parent, false);
+            return rect;
+        }
+
+        static void Adopt(GameObject go, Transform parent)
+        {
+            go.transform.SetParent(parent, false);
+            foreach (var child in go.GetComponentsInChildren<Transform>(true)) child.gameObject.layer = UiLayer;
+        }
+
+        static RectTransform Stretch(RectTransform rect)
+        {
+            rect.anchorMin = Vector2.zero;
+            rect.anchorMax = Vector2.one;
+            rect.offsetMin = Vector2.zero;
+            rect.offsetMax = Vector2.zero;
+            return rect;
+        }
+
+        static void Inset(RectTransform rect, float x, float y)
+        {
+            Stretch(rect);
+            rect.offsetMin = new Vector2(x, y);
+            rect.offsetMax = new Vector2(-x, -y);
+        }
+
+        static RectTransform Place(RectTransform rect, Vector2 anchor, Vector2 pivot, Vector2 position, Vector2 size)
+        {
+            rect.anchorMin = rect.anchorMax = anchor;
+            rect.pivot = pivot;
+            rect.anchoredPosition = position;
+            rect.sizeDelta = size;
+            return rect;
+        }
+
+        /// <summary>A meter's fill: stretched over its track, growing from the left as anchorMax.x goes 0 → 1.</summary>
+        static RectTransform FillRect(RectTransform rect)
+        {
+            Stretch(rect);
+            rect.pivot = new Vector2(0f, 0.5f);
+            return rect;
+        }
+
+        /// <summary>A flat rectangle. Raycast Target is off: only real controls take clicks.</summary>
+        static Image Box(string name, Transform parent, Color color)
+        {
+            var image = Node(name, parent).gameObject.AddComponent<Image>();
+            image.color = color;
+            image.raycastTarget = false;
+            return image;
+        }
+
+        static void Tint(Transform target, Color color)
+        {
+            var image = target != null ? target.GetComponent<Image>() : null;
+            if (image != null) image.color = color;
+        }
+
+        static Color Fade(Color color, float alpha) => new Color(color.r, color.g, color.b, alpha);
+
+        static Color Clear(Color color) => new Color(color.r, color.g, color.b, 0f);
+
+        static void Fit(Label label, int minSize)
+        {
+            var fit = label.gameObject.AddComponent<TextFit>();
+            fit.minSize = minSize;
+        }
+
+        /// <summary>Normal, highlighted (pointer over), pressed, selected (keyboard and gamepad focus) and disabled.</summary>
+        static ColorBlock States(bool primary)
+        {
+            var block = ColorBlock.defaultColorBlock;
+            if (primary)
+            {
+                block.normalColor = new Color(0.92f, 0.94f, 0.96f, 1f);
+                block.highlightedColor = Color.white;
+                block.pressedColor = new Color(0.72f, 0.75f, 0.8f, 1f);
+                block.selectedColor = Color.Lerp(Color.white, theme.reward, 0.55f);
+                block.disabledColor = new Color(0.92f, 0.94f, 0.96f, 0.25f);
+            }
+            else
+            {
+                block.normalColor = new Color(1f, 1f, 1f, 0.10f);
+                block.highlightedColor = new Color(1f, 1f, 1f, 0.22f);
+                block.pressedColor = new Color(1f, 1f, 1f, 0.34f);
+                block.selectedColor = Fade(theme.reward, 0.45f);
+                block.disabledColor = new Color(1f, 1f, 1f, 0.04f);
+            }
+            block.colorMultiplier = 1f;
+            block.fadeDuration = 0.08f;
+            return block;
+        }
+
+        static Button MakeButton(string name, Transform parent, string caption, bool primary)
+        {
+            var image = Box(name, parent, Color.white);
+            image.raycastTarget = true;
+            var button = image.gameObject.AddComponent<Button>();
+            button.targetGraphic = image;
+            button.colors = States(primary);
+            var label = MakeLabel("Text", image.transform, caption, 28, primary ? new Color(0.05f, 0.07f, 0.1f, 1f) : theme.text, TextAnchor.MiddleCenter, primary);
+            Inset(label.rectTransform, 16f, 6f);
+            Fit(label, 18);
+            return button;
+        }
+
+        static TouchButton ActionButton(RectTransform cluster, string id, Vector2 position, float size, Sprite knob)
+        {
+            var image = Box(id, cluster, new Color(1f, 1f, 1f, 0.5f));
+            image.sprite = knob;
+            image.raycastTarget = true;
+            Place(image.rectTransform, new Vector2(1f, 0f), new Vector2(1f, 0f), position, new Vector2(size, size));
+            var button = image.gameObject.AddComponent<TouchButton>();
+            button.id = id;
+            button.tint = image;
+            button.scaled = image.rectTransform;
+            // A word until the game has an icon for it: an icon says "jump" faster than text does.
+            var label = MakeLabel("Text", image.transform, id.ToUpperInvariant(), 22, new Color(0.05f, 0.07f, 0.1f, 1f), TextAnchor.MiddleCenter, true);
+            Inset(label.rectTransform, 12f, 12f);
+            Fit(label, 14);
+            return button;
+        }
+
+#if GAME_UI_TMP
+        const string TextKind = "TextMeshPro";
+
+        static Label MakeLabel(string name, Transform parent, string text, int size, Color color, TextAnchor align, bool bold = false)
+        {
+            var label = Node(name, parent).gameObject.AddComponent<TMPro.TextMeshProUGUI>();
+            label.fontSize = size;
+            label.fontStyle = bold ? TMPro.FontStyles.Bold : TMPro.FontStyles.Normal;
+            label.alignment = align == TextAnchor.MiddleLeft ? TMPro.TextAlignmentOptions.MidlineLeft
+                : align == TextAnchor.MiddleRight ? TMPro.TextAlignmentOptions.MidlineRight
+                : TMPro.TextAlignmentOptions.Midline;
+#if UNITY_6000_0_OR_NEWER
+            label.textWrappingMode = TMPro.TextWrappingModes.NoWrap;
+#else
+            label.enableWordWrapping = false;
+#endif
+            label.richText = false;
+            label.text = text;
+            label.color = color;
+            label.raycastTarget = false;
+            return label;
+        }
+#else
+        const string TextKind = "UnityEngine.UI.Text (uncomment GAME_UI_TMP in the UI scripts for TextMeshPro)";
+
+        static Label MakeLabel(string name, Transform parent, string text, int size, Color color, TextAnchor align, bool bold = false)
+        {
+            var label = Node(name, parent).gameObject.AddComponent<Text>();
+            label.font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+            label.fontSize = size;
+            label.fontStyle = bold ? FontStyle.Bold : FontStyle.Normal;
+            label.alignment = align;
+            label.horizontalOverflow = HorizontalWrapMode.Overflow;
+            label.verticalOverflow = VerticalWrapMode.Overflow;
+            label.supportRichText = false;
+            label.text = text;
+            label.color = color;
+            label.raycastTarget = false;
+            return label;
+        }
+#endif
+
+        // ─── scene and assets ────────────────────────────────────────────────────
+
+        static void Longest(UiLayoutTest test, Label label, string text)
+        {
+            if (label != null) test.longestValues.Add(new UiLayoutTest.LongValue { label = label, text = text });
+        }
+
+        static UiTheme LoadOrCreateTheme()
+        {
+            foreach (var guid in AssetDatabase.FindAssets("t:UiTheme"))
+            {
+                var found = AssetDatabase.LoadAssetAtPath<UiTheme>(AssetDatabase.GUIDToAssetPath(guid));
+                if (found != null) return found;
+            }
+            if (!AssetDatabase.IsValidFolder("Assets/UI")) AssetDatabase.CreateFolder("Assets", "UI");
+            var created = ScriptableObject.CreateInstance<UiTheme>();
+            AssetDatabase.CreateAsset(created, ThemePath);
+            AssetDatabase.SaveAssets();
+            return created;
+        }
+
+        /// <summary>One EventSystem, with the input module the project's active input backend needs.</summary>
+        static string EnsureEventSystem()
+        {
+            var existing = FindInScene<EventSystem>();
+            if (existing != null)
+            {
+                var module = existing.GetComponent<BaseInputModule>();
+                return $"kept the one in the scene ({(module != null ? module.GetType().Name : "no input module!")})";
+            }
+            var go = new GameObject("EventSystem", typeof(EventSystem));
+            Undo.RegisterCreatedObjectUndo(go, "Build Game UI");
+#if ENABLE_INPUT_SYSTEM
+            go.AddComponent<UnityEngine.InputSystem.UI.InputSystemUIInputModule>();
+            return "created with InputSystemUIInputModule";
+#else
+            go.AddComponent<StandaloneInputModule>();
+            return "created with StandaloneInputModule";
+#endif
+        }
+
+        static T FindInScene<T>() where T : Component
+        {
+            var all = FindAllInScene<T>();
+            return all.Count > 0 ? all[0] : null;
+        }
+
+        static List<T> FindAllInScene<T>() where T : Component
+        {
+            var found = new List<T>();
+            for (var i = 0; i < EditorSceneManager.sceneCount; i++)
+            {
+                var scene = EditorSceneManager.GetSceneAt(i);
+                if (!scene.isLoaded) continue;
+                foreach (var root in scene.GetRootGameObjects()) found.AddRange(root.GetComponentsInChildren<T>(true));
+            }
+            return found;
+        }
+    }
+}

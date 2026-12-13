@@ -1,0 +1,135 @@
+using System.Collections;
+using Game.Core;
+using UnityEngine;
+
+namespace Game.Testing
+{
+    /// <summary>
+    /// Proves the core loop by playing it: a bot feeds the same intents a player's hands would, so "the verb moves the
+    /// player", "the objective goes up", "pause holds the world", "the run can be won" and "restart is instant" are
+    /// facts, not claims. Put it on an object in the scene and run play_test with captures: 0.
+    /// Change the steering in <see cref="Contribute"/> and the checks in <see cref="Run"/> to the game's own loop.
+    /// </summary>
+    public sealed class CoreLoopTest : TestRun, IIntentSource
+    {
+        [Tooltip("Seconds the bot is given to win the run.")]
+        public float winWithin = 25f;
+
+        Transform player;
+        bool steering;
+        bool dash;
+
+        // The bot's hands: run at the nearest thing still to collect.
+        public void Contribute(ref PlayerIntent intent)
+        {
+            if (!steering || player == null) return;
+            Pickup nearest = null;
+            var best = float.MaxValue;
+            for (var i = 0; i < Pickup.All.Count; i++)
+            {
+                var pickup = Pickup.All[i];
+                if (!pickup.Active) continue;
+                var d = (pickup.transform.position - player.position).sqrMagnitude;
+                if (d < best)
+                {
+                    best = d;
+                    nearest = pickup;
+                }
+            }
+            if (nearest == null) return;
+            var to = nearest.transform.position - player.position;
+            // World direction → stick direction, the way PlayerMotor reads it against the camera.
+            var view = Camera.main != null ? Camera.main.transform : null;
+            var forward = view != null ? Vector3.ProjectOnPlane(view.forward, Vector3.up).normalized : Vector3.forward;
+            var right = Vector3.Cross(Vector3.up, forward);
+            intent.Move = new Vector2(Vector3.Dot(to, right), Vector3.Dot(to, forward)).normalized;
+            intent.Dash = dash;
+        }
+
+        protected override IEnumerator Run()
+        {
+            var flow = GameFlow.Instance;
+            var input = InputReader.Instance;
+            var found = GameObject.FindGameObjectWithTag("Player");
+            if (!Check(flow != null, "the scene has a GameFlow") | !Check(input != null, "the scene has an InputReader") |
+                !Check(found != null, "an object is tagged Player"))
+                yield break;
+            player = found.transform;
+            input.devicesEnabled = false; // only the bot plays: a hand on the keyboard must not change the result
+            input.AddSource(this);
+
+            if (flow.State == GameState.Menu) flow.StartRun();
+            yield return Expect(() => flow.State == GameState.Playing, 2f, "a run starts");
+
+            // The seed decides the run.
+            var a = new Rng(flow.seed);
+            var b = new Rng(flow.seed);
+            Check(Mathf.Approximately(a.Next(), b.Next()) && a.NextUInt() == b.NextUInt(), "the same seed gives the same numbers");
+
+            // The verb: input moves the player, and promptly.
+            var start = player.position;
+            var began = Time.realtimeSinceStartup;
+            steering = true;
+            yield return Until(() => (player.position - start).magnitude > 0.05f, 1f);
+            Check(Held, "input moves the player", "nothing moved within 1 s of input");
+            Info("firstResponseMs", Mathf.RoundToInt((Time.realtimeSinceStartup - began) * 1000f));
+            yield return Seconds(0.8f);
+            CheckAtLeast((player.position - start).magnitude, 1f, "the player covers ground");
+            yield return Capture("playing");
+
+            // The objective: playing the verb changes the score.
+            began = Time.realtimeSinceStartup;
+            yield return Expect(() => flow.Score > 0, 10f, "playing scores");
+            Info("secondsToFirstScore", Num(Time.realtimeSinceStartup - began));
+
+            // Pause holds the world; resume lets it go.
+            flow.Pause();
+            var heldAt = player.position;
+            yield return RealSeconds(0.3f);
+            Check(flow.State == GameState.Paused && Time.timeScale == 0f && (player.position - heldAt).sqrMagnitude < 0.0001f, "pause holds the world");
+            flow.Resume();
+            Check(flow.State == GameState.Playing && Time.timeScale > 0f, "resume lets it go");
+
+            // Feel answers events, and always dies away. The bot stands still meanwhile: a pickup it ran into
+            // would shake the camera again and the check would be measuring the game, not the decay.
+            var camera = FeelCamera.Active;
+            if (camera != null)
+            {
+                steering = false;
+                yield return RealSeconds(0.3f);
+                Feel.Shake(0.7f);
+                Check(camera.Trauma > 0.5f, "an event shakes the camera");
+                yield return Expect(() => camera.Trauma <= 0.01f, 2f, "the shake dies away", () => $"trauma is still {Num(camera.Trauma)} after 2 s");
+                Feel.Hitstop(0.07f);
+                Check(Time.timeScale < 0.1f, "a hit-stop holds the world");
+                yield return RealSeconds(0.25f);
+                Check(Mathf.Approximately(Time.timeScale, 1f), "a hit-stop ends by itself");
+                steering = true;
+            }
+
+            // The run can be won, by playing.
+            if (flow.targetScore > 0)
+            {
+                dash = true;
+                began = Time.realtimeSinceStartup;
+                yield return Expect(() => flow.State == GameState.Won, winWithin, "the run can be won", () => $"score {flow.Score} of {flow.targetScore} after {Num(winWithin)} s");
+                Info("secondsToWin", Num(Time.realtimeSinceStartup - began));
+                Info("runTime", Num(flow.RunTime));
+                yield return Capture("won");
+            }
+
+            // Another go costs nothing.
+            steering = false;
+            began = Time.realtimeSinceStartup;
+            flow.Restart();
+            yield return Until(() => flow.State == GameState.Playing && flow.Score == 0, 3f);
+            Check(Held, "restart starts a fresh run");
+            Info("restartMs", Mathf.RoundToInt((Time.realtimeSinceStartup - began) * 1000f));
+            yield return Frames(2);
+            CheckAtMost((player.position - start).magnitude, 0.5f, "restart puts the player back");
+
+            input.RemoveSource(this);
+            input.devicesEnabled = true;
+        }
+    }
+}

@@ -1,0 +1,274 @@
+using System.Collections.Generic;
+using System.Text;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace Game.Rendering.EditorTools
+{
+    /// <summary>
+    /// Turns models into assets and reports on them. A model built in code exists only in memory until its meshes
+    /// and materials are saved: Bake Selection To Prefab saves them and makes a prefab. Report Models is the
+    /// inspection to run on every imported or generated model before it goes into the game.
+    /// </summary>
+    public static class ModelBaker
+    {
+        const string Menu = "Tools/Game/Graphics/Models/";
+        const string Tag = "[GameLook]";
+        public const string Folder = "Assets/Art/Generated";
+
+        /// <summary>
+        /// Saves the selected scene objects as prefabs under Assets/Art/Generated/&lt;Name&gt;/, with every in-memory
+        /// mesh and material saved beside them. Baking the same name again updates the same assets in place.
+        /// </summary>
+        [MenuItem(Menu + "Bake Selection To Prefab")]
+        public static void BakeSelection()
+        {
+            var done = 0;
+            foreach (var root in Selection.gameObjects)
+            {
+                if (EditorUtility.IsPersistent(root)) continue;
+                var path = Bake(root);
+                if (path != null) { done++; Debug.Log($"{Tag} Baked {root.name} to {path} — {ModelKit.Diagnose(root)}."); }
+            }
+            if (done == 0) Debug.LogWarning($"{Tag} Bake: select one or more scene objects first.");
+        }
+
+        /// <summary>Saves one scene object as a prefab and returns the prefab's path.</summary>
+        public static string Bake(GameObject root)
+        {
+            var folder = $"{Folder}/{Safe(root.name)}";
+            LookSetup.EnsureFolder(folder);
+            var names = new HashSet<string>();
+            var meshes = new Dictionary<Mesh, Mesh>();
+            foreach (var filter in root.GetComponentsInChildren<MeshFilter>(true))
+                filter.sharedMesh = Keep(filter.sharedMesh, folder, "asset", names, meshes);
+            foreach (var skinned in root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+                skinned.sharedMesh = Keep(skinned.sharedMesh, folder, "asset", names, meshes);
+            foreach (var collider in root.GetComponentsInChildren<MeshCollider>(true))
+                collider.sharedMesh = Keep(collider.sharedMesh, folder, "asset", names, meshes);
+            var materials = new Dictionary<Material, Material>();
+            foreach (var renderer in root.GetComponentsInChildren<Renderer>(true))
+            {
+                var shared = renderer.sharedMaterials;
+                for (var i = 0; i < shared.Length; i++) shared[i] = Keep(shared[i], folder, "mat", names, materials);
+                renderer.sharedMaterials = shared;
+            }
+            AssetDatabase.SaveAssets();
+            var path = $"{folder}/{Safe(root.name)}.prefab";
+            PrefabUtility.SaveAsPrefabAssetAndConnect(root, path, InteractionMode.AutomatedAction, out var ok);
+            return ok ? path : null;
+        }
+
+        static T Keep<T>(T item, string folder, string extension, HashSet<string> names, Dictionary<T, T> kept) where T : Object
+        {
+            if (item == null || AssetDatabase.Contains(item) || (item.hideFlags & HideFlags.DontSave) != 0) return item;
+            if (kept.TryGetValue(item, out var already)) return already;
+            var name = Safe(string.IsNullOrEmpty(item.name) ? typeof(T).Name : item.name);
+            var unique = name;
+            for (var n = 2; !names.Add(unique + "." + extension); n++) unique = name + "_" + n;
+            var path = $"{folder}/{unique}.{extension}";
+            var existing = AssetDatabase.LoadAssetAtPath<T>(path);
+            if (existing != null)
+            {
+                // Same path as an earlier bake: update that asset so everything that points at it keeps working.
+                EditorUtility.CopySerialized(item, existing);
+                EditorUtility.SetDirty(existing);
+                kept[item] = existing;
+                return existing;
+            }
+            AssetDatabase.CreateAsset(item, path);
+            kept[item] = item;
+            return item;
+        }
+
+        static string Safe(string name)
+        {
+            var sb = new StringBuilder(name.Length);
+            foreach (var c in name) sb.Append(char.IsLetterOrDigit(c) || c == '_' || c == '-' ? c : '_');
+            return sb.Length == 0 ? "Model" : sb.ToString();
+        }
+
+        /// <summary>
+        /// A LODGroup on each selected object — or, with nothing selected, on every object in the open scene that
+        /// has children named for it. Children whose names end in _LOD0, _LOD1, _LOD2 become the levels (switching
+        /// at 50 %, 20 % and 5 % of screen height); without them everything is one level that stops drawing below
+        /// 2 % of screen height, which is the cheap win for small props.
+        /// </summary>
+        [MenuItem(Menu + "Add LOD Group")]
+        public static void AddLodGroup()
+        {
+            var targets = new List<GameObject>();
+            foreach (var selected in Selection.gameObjects)
+                if (!EditorUtility.IsPersistent(selected)) targets.Add(selected);
+            if (targets.Count == 0)
+            {
+                foreach (var root in SceneManager.GetActiveScene().GetRootGameObjects())
+                    foreach (var child in root.GetComponentsInChildren<Transform>(true))
+                        if (child.name.EndsWith("_LOD1") && child.parent != null && !targets.Contains(child.parent.gameObject) &&
+                            child.parent.GetComponent<LODGroup>() == null) targets.Add(child.parent.gameObject);
+            }
+            var done = 0;
+            foreach (var target in targets)
+                if (AddLod(target)) done++;
+            if (done == 0) Debug.LogWarning($"{Tag} Add LOD Group: select scene objects that have renderers, or name the levels' objects …_LOD0, …_LOD1, …_LOD2.");
+        }
+
+        /// <summary>Adds or rebuilds the LODGroup on one object. False when it has nothing to draw.</summary>
+        public static bool AddLod(GameObject root)
+        {
+            var levels = new List<List<Renderer>> { new List<Renderer>(), new List<Renderer>(), new List<Renderer>() };
+            var loose = new List<Renderer>();
+            foreach (var renderer in root.GetComponentsInChildren<Renderer>())
+            {
+                if (renderer is ParticleSystemRenderer || renderer is TrailRenderer) continue;
+                var level = -1;
+                for (var t = renderer.transform; t != null && t != root.transform.parent && level < 0; t = t.parent)
+                    for (var i = 0; i < 3; i++)
+                        if (t.name.EndsWith("_LOD" + i)) level = i;
+                if (level < 0) loose.Add(renderer);
+                else levels[level].Add(renderer);
+            }
+            var lods = new List<LOD>();
+            var heights = new[] { 0.5f, 0.2f, 0.05f };
+            if (levels[0].Count > 0 && (levels[1].Count > 0 || levels[2].Count > 0))
+            {
+                levels[0].AddRange(loose);
+                for (var i = 0; i < 3; i++)
+                    if (levels[i].Count > 0) lods.Add(new LOD(heights[i], levels[i].ToArray()));
+            }
+            else
+            {
+                loose.AddRange(levels[0]);
+                if (loose.Count == 0) return false;
+                lods.Add(new LOD(0.02f, loose.ToArray()));
+            }
+            if (!root.TryGetComponent<LODGroup>(out var group)) group = Undo.AddComponent<LODGroup>(root);
+            Undo.RecordObject(group, "Add LOD Group");
+            group.fadeMode = LODFadeMode.CrossFade;
+            group.animateCrossFading = true;
+            group.SetLODs(lods.ToArray());
+            group.RecalculateBounds();
+            EditorUtility.SetDirty(group);
+            Debug.Log($"{Tag} LOD group on {root.name}: {lods.Count} level(s), culled below {lods[lods.Count - 1].screenRelativeTransitionHeight * 100f:0.#} % of screen height.");
+            return true;
+        }
+
+        /// <summary>
+        /// The facts about each selected model (scene object or project asset) — or, with nothing selected, about
+        /// every imported model in the open scene: size, pivot, scale, triangles, materials and textures, rig,
+        /// clips, colliders, LOD. Read it before an imported or generated model goes into the game.
+        /// </summary>
+        [MenuItem(Menu + "Report Models")]
+        public static void ReportModels()
+        {
+            var targets = new List<GameObject>(Selection.gameObjects);
+            if (targets.Count == 0)
+            {
+                foreach (var root in SceneManager.GetActiveScene().GetRootGameObjects())
+                    foreach (var child in root.GetComponentsInChildren<Transform>(true))
+                        if (targets.Count < 8 && PrefabUtility.IsOutermostPrefabInstanceRoot(child.gameObject) &&
+                            PrefabUtility.GetPrefabAssetType(child.gameObject) == PrefabAssetType.Model) targets.Add(child.gameObject);
+            }
+            if (targets.Count == 0) { Debug.LogWarning($"{Tag} Report Models: nothing is selected and the open scene has no imported model in it."); return; }
+            foreach (var target in targets) Debug.Log(Describe(target));
+        }
+
+        /// <summary>World bounds from the meshes themselves, so it is right for project assets and inactive objects too.</summary>
+        static Bounds Measure(GameObject root)
+        {
+            var any = false;
+            var bounds = new Bounds(root.transform.position, Vector3.zero);
+            foreach (var renderer in root.GetComponentsInChildren<Renderer>(true))
+            {
+                Bounds local;
+                var matrix = renderer.transform.localToWorldMatrix;
+                if (renderer is SkinnedMeshRenderer skinned)
+                {
+                    local = skinned.localBounds;
+                    if (skinned.rootBone != null) matrix = skinned.rootBone.localToWorldMatrix;
+                }
+                else if (renderer.TryGetComponent<MeshFilter>(out var filter) && filter.sharedMesh != null) local = filter.sharedMesh.bounds;
+                else continue;
+                for (var corner = 0; corner < 8; corner++)
+                {
+                    var sign = new Vector3((corner & 1) == 0 ? -1f : 1f, (corner & 2) == 0 ? -1f : 1f, (corner & 4) == 0 ? -1f : 1f);
+                    var point = matrix.MultiplyPoint3x4(local.center + Vector3.Scale(local.extents, sign));
+                    if (any) bounds.Encapsulate(point);
+                    else bounds = new Bounds(point, Vector3.zero);
+                    any = true;
+                }
+            }
+            return bounds;
+        }
+
+        public static string Describe(GameObject root)
+        {
+            var sb = new StringBuilder();
+            var diagnostics = ModelKit.Diagnose(root);
+            var bounds = Measure(root);
+            var pivot = root.transform.position;
+            var feet = new Vector3(bounds.center.x, bounds.min.y, bounds.center.z);
+            sb.AppendLine($"{Tag} Model report: {root.name}{(EditorUtility.IsPersistent(root) ? " (asset " + AssetDatabase.GetAssetPath(root) + ")" : "")}");
+            sb.AppendLine($"size {bounds.size.x:0.###} x {bounds.size.y:0.###} x {bounds.size.z:0.###} m; pivot is {(pivot - feet).magnitude:0.###} m from the bottom centre " +
+                          $"(offset {pivot - feet}); root scale {root.transform.localScale}{(root.transform.localScale != Vector3.one ? " — not 1: wrap it in a parent rather than scaling in gameplay code" : "")}");
+            sb.AppendLine($"{diagnostics}");
+
+            var materials = new HashSet<Material>();
+            var textures = new HashSet<Texture>();
+            var bones = 0;
+            foreach (var renderer in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (renderer is SkinnedMeshRenderer skinned) bones = Mathf.Max(bones, skinned.bones.Length);
+                foreach (var material in renderer.sharedMaterials)
+                {
+                    if (material == null || !materials.Add(material)) continue;
+                    foreach (var id in material.GetTexturePropertyNameIDs())
+                    {
+                        var texture = material.GetTexture(id);
+                        if (texture != null) textures.Add(texture);
+                    }
+                    sb.AppendLine($"material {material.name}: {material.shader.name}, render queue {material.renderQueue}{(material.enableInstancing ? "" : ", instancing off")}");
+                }
+            }
+            long pixels = 0;
+            var largest = 0;
+            foreach (var texture in textures)
+            {
+                pixels += (long)texture.width * texture.height;
+                largest = Mathf.Max(largest, Mathf.Max(texture.width, texture.height));
+            }
+            sb.AppendLine($"textures: {textures.Count}, largest side {largest} px, {pixels / 1000000f:0.#} megapixels in all");
+
+            var animator = root.GetComponentInChildren<Animator>(true);
+            if (bones > 0 || animator != null)
+            {
+                sb.Append($"rig: {bones} bone(s)");
+                if (animator != null)
+                {
+                    sb.Append($", Animator avatar {(animator.avatar == null ? "none" : animator.avatar.isHuman ? "Humanoid" : "Generic")}{(animator.avatar != null && !animator.avatar.isValid ? " (INVALID)" : "")}");
+                    var controller = animator.runtimeAnimatorController;
+                    sb.Append(controller != null ? $", controller {controller.name} with {controller.animationClips.Length} clip(s)" : ", no controller");
+                }
+                sb.AppendLine();
+            }
+            var assetPath = AssetDatabase.GetAssetPath(PrefabUtility.GetCorrespondingObjectFromOriginalSource(root) ?? root);
+            if (!string.IsNullOrEmpty(assetPath))
+            {
+                var clips = new List<string>();
+                foreach (var sub in AssetDatabase.LoadAllAssetsAtPath(assetPath))
+                    if (sub is AnimationClip clip && !clip.name.StartsWith("__preview__")) clips.Add($"{clip.name} ({clip.length:0.##} s{(clip.isLooping ? ", loops" : "")})");
+                if (clips.Count > 0) sb.AppendLine($"clips in {assetPath}: {string.Join(", ", clips)}");
+            }
+            var colliders = root.GetComponentsInChildren<Collider>(true);
+            var meshColliders = 0;
+            foreach (var collider in colliders)
+                if (collider is MeshCollider) meshColliders++;
+            sb.AppendLine($"colliders: {colliders.Length}{(meshColliders > 0 ? $" ({meshColliders} mesh collider(s) — prefer a primitive proxy for anything that moves)" : "")}" +
+                          $"{(colliders.Length == 0 ? " — add a collision proxy if gameplay touches it" : "")}");
+            var lod = root.GetComponentInChildren<LODGroup>(true);
+            sb.Append(lod != null ? $"LOD: {lod.lodCount} level(s)" : "LOD: none");
+            return sb.ToString();
+        }
+    }
+}

@@ -1,0 +1,174 @@
+using Game.Core;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace Game.Core.Editor
+{
+    /// <summary>
+    /// Tools › Game › Build Greybox Slice: a first playable in the open scene, in one step — an arena, a player
+    /// that runs, dashes and jumps, eight things to collect, a follow camera with shake, and the run's rules (collect
+    /// them all to win). Grey boxes on purpose: prove the loop first, then replace each piece with the real game.
+    /// Everything it makes sits under one "Greybox" object, so it is removed, or redone, in one go.
+    /// </summary>
+    public static class GreyboxSlice
+    {
+        const string MaterialFolder = "Assets/Game/Materials";
+        const float HalfWidth = 11f;
+        const float HalfDepth = 7f;
+        const float WallHeight = 3f;
+
+        [MenuItem("Tools/Game/Build Greybox Slice")]
+        public static void Build()
+        {
+            var old = GameObject.Find("Greybox");
+            if (old != null) Undo.DestroyObjectImmediate(old);
+
+            var root = new GameObject("Greybox");
+            Undo.RegisterCreatedObjectUndo(root, "Build Greybox Slice");
+
+            var floor = Material("Greybox Floor", new Color(0.16f, 0.17f, 0.14f), 0.28f);
+            var rail = Material("Greybox Rail", new Color(0.85f, 0.31f, 0.21f), 0.48f);
+            var body = Material("Greybox Player", new Color(0.96f, 0.73f, 0.29f), 0.52f);
+            var accent = Material("Greybox Accent", new Color(0.28f, 0.73f, 0.65f), 0.68f);
+
+            // Rules.
+            var rules = new GameObject("Game");
+            rules.transform.SetParent(root.transform);
+            rules.AddComponent<InputReader>();
+            var flow = rules.AddComponent<GameFlow>();
+            rules.AddComponent<FeelDirector>();
+
+            // Arena: a floor and four rails. Box colliders, never the render mesh. The rails look low so the camera
+            // sees over them, but their colliders are walls: a jump clears a low rail, and a CharacterController
+            // pushed against a low box can creep on top of it — either way the player is out of the level.
+            var arena = new GameObject("Arena");
+            arena.transform.SetParent(root.transform);
+            Box("Floor", arena.transform, new Vector3(0f, -0.25f, 0f), new Vector3(HalfWidth * 2f, 0.5f, HalfDepth * 2f), floor);
+            Rail("Rail North", arena.transform, new Vector3(0f, 0.28f, HalfDepth + 0.24f), new Vector3(HalfWidth * 2f + 1f, 0.55f, 0.42f), rail);
+            Rail("Rail South", arena.transform, new Vector3(0f, 0.28f, -HalfDepth - 0.24f), new Vector3(HalfWidth * 2f + 1f, 0.55f, 0.42f), rail);
+            Rail("Rail West", arena.transform, new Vector3(-HalfWidth - 0.24f, 0.28f, 0f), new Vector3(0.42f, 0.55f, HalfDepth * 2f + 1f), rail);
+            Rail("Rail East", arena.transform, new Vector3(HalfWidth + 0.24f, 0.28f, 0f), new Vector3(0.42f, 0.55f, HalfDepth * 2f + 1f), rail);
+
+            // Player: the controller on the root, the look on a child that feel can squash.
+            var player = new GameObject("Player") { tag = "Player" };
+            player.transform.SetParent(root.transform);
+            player.transform.position = new Vector3(0f, 0.05f, 0f);
+            var controller = player.AddComponent<CharacterController>();
+            controller.height = 1.34f;
+            controller.radius = 0.38f;
+            controller.center = new Vector3(0f, 0.67f, 0f);
+            var motor = player.AddComponent<PlayerMotor>();
+            var visual = new GameObject("Visual");
+            visual.transform.SetParent(player.transform, false);
+            var capsule = Primitive(PrimitiveType.Capsule, "Body", visual.transform, new Vector3(0f, 0.67f, 0f), new Vector3(0.76f, 0.67f, 0.76f), body);
+            capsule.GetComponent<Renderer>().shadowCastingMode = ShadowCastingMode.On;
+            Primitive(PrimitiveType.Cube, "Nose", visual.transform, new Vector3(0f, 0.75f, 0.42f), new Vector3(0.22f, 0.22f, 0.4f), accent);
+            motor.visual = visual.transform;
+
+            // Things to collect.
+            var pickups = new GameObject("Pickups");
+            pickups.transform.SetParent(root.transform);
+            var spots = new[]
+            {
+                new Vector2(-8f, 4f), new Vector2(-3f, 5f), new Vector2(3f, 4.8f), new Vector2(8f, 3f),
+                new Vector2(-7.5f, -3.5f), new Vector2(-1.5f, -4.7f), new Vector2(4.5f, -3.8f), new Vector2(8.2f, -1.4f),
+            };
+            for (var i = 0; i < spots.Length; i++)
+            {
+                var pickup = new GameObject($"Pickup {i + 1}");
+                pickup.transform.SetParent(pickups.transform);
+                pickup.transform.position = new Vector3(spots[i].x, 0.8f, spots[i].y);
+                var gem = Primitive(PrimitiveType.Sphere, "Visual", pickup.transform, Vector3.zero, Vector3.one * 0.7f, accent);
+                gem.transform.localPosition = Vector3.zero;
+                pickup.AddComponent<Pickup>().visual = gem.transform;
+            }
+            flow.targetScore = spots.Length;
+
+            // Camera: the scene's main camera if it has one.
+            var camera = Camera.main;
+            if (camera == null)
+            {
+                var cameraObject = new GameObject("Main Camera") { tag = "MainCamera" };
+                Undo.RegisterCreatedObjectUndo(cameraObject, "Build Greybox Slice");
+                camera = cameraObject.AddComponent<Camera>();
+                cameraObject.AddComponent<AudioListener>();
+            }
+            else
+                Undo.RecordObject(camera, "Build Greybox Slice");
+            camera.fieldOfView = 48f;
+            var follow = camera.GetComponent<FollowCamera>();
+            if (follow == null) follow = Undo.AddComponent<FollowCamera>(camera.gameObject);
+            follow.target = player.transform;
+            if (camera.GetComponent<FeelCamera>() == null) Undo.AddComponent<FeelCamera>(camera.gameObject);
+            Undo.RecordObject(camera.transform, "Build Greybox Slice");
+            camera.transform.position = player.transform.position + follow.offset;
+            camera.transform.rotation = Quaternion.LookRotation(player.transform.position + follow.lookOffset - camera.transform.position);
+            motor.viewCamera = camera.transform;
+
+            // A sun, if the scene has no light at all.
+            if (Object.FindAnyObjectByType<Light>() == null)
+            {
+                var sun = new GameObject("Sun");
+                sun.transform.SetParent(root.transform);
+                sun.transform.rotation = Quaternion.Euler(52f, -38f, 0f);
+                var light = sun.AddComponent<Light>();
+                light.type = LightType.Directional;
+                light.color = new Color(1f, 0.95f, 0.75f);
+                light.intensity = 1.3f;
+                light.shadows = LightShadows.Soft;
+            }
+
+            EditorSceneManager.MarkSceneDirty(root.scene);
+            Selection.activeGameObject = root;
+            Debug.Log($"Greybox slice built: arena {HalfWidth * 2f:0} x {HalfDepth * 2f:0} m, a Player (WASD or left stick to run, Shift or B to dash, Space or A to jump), " +
+                      $"{spots.Length} pickups (collect them all to win), a follow camera with shake, GameFlow + InputReader + FeelDirector on \"Game\". Materials in {MaterialFolder}/.");
+        }
+
+        static GameObject Box(string name, Transform parent, Vector3 position, Vector3 size, Material material) =>
+            Primitive(PrimitiveType.Cube, name, parent, position, size, material, true);
+
+        static void Rail(string name, Transform parent, Vector3 position, Vector3 size, Material material)
+        {
+            var collider = Box(name, parent, position, size, material).GetComponent<BoxCollider>();
+            // In the box's own space it is one unit tall: the bottom stays where it is, the top goes up to WallHeight.
+            var tall = WallHeight / size.y;
+            collider.size = new Vector3(1f, tall, 1f);
+            collider.center = new Vector3(0f, (tall - 1f) * 0.5f, 0f);
+        }
+
+        static GameObject Primitive(PrimitiveType type, string name, Transform parent, Vector3 localPosition, Vector3 scale, Material material, bool keepCollider = false)
+        {
+            var go = GameObject.CreatePrimitive(type);
+            go.name = name;
+            go.transform.SetParent(parent, false);
+            go.transform.localPosition = localPosition;
+            go.transform.localScale = scale;
+            go.GetComponent<Renderer>().sharedMaterial = material;
+            if (!keepCollider) Object.DestroyImmediate(go.GetComponent<Collider>());
+            return go;
+        }
+
+        /// <summary>A lit material for the project's render pipeline, saved as an asset (found again on a rebuild).</summary>
+        static Material Material(string name, Color color, float smoothness)
+        {
+            var path = $"{MaterialFolder}/{name}.mat";
+            var material = AssetDatabase.LoadAssetAtPath<Material>(path);
+            if (material != null) return material;
+
+            var pipeline = GraphicsSettings.currentRenderPipeline;
+            var shaderName = pipeline == null ? "Standard" : pipeline.GetType().Name.Contains("HDRenderPipeline") ? "HDRP/Lit" : "Universal Render Pipeline/Lit";
+            var shader = Shader.Find(shaderName);
+            if (shader == null) shader = Shader.Find("Standard");
+            material = new Material(shader) { color = color };
+            if (material.HasProperty("_Smoothness")) material.SetFloat("_Smoothness", smoothness);
+            if (material.HasProperty("_Glossiness")) material.SetFloat("_Glossiness", smoothness);
+
+            if (!AssetDatabase.IsValidFolder("Assets/Game")) AssetDatabase.CreateFolder("Assets", "Game");
+            if (!AssetDatabase.IsValidFolder(MaterialFolder)) AssetDatabase.CreateFolder("Assets/Game", "Materials");
+            AssetDatabase.CreateAsset(material, path);
+            return material;
+        }
+    }
+}

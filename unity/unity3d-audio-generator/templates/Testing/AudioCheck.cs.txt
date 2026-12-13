@@ -1,0 +1,462 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using Game.Testing;
+using UnityEngine;
+
+namespace Game.Audio
+{
+    /// <summary>
+    /// A play test for the game's audio: every clip the <see cref="AudioDirector"/> holds is measured, and the
+    /// director's rules are exercised — one listener, voice caps, cooldowns, volume and mute, pause, loops that do
+    /// not stack, music that crossfades to one track, ducking, and StopAll.
+    ///
+    /// It proves that sound exists, plays and is in range. It cannot prove that anything sounds good: nothing here
+    /// listens. A person has to.
+    ///
+    /// Put it on the QA object (tagged EditorOnly) and run play_test with captures: 0. Only one TestRun component
+    /// may be enabled for a run.
+    /// </summary>
+    public class AudioCheck : TestRun
+    {
+        [Tooltip("The cue to play again and again for the voice-cap check. Empty: the one-shot cue with the longest clip.")]
+        public string spamCue = "";
+
+        [Tooltip("A clip whose RMS level is under this is treated as silent.")]
+        public float silenceRms = 0.003f;
+
+        [Tooltip("The share of samples allowed at full scale before a clip counts as clipped.")]
+        public float clippedShare = 0.001f;
+
+        [Tooltip("Baked clips are checked against the lengths recorded here.")]
+        public string manifestPath = "Assets/Audio/audio-manifest.json";
+
+        [Tooltip("One INFO line per clip. Off: only the checks.")]
+        public bool everyClip = true;
+
+        public bool checkMusic = true;
+
+        readonly Dictionary<AudioClip, float> askedLength = new Dictionary<AudioClip, float>();
+        readonly Dictionary<string, ManifestClip> baked = new Dictionary<string, ManifestClip>();
+        int measured;
+        int unread;
+
+        protected override IEnumerator Run()
+        {
+            var director = AudioDirector.Instance;
+            if (!Check(director != null, "an AudioDirector is in the scene", "none found: add one to the first scene")) yield break;
+
+            var listeners = AudioDirector.ListenerCount();
+            Check(listeners == 1, "exactly one AudioListener", $"{listeners} enabled listeners in the loaded scenes");
+
+            var config = AudioSettings.GetConfiguration();
+            Info($"audio: outputHz={AudioSettings.outputSampleRate} speakers={config.speakerMode} realVoices={config.numRealVoices} " +
+                 $"pool={director.voices} cues={director.cues.Count} musicStates={director.music.Count}");
+
+            ReadExpectations();
+
+            // ─── the clips ───────────────────────────────────────────────────────
+            foreach (var cue in director.cues)
+            {
+                if (cue == null || string.IsNullOrEmpty(cue.id))
+                {
+                    Fail("every cue has an id");
+                    continue;
+                }
+                var problems = new List<string>();
+                var count = 0;
+                if (cue.clips != null)
+                {
+                    foreach (var clip in cue.clips)
+                    {
+                        if (clip == null)
+                        {
+                            problems.Add("an empty clip slot");
+                            continue;
+                        }
+                        count++;
+                        yield return Load(clip);
+                        Inspect(clip, cue.loop, cue.bus, 0f, problems);
+                    }
+                }
+                if (count == 0) problems.Add("no clips");
+                Check(problems.Count == 0, $"cue {cue.id}: {count} clip(s) present, audible, unclipped{(cue.loop ? ", seamless" : "")}", string.Join("; ", problems));
+            }
+
+            foreach (var state in director.music)
+            {
+                if (state == null || string.IsNullOrEmpty(state.id)) continue;
+                var problems = new List<string>();
+                if (state.loop == null) problems.Add("no loop clip");
+                else
+                {
+                    yield return Load(state.loop);
+                    Inspect(state.loop, true, AudioBus.Music, state.bpm, problems);
+                }
+                if (state.intro != null)
+                {
+                    yield return Load(state.intro);
+                    Inspect(state.intro, false, AudioBus.Music, 0f, problems);
+                }
+                Check(problems.Count == 0, $"music {state.id}: present, audible, unclipped, seamless", string.Join("; ", problems));
+            }
+            Info($"clips: measured={measured} notReadable={unread}");
+
+            var bank = Find<ProceduralAudioBank>();
+            if (bank != null) Info($"bank: made={bank.Made.Count} buildMs={Num(bank.BuildMilliseconds)}");
+
+            var stray = 0;
+            foreach (var source in Resources.FindObjectsOfTypeAll<AudioSource>())
+                if (source != null && source.gameObject.scene.IsValid() && source.gameObject.activeInHierarchy && !source.transform.IsChildOf(director.transform))
+                    stray++;
+            Info($"sources outside the director: {stray}");
+
+            // ─── the rules ───────────────────────────────────────────────────────
+            // The test moves volumes about; with saving off the player's stored settings stay as they were.
+            var saving = director.saveVolumes;
+            director.saveVolumes = false;
+            var wasMuted = director.Muted;
+            var volumes = new float[6];
+            for (var bus = 0; bus < volumes.Length; bus++)
+            {
+                volumes[bus] = director.GetVolume((AudioBus)bus);
+                director.SetVolume((AudioBus)bus, 1f);
+            }
+            director.Muted = false;
+            var music = director.Music;
+            var loopsPlaying = new List<string>();
+            foreach (var cue in director.cues)
+                if (cue != null && cue.loop && director.ActiveVoices(cue.id) > 0)
+                    loopsPlaying.Add(cue.id);
+
+            yield return VoiceRules(director);
+            yield return VolumeAndPause(director);
+            yield return LoopRules(director);
+            if (checkMusic) yield return MusicRules(director);
+
+            director.StopAll();
+            yield return null;
+            Check(director.ActiveVoices() == 0 && director.MusicTracksPlaying == 0, "StopAll leaves nothing playing",
+                $"voices={director.ActiveVoices()} musicTracks={director.MusicTracksPlaying}");
+
+            TimelineRule();
+
+            // Leave the game as it was found.
+            for (var bus = 0; bus < volumes.Length; bus++) director.SetVolume((AudioBus)bus, volumes[bus]);
+            director.Muted = wasMuted;
+            director.saveVolumes = saving;
+            if (!string.IsNullOrEmpty(music)) director.SetMusic(music, 0.3f);
+            foreach (var id in loopsPlaying) director.Play(id);
+        }
+
+        // ─── measuring ───────────────────────────────────────────────────────────
+
+        static T Find<T>() where T : Component
+        {
+            foreach (var found in Resources.FindObjectsOfTypeAll<T>())
+                if (found != null && found.gameObject.scene.IsValid() && found.gameObject.activeInHierarchy)
+                    return found;
+            return null;
+        }
+
+        void ReadExpectations()
+        {
+            askedLength.Clear();
+            baked.Clear();
+            var bank = Find<ProceduralAudioBank>();
+            if (bank != null)
+                foreach (var made in bank.Made)
+                    if (made.clip != null && made.seconds > 0f)
+                        askedLength[made.clip] = made.seconds;
+
+            try
+            {
+                if (!string.IsNullOrEmpty(manifestPath) && File.Exists(manifestPath))
+                {
+                    var manifest = JsonUtility.FromJson<AudioManifest>(File.ReadAllText(manifestPath));
+                    if (manifest != null && manifest.clips != null)
+                        foreach (var clip in manifest.clips)
+                            if (!string.IsNullOrEmpty(clip.path))
+                                baked[Path.GetFileNameWithoutExtension(clip.path)] = clip;
+                    Info($"manifest: {manifestPath} clips={baked.Count}");
+                }
+            }
+            catch (Exception e)
+            {
+                Info($"manifest: {manifestPath} could not be read ({e.GetType().Name})");
+            }
+        }
+
+        IEnumerator Load(AudioClip clip)
+        {
+            if (clip.loadState == AudioDataLoadState.Unloaded && clip.loadType != AudioClipLoadType.Streaming) clip.LoadAudioData();
+            yield return Until(() => clip.loadState != AudioDataLoadState.Loading, 3f);
+        }
+
+        void Inspect(AudioClip clip, bool loop, AudioBus bus, float bpm, List<string> problems)
+        {
+            var seconds = clip.length;
+            var facts = $"clip {clip.name}: seconds={Num(seconds)} ch={clip.channels} hz={clip.frequency} load={clip.loadType}";
+            var notes = new List<string>();
+
+            // The length that was asked for, or that the baker recorded.
+            baked.TryGetValue(clip.name, out var record);
+            var expected = askedLength.TryGetValue(clip, out var asked) ? asked : record != null ? record.seconds : 0f;
+            if (expected > 0f && Mathf.Abs(seconds - expected) > 0.05f)
+                problems.Add($"{clip.name} is {Num(seconds)} s, expected {Num(expected)} s");
+            if (loop && bpm > 0f)
+            {
+                var beats = seconds * bpm / 60f;
+                facts += $" beats={Num(beats)}";
+                if (Mathf.Abs(beats - Mathf.Round(beats)) > 0.02f)
+                    problems.Add($"{clip.name} is {Num(beats)} beats at {Num(bpm)} bpm: a loop must be a whole number of beats");
+            }
+
+            // The usual lengths: outside them is a note for the report, not a failure.
+            if (!loop && bus == AudioBus.Ui && seconds > 0.8f) notes.Add("long for a UI sound (0.8 s at most)");
+            if (!loop && bus == AudioBus.Sfx && seconds > 2.5f) notes.Add("long for an effect (usually 0.5 to 2.5 s)");
+            if (loop && bus == AudioBus.Ambience && (seconds < 8f || seconds > 30f)) notes.Add("ambience loops are usually 8 to 30 s");
+            if (loop && bus == AudioBus.Music && seconds < 30f) notes.Add("short for music heard for minutes (30 to 90 s)");
+
+            if (!Read(clip, out var data, out var why))
+            {
+                unread++;
+                facts += $" — not measured: {why}";
+                if (record != null) facts += $"; when baked peak={Num(record.peak)} rms={Num(record.rms)}";
+            }
+            else
+            {
+                measured++;
+                var stats = Synth.Measure(data, clip.channels, clip.frequency);
+                facts += $" peak={Num(stats.peak)} peakDb={Num(stats.PeakDb)} rms={Num(stats.rms)} rmsDb={Num(stats.RmsDb)} dc={Num(stats.dc)} " +
+                         $"clipped={Num(stats.clippedShare * 100f)}%";
+                if (stats.rms < silenceRms) problems.Add($"{clip.name} is silent (rms {Num(stats.rms)})");
+                if (stats.peak > 1f || stats.clippedShare > clippedShare)
+                    problems.Add($"{clip.name} clips (peak {Num(stats.peak)}, {Num(stats.clippedShare * 100f)}% of samples at full scale)");
+                if (Mathf.Abs(stats.dc) > 0.02f) notes.Add($"sits off centre (dc {Num(stats.dc)})");
+                if (loop)
+                {
+                    var seam = AudioMeasure.Loop(data, clip.channels, clip.frequency);
+                    facts += $" seamStep={Num(seam.seamStep)} largestStep={Num(seam.largestStep)} headRms={Num(seam.headRms)} tailRms={Num(seam.tailRms)}";
+                    if (seam.Clicks) problems.Add($"{clip.name} clicks at the loop seam (step {Num(seam.seamStep)}, {Num(seam.largestStep)} inside the clip)");
+                    if (seam.Fades) problems.Add($"{clip.name} fades or gaps at an end (head rms {Num(seam.headRms)}, tail rms {Num(seam.tailRms)})");
+                }
+            }
+
+            if (notes.Count > 0) facts += " note=" + string.Join(", ", notes);
+            if (everyClip || notes.Count > 0) Info(facts);
+        }
+
+        static bool Read(AudioClip clip, out float[] data, out string why)
+        {
+            data = null;
+            if (clip.loadType == AudioClipLoadType.CompressedInMemory || clip.loadType == AudioClipLoadType.Streaming)
+            {
+                why = $"{clip.loadType} keeps it encoded in Play mode";
+                return false;
+            }
+            if (clip.loadState != AudioDataLoadState.Loaded)
+            {
+                why = $"its data is {clip.loadState}";
+                return false;
+            }
+            var count = (long)clip.samples * clip.channels;
+            if (count <= 0 || count > 16000000)
+            {
+                why = count <= 0 ? "it is empty" : "it is too long to read in one piece";
+                return false;
+            }
+            data = new float[count];
+            if (!clip.GetData(data, 0))
+            {
+                data = null;
+                why = "its samples could not be read";
+                return false;
+            }
+            why = null;
+            return true;
+        }
+
+        static float Longest(AudioCue cue)
+        {
+            var longest = 0f;
+            if (cue.clips != null)
+                foreach (var clip in cue.clips)
+                    if (clip != null)
+                        longest = Mathf.Max(longest, clip.length);
+            return longest;
+        }
+
+        // ─── the rules, one at a time ────────────────────────────────────────────
+
+        IEnumerator VoiceRules(AudioDirector director)
+        {
+            AudioCue cue = null;
+            if (!string.IsNullOrEmpty(spamCue)) cue = director.Find(spamCue);
+            if (cue == null)
+                foreach (var candidate in director.cues)
+                    if (candidate != null && !candidate.loop && candidate.bus != AudioBus.Music && Longest(candidate) > (cue == null ? 0f : Longest(cue)))
+                        cue = candidate;
+            if (cue == null)
+            {
+                Info("no one-shot cue with a clip: the voice checks were skipped");
+                yield break;
+            }
+
+            director.StopAll(false);
+            yield return RealSeconds(cue.cooldown + 0.05f);
+
+            var source = director.Play(cue.id);
+            Check(source != null && source.isPlaying, $"playing \"{cue.id}\" starts a voice", source == null ? "Play returned nothing" : "the source is not playing");
+
+            var before = director.ActiveVoices(cue.id);
+            for (var i = 0; i < 20; i++) director.Play(cue.id);
+            var after = director.ActiveVoices(cue.id);
+            if (cue.cooldown > 0f) Check(after <= before, "20 more plays in the same frame add no voices", $"{before} voices became {after}");
+            else Check(after <= cue.maxVoices, "20 more plays in the same frame stay under the cap", $"{after} voices, cap {cue.maxVoices}");
+
+            var most = after;
+            var plays = cue.maxVoices + 4;
+            for (var i = 0; i < plays; i++)
+            {
+                yield return RealSeconds(cue.cooldown + 0.02f);
+                director.Play(cue.id);
+                most = Mathf.Max(most, director.ActiveVoices(cue.id));
+            }
+            Check(most <= cue.maxVoices, $"the voice cap holds for \"{cue.id}\"", $"{most} voices at once, cap {cue.maxVoices}");
+            Check(director.ActiveVoices() <= director.voices, "voices stay inside the pool", $"{director.ActiveVoices()} voices, pool {director.voices}");
+            Info($"voices: cue={cue.id} clipSeconds={Num(Longest(cue))} plays={plays + 21} mostAtOnce={most} cap={cue.maxVoices} cooldown={Num(cue.cooldown)}");
+            director.Stop(cue.id);
+        }
+
+        IEnumerator VolumeAndPause(AudioDirector director)
+        {
+            // Needs a sound that lasts through the check: a loop, or a one-shot of a second and a half or more.
+            AudioCue cue = null;
+            foreach (var candidate in director.cues)
+            {
+                if (candidate == null || candidate.bus == AudioBus.Ui || candidate.bus == AudioBus.Music || candidate.volume <= 0f) continue;
+                if (Longest(candidate) <= 0f) continue;
+                if (candidate.loop || Longest(candidate) >= 1.5f)
+                {
+                    cue = candidate;
+                    if (candidate.loop) break;
+                }
+            }
+            if (cue == null)
+            {
+                Info("no loop or long sound outside UI and music: the volume, mute and pause checks were skipped");
+                yield break;
+            }
+
+            director.Stop(cue.id);
+            yield return RealSeconds(cue.cooldown + 0.05f);
+            var source = director.Play(cue.id);
+            if (!Check(source != null && source.isPlaying, $"\"{cue.id}\" plays for the volume checks")) yield break;
+            yield return null;
+
+            director.SetVolume(cue.bus, 0f);
+            yield return null;
+            Check(source.volume <= 0.0001f, $"{cue.bus} volume 0 silences a playing sound", $"source volume {Num(source.volume)}");
+            director.SetVolume(cue.bus, 1f);
+
+            director.Muted = true;
+            yield return null;
+            var whileMuted = source.volume;
+            director.Muted = false;
+            yield return null;
+            Check(whileMuted <= 0.0001f && source.volume > 0f, "mute silences a playing sound and unmute brings it back",
+                $"muted {Num(whileMuted)}, after {Num(source.volume)}");
+
+            if (!source.isPlaying)
+            {
+                Info($"\"{cue.id}\" ended before the pause check: skipped");
+                yield break;
+            }
+            director.SetPaused(true);
+            var heldAt = source.timeSamples;
+            yield return RealSeconds(0.25f);
+            Check(!source.isPlaying && source.timeSamples == heldAt && director.ActiveVoices(cue.id) >= 1, "pause holds a playing sound in place",
+                $"playing={source.isPlaying} moved={source.timeSamples - heldAt} samples");
+            director.SetPaused(false);
+            yield return null;
+            Check(source.isPlaying, "resume carries the sound on");
+            director.Stop(cue.id);
+        }
+
+        IEnumerator LoopRules(AudioDirector director)
+        {
+            var tried = 0;
+            foreach (var cue in director.cues)
+            {
+                if (cue == null || !cue.loop || Longest(cue) <= 0f || tried >= 3) continue;
+                tried++;
+                director.Stop(cue.id);
+                yield return RealSeconds(cue.cooldown + 0.05f);
+                var first = director.Play(cue.id);
+                var second = director.Play(cue.id);
+                yield return null;
+                var third = director.Play(cue.id);
+                Check(first != null && first == second && first == third && director.ActiveVoices(cue.id) == 1,
+                    $"loop \"{cue.id}\" asked for three times plays once", $"{director.ActiveVoices(cue.id)} voices");
+                director.Stop(cue.id);
+                Check(director.ActiveVoices(cue.id) == 0, $"stop ends loop \"{cue.id}\"");
+            }
+            if (tried == 0) Info("no looping cues: the loop checks were skipped");
+        }
+
+        IEnumerator MusicRules(AudioDirector director)
+        {
+            var states = director.music.FindAll(m => m != null && !string.IsNullOrEmpty(m.id) && m.loop != null);
+            if (states.Count == 0)
+            {
+                Info("no music states: the music checks were skipped");
+                yield break;
+            }
+
+            var a = states[0].id;
+            director.SetMusic(a, 0.2f);
+            yield return RealSeconds(0.6f);
+            Check(director.Music == a && director.MusicTracksPlaying == 1, $"music \"{a}\" plays as one track",
+                $"state=\"{director.Music}\" tracks={director.MusicTracksPlaying}");
+
+            for (var i = 0; i < 5; i++) director.SetMusic(a, 0.2f);
+            yield return RealSeconds(0.1f);
+            Check(director.MusicTracksPlaying == 1, "asking for the music that is playing does not restart or stack it", $"tracks={director.MusicTracksPlaying}");
+
+            if (states.Count > 1)
+            {
+                var b = states[1].id;
+                director.SetMusic(b, 0.3f);
+                yield return null;
+                var during = director.MusicTracksPlaying;
+                yield return RealSeconds(0.9f);
+                Check(during <= 2 && director.MusicTracksPlaying == 1 && director.Music == b, $"the crossfade to \"{b}\" ends with one track",
+                    $"during={during} after={director.MusicTracksPlaying} state=\"{director.Music}\"");
+            }
+            else Info("one music state: the crossfade check was skipped");
+
+            director.Duck(0.6f, 0.02f, 0.3f, 0.2f);
+            yield return RealSeconds(0.15f);
+            var low = director.DuckGain;
+            yield return RealSeconds(0.9f);
+            Check(low < 0.7f && director.DuckGain > 0.95f, "ducking pulls the music down and lets it back", $"low={Num(low)} after={Num(director.DuckGain)}");
+        }
+
+        void TimelineRule()
+        {
+            var timeline = new CueTimeline();
+            timeline.Add("charge", 0f);
+            timeline.Add("launch", 0.1f);
+            timeline.Add("impact", 0.2f);
+            var fired = new List<string>();
+            for (var frame = 0; frame <= 18; frame++) timeline.Advance(frame / 60f, fired.Add);
+            var inOrder = fired.Count == 3 && fired[0] == "charge" && fired[1] == "launch" && fired[2] == "impact";
+            var rewind = timeline.Advance(0.05f, fired.Add);   // backwards: a jump
+            var skip = timeline.Advance(5f, fired.Add);        // far ahead: a jump
+            Check(inOrder && !rewind && !skip && fired.Count == 3, "timeline cues fire once as time crosses them, never on a jump",
+                $"fired {string.Join(",", fired)}; rewind={rewind} skip={skip}");
+        }
+    }
+}

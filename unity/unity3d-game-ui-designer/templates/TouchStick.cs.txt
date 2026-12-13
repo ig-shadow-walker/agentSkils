@@ -1,0 +1,140 @@
+using System;
+using UnityEngine;
+using UnityEngine.EventSystems;
+
+namespace Game.UI
+{
+    /// <summary>
+    /// A thumb stick for touch screens. It takes its pointer from the EventSystem, so it works with the Input
+    /// System package and the old Input Manager alike, with a mouse in the Editor, and with several fingers down at
+    /// once. <see cref="Value"/> is the direction (length 0–1) the game reads as movement or aim, the same value a
+    /// keyboard or gamepad would give it.
+    ///
+    /// The stick lets go whenever the finger can no longer be trusted: pointer up, the object or the app being
+    /// disabled, paused or unfocused. A control that misses one of those stays stuck down.
+    /// </summary>
+    [RequireComponent(typeof(RectTransform))]
+    public class TouchStick : MonoBehaviour, IPointerDownHandler, IDragHandler, IPointerUpHandler
+    {
+        [Tooltip("The part that follows the thumb. Anchored to the centre of this rect.")]
+        public RectTransform handle;
+
+        [Tooltip("The ring the handle moves in; it jumps to the thumb when Floating is on. Anchored to the centre.")]
+        public RectTransform ring;
+
+        [Tooltip("How far the handle travels, in canvas units. 0 = a quarter of this rect's shorter side.")]
+        public float radius;
+
+        [Range(0f, 0.9f)] public float deadZone = 0.15f;
+
+        [Tooltip("The stick centres where the thumb lands, anywhere in this rect: thumbs do not find a fixed spot without looking.")]
+        public bool floating = true;
+
+        /// <summary>Direction and strength, length 0–1, dead zone taken out.</summary>
+        public Vector2 Value { get; private set; }
+
+        public bool Held { get; private set; }
+
+        public event Action<Vector2> Changed;
+
+        const int NoPointer = int.MinValue;
+        int pointer = NoPointer;
+        Vector2 origin;
+        Vector2 handleHome, ringHome;
+        bool homed;
+
+        public float Radius
+        {
+            get
+            {
+                if (radius > 0f) return radius;
+                var size = ((RectTransform)transform).rect.size;
+                return Mathf.Max(8f, Mathf.Min(size.x, size.y) * 0.25f);
+            }
+        }
+
+        void Awake()
+        {
+            Home();
+        }
+
+        void Home()
+        {
+            if (homed) return;
+            homed = true;
+            if (handle != null) handleHome = handle.anchoredPosition;
+            if (ring != null) ringHome = ring.anchoredPosition;
+        }
+
+        public void OnPointerDown(PointerEventData eventData)
+        {
+            if (Held) return; // a second finger on the same stick
+            Home();
+            Held = true;
+            pointer = eventData.pointerId;
+            origin = floating ? FromCentre(eventData) : Vector2.zero;
+            if (ring != null) ring.anchoredPosition = ringHome + origin;
+            Move(eventData);
+        }
+
+        public void OnDrag(PointerEventData eventData)
+        {
+            if (Held && eventData.pointerId == pointer) Move(eventData);
+        }
+
+        public void OnPointerUp(PointerEventData eventData)
+        {
+            if (eventData.pointerId == pointer) Release();
+        }
+
+        /// <summary>Lets go: back to centre, value zero.</summary>
+        public void Release()
+        {
+            var was = Value;
+            Held = false;
+            pointer = NoPointer;
+            Value = Vector2.zero;
+            if (homed)
+            {
+                if (handle != null) handle.anchoredPosition = handleHome;
+                if (ring != null) ring.anchoredPosition = ringHome;
+            }
+            if (was != Vector2.zero) Changed?.Invoke(Value);
+        }
+
+        void OnDisable()
+        {
+            Release();
+        }
+
+        void OnApplicationFocus(bool focused)
+        {
+            if (!focused) Release();
+        }
+
+        void OnApplicationPause(bool paused)
+        {
+            if (paused) Release();
+        }
+
+        void Move(PointerEventData eventData)
+        {
+            var reach = Radius;
+            var raw = Vector2.ClampMagnitude((FromCentre(eventData) - origin) / reach, 1f);
+            if (handle != null) handle.anchoredPosition = handleHome + origin + raw * reach;
+            var length = raw.magnitude;
+            var next = length <= deadZone ? Vector2.zero : raw / length * ((length - deadZone) / (1f - deadZone));
+            if (next == Value) return;
+            Value = next;
+            Changed?.Invoke(Value);
+        }
+
+        /// <summary>The pointer in this rect's own units, measured from the rect's centre.</summary>
+        Vector2 FromCentre(PointerEventData eventData)
+        {
+            var rect = (RectTransform)transform;
+            RectTransformUtility.ScreenPointToLocalPointInRectangle(rect, eventData.position, eventData.pressEventCamera, out var local);
+            return local - rect.rect.center;
+        }
+    }
+}

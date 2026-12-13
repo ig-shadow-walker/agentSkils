@@ -1,0 +1,30 @@
+{
+  "sampleRate": 44100,
+  "variation": 0.5,
+  "importFolders": ["Assets/Audio"],
+  "sounds": [
+    { "id": "jump", "preset": "Jump", "pitch": 1.0, "length": 1.0, "seed": 1, "variants": 3, "bus": "Sfx", "volume": 0.9 },
+    { "id": "land", "preset": "Land", "pitch": 1.0, "length": 1.0, "seed": 2, "variants": 3, "bus": "Sfx", "volume": 0.9 },
+    { "id": "pickup", "preset": "Pickup", "pitch": 1.0, "length": 1.0, "seed": 3, "variants": 3, "bus": "Sfx", "volume": 0.85 },
+    { "id": "hit", "preset": "Hit", "pitch": 1.0, "length": 1.0, "seed": 4, "variants": 4, "bus": "Sfx", "volume": 1.0 },
+    { "id": "hurt", "preset": "Hurt", "pitch": 1.0, "length": 1.0, "seed": 5, "variants": 2, "bus": "Sfx", "volume": 1.0 },
+    { "id": "fail", "preset": "Fail", "pitch": 1.0, "length": 1.0, "seed": 6, "variants": 1, "bus": "Sfx", "volume": 0.9 },
+    { "id": "ui-hover", "preset": "UiHover", "pitch": 1.0, "length": 1.0, "seed": 7, "variants": 1, "bus": "Ui", "volume": 0.5 },
+    { "id": "ui-confirm", "preset": "UiConfirm", "pitch": 1.0, "length": 1.0, "seed": 8, "variants": 1, "bus": "Ui", "volume": 0.6 },
+    { "id": "ui-cancel", "preset": "UiCancel", "pitch": 1.0, "length": 1.0, "seed": 9, "variants": 1, "bus": "Ui", "volume": 0.6 }
+  ],
+  "ambience": [
+    { "id": "wind", "kind": "Wind", "seconds": 12, "seed": 1, "volume": 0.35 }
+  ],
+  "music": [
+    {
+      "id": "gameplay", "bpm": 120, "bars": 16, "beatsPerBar": 4, "rootMidi": 45, "scale": "Minor",
+      "progression": [0, 5, 3, 4], "energy": 0.7, "drums": true, "bass": true, "pad": true, "arp": true,
+      "swing": 0, "seed": 1, "volume": 0.7
+    }
+  ],
+  "stingers": [
+    { "id": "win", "kind": "Win", "rootMidi": 57, "seed": 1 },
+    { "id": "lose", "kind": "Lose", "rootMidi": 57, "seed": 1 }
+  ]
+}

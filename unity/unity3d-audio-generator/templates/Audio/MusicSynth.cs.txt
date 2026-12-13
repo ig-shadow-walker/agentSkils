@@ -1,0 +1,373 @@
+using System;
+using UnityEngine;
+
+namespace Game.Audio
+{
+    public enum MusicScale { Major, Minor, Dorian, Phrygian, Mixolydian, Pentatonic }
+    public enum StingerKind { Win, Lose, LevelUp, BossReveal }
+    public enum AmbienceKind { Wind, Rain, Hum, Room, Fire }
+
+    /// <summary>
+    /// A generated music loop, as numbers: tempo, key, chords and which parts play. Change one number — energy — to get
+    /// a calmer or busier version of the same piece for crossfading between game states.
+    /// </summary>
+    [Serializable]
+    public class MusicRecipe
+    {
+        public string name = "music-loop";
+
+        [Range(50f, 200f)] public float bpm = 120f;
+
+        [Tooltip("Length in bars. The loop is exactly this long, to the sample.")]
+        [Range(1, 32)] public int bars = 8;
+        [Range(2, 7)] public int beatsPerBar = 4;
+
+        [Tooltip("MIDI note of the key's root in the bass register. 45 is A.")]
+        [Range(28, 60)] public int rootMidi = 45;
+        public MusicScale scale = MusicScale.Minor;
+
+        [Tooltip("One chord per bar, as steps of the scale counted from 0, repeated to fill the loop.")]
+        public int[] progression = { 0, 5, 3, 4 };
+
+        [Tooltip("0 is sparse and slow, 1 is dense and driving.")]
+        [Range(0f, 1f)] public float energy = 0.7f;
+
+        public bool drums = true;
+        public bool bass = true;
+        public bool pad = true;
+        public bool arp = true;
+
+        [Tooltip("Delays every second 16th note, 0–0.3.")]
+        [Range(0f, 0.3f)] public float swing;
+
+        public int seed = 1;
+        [Range(0f, 1f)] public float volume = 0.7f;
+    }
+
+    /// <summary>
+    /// Music and background sound from the same arithmetic as the effects: a loop built from a drum line, a bass line,
+    /// a pad and an arpeggio over a chord progression; short stingers; and noise-based ambience. Everything loops
+    /// without a click because whatever rings past the end is mixed back into the start.
+    /// These are sketches of music, good enough to give a game a pulse and to be replaced by a composer's work later.
+    /// </summary>
+    public static class MusicSynth
+    {
+        const float Tau = Mathf.PI * 2f;
+
+        static readonly int[][] Scales =
+        {
+            new[] { 0, 2, 4, 5, 7, 9, 11 }, // Major
+            new[] { 0, 2, 3, 5, 7, 8, 10 }, // Minor
+            new[] { 0, 2, 3, 5, 7, 9, 10 }, // Dorian
+            new[] { 0, 1, 3, 5, 7, 8, 10 }, // Phrygian
+            new[] { 0, 2, 4, 5, 7, 9, 10 }, // Mixolydian
+            new[] { 0, 2, 4, 7, 9 },        // Pentatonic
+        };
+
+        /// <summary>The scale's note, in semitones above the root, for a step that may run past the octave.</summary>
+        public static int Step(MusicScale scale, int degree)
+        {
+            var notes = Scales[(int)scale];
+            var octave = Mathf.FloorToInt(degree / (float)notes.Length);
+            var index = degree - octave * notes.Length;
+            return notes[index] + 12 * octave;
+        }
+
+        // ─── loops ───────────────────────────────────────────────────────────────
+
+        /// <summary>The loop as mono samples. Its length is bars × beats at the tempo, exactly.</summary>
+        public static float[] RenderLoop(MusicRecipe recipe, int sampleRate = Synth.SampleRate)
+        {
+            var beat = 60.0 / Mathf.Clamp(recipe.bpm, 30f, 300f);
+            var beats = Mathf.Max(1, recipe.bars) * Mathf.Max(1, recipe.beatsPerBar);
+            var total = (int)Math.Round(beats * beat * sampleRate);
+            var data = new float[total];
+            var random = new SynthRandom(recipe.seed);
+            var energy = Mathf.Clamp01(recipe.energy);
+            var sixteenth = beat / 4.0;
+            var steps = beats * 4;
+            var progression = recipe.progression != null && recipe.progression.Length > 0 ? recipe.progression : new[] { 0 };
+
+            // One rhythm for the whole loop, chosen once, so the bars belong together.
+            var bassPattern = new bool[16];
+            var arpPattern = new int[16];
+            for (var i = 0; i < 16; i++)
+            {
+                bassPattern[i] = i % 4 == 0 || (i % 2 == 0 && energy > 0.35f) || random.Chance(energy * 0.35f);
+                arpPattern[i] = random.Range(0, 4);
+            }
+
+            for (var step = 0; step < steps; step++)
+            {
+                var bar = step / (recipe.beatsPerBar * 4);
+                var inBar = step % (recipe.beatsPerBar * 4);
+                var inBeat = step % 4;
+                var time = step * sixteenth + (inBeat % 2 == 1 ? recipe.swing * sixteenth : 0.0);
+                var at = (int)Math.Round(time * sampleRate);
+                var degree = progression[bar % progression.Length];
+                var chordRoot = recipe.rootMidi + Step(recipe.scale, degree);
+                var third = recipe.rootMidi + Step(recipe.scale, degree + 2);
+                var fifth = recipe.rootMidi + Step(recipe.scale, degree + 4);
+
+                if (recipe.drums)
+                {
+                    var onBeat = inBeat == 0;
+                    var beatInBar = inBar / 4;
+                    if (onBeat && (energy >= 0.6f || beatInBar % 2 == 0)) Kick(data, at, sampleRate, 0.9f);
+                    if (onBeat && energy >= 0.3f && beatInBar % 2 == 1) Snare(data, at, sampleRate, 0.55f, ref random);
+                    var hat = energy >= 0.85f || (energy >= 0.5f && inBeat % 2 == 0) || (energy >= 0.2f && inBeat == 2);
+                    if (hat) Hat(data, at, sampleRate, (inBeat == 0 ? 0.16f : 0.24f) * (0.8f + 0.2f * random.Next()), ref random);
+                }
+
+                if (recipe.bass && bassPattern[step % 16])
+                {
+                    var octave = step % 16 == 10 && energy > 0.5f ? 12 : 0;
+                    Note(data, at, (float)(sixteenth * 1.8), Synth.MidiToHz(chordRoot + octave), Wave.Saw, 0.004f, 0.05f, 0.34f,
+                        380f + 900f * energy, 0f, sampleRate);
+                }
+
+                if (recipe.pad && inBar == 0)
+                {
+                    var length = (float)(recipe.beatsPerBar * beat);
+                    foreach (var note in new[] { chordRoot + 12, third + 12, fifth + 12 })
+                    {
+                        Note(data, at, length, Synth.MidiToHz(note), Wave.Saw, 0.25f, 0.5f, 0.07f, 1100f + 700f * energy, 0.07f, sampleRate);
+                        Note(data, at, length, Synth.MidiToHz(note), Wave.Saw, 0.25f, 0.5f, 0.07f, 1100f + 700f * energy, -0.07f, sampleRate);
+                    }
+                }
+
+                if (recipe.arp && energy >= 0.45f && (inBeat % 2 == 0 || energy >= 0.75f))
+                {
+                    var tones = new[] { chordRoot + 24, third + 24, fifth + 24, chordRoot + 36 };
+                    Note(data, at, (float)(sixteenth * 0.9), Synth.MidiToHz(tones[arpPattern[step % 16]]), Wave.Triangle, 0.003f, 0.06f,
+                        0.16f, 6000f, 0f, sampleRate);
+                }
+            }
+
+            Synth.Echo(data, sampleRate, (float)(beat * 0.75), 0.35f, 0.18f, true);
+            Synth.Finish(data, sampleRate, false);
+            Synth.Normalize(data, 0.89f * Mathf.Clamp(recipe.volume, 0.05f, 1f));
+            return data;
+        }
+
+        /// <summary>
+        /// One note mixed into the buffer. A note that runs past the end carries on from the start, which is what
+        /// makes the loop seamless.
+        /// </summary>
+        static void Note(float[] data, int at, float seconds, float hz, Wave wave, float attack, float release, float volume,
+            float lowpassHz, float detuneSemitones, int sampleRate)
+        {
+            var count = Mathf.Min(data.Length, Mathf.RoundToInt((seconds + release) * sampleRate));
+            var filter = new StateFilter();
+            hz *= Mathf.Pow(2f, detuneSemitones / 12f);
+            var dt = hz / sampleRate;
+            double phase = 0;
+            for (var i = 0; i < count; i++)
+            {
+                var t = i / (float)sampleRate;
+                phase += dt;
+                phase -= Math.Floor(phase);
+                var p = (float)phase;
+                float v;
+                switch (wave)
+                {
+                    case Wave.Sine: v = Mathf.Sin(Tau * p); break;
+                    case Wave.Triangle: v = 4f * Mathf.Abs(p - 0.5f) - 1f; break;
+                    case Wave.Square: v = p < 0.5f ? 1f : -1f; break;
+                    default: v = 2f * p - 1f; break;
+                }
+                v = filter.Low(v, lowpassHz, 0.1f, sampleRate);
+                var level = t < attack ? t / attack : 1f;
+                if (t > seconds) level *= Mathf.Clamp01(1f - (t - seconds) / Mathf.Max(0.001f, release));
+                data[(at + i) % data.Length] += v * level * volume;
+            }
+        }
+
+        static void Kick(float[] data, int at, int sampleRate, float volume)
+        {
+            var count = Mathf.Min(data.Length, (int)(0.22f * sampleRate));
+            double phase = 0;
+            for (var i = 0; i < count; i++)
+            {
+                var t = i / (float)sampleRate;
+                var hz = 45f + 110f * Mathf.Exp(-t * 28f);
+                phase += hz / sampleRate;
+                var level = Mathf.Exp(-t * 14f) * Mathf.Clamp01(1f - t / 0.22f);
+                data[(at + i) % data.Length] += Mathf.Sin(Tau * (float)phase) * level * volume;
+            }
+        }
+
+        static void Snare(float[] data, int at, int sampleRate, float volume, ref SynthRandom random)
+        {
+            var count = Mathf.Min(data.Length, (int)(0.16f * sampleRate));
+            var filter = new StateFilter();
+            for (var i = 0; i < count; i++)
+            {
+                var t = i / (float)sampleRate;
+                var noise = filter.Band(random.Signed(), 2200f, 0.3f, sampleRate);
+                var tone = Mathf.Sin(Tau * 185f * t) * Mathf.Exp(-t * 30f) * 0.5f;
+                data[(at + i) % data.Length] += (noise * Mathf.Exp(-t * 22f) + tone) * volume;
+            }
+        }
+
+        static void Hat(float[] data, int at, int sampleRate, float volume, ref SynthRandom random)
+        {
+            var count = Mathf.Min(data.Length, (int)(0.045f * sampleRate));
+            var filter = new StateFilter();
+            for (var i = 0; i < count; i++)
+            {
+                var t = i / (float)sampleRate;
+                var noise = filter.High(random.Signed(), 7000f, 0.1f, sampleRate);
+                data[(at + i) % data.Length] += noise * Mathf.Exp(-t * 90f) * volume;
+            }
+        }
+
+        // ─── stingers ────────────────────────────────────────────────────────────
+
+        /// <summary>A short, unlooped musical phrase for a moment: a win, a loss, a level-up, a boss appearing.</summary>
+        public static float[] RenderStinger(StingerKind kind, int rootMidi = 57, int seed = 1, int sampleRate = Synth.SampleRate)
+        {
+            float seconds;
+            switch (kind)
+            {
+                case StingerKind.Win: seconds = 3.2f; break;
+                case StingerKind.Lose: seconds = 3.4f; break;
+                case StingerKind.LevelUp: seconds = 3f; break;
+                default: seconds = 4f; break;
+            }
+            var data = new float[(int)(seconds * sampleRate)];
+            var random = new SynthRandom(seed);
+            int At(float time) => (int)(time * sampleRate);
+
+            switch (kind)
+            {
+                case StingerKind.Win:
+                {
+                    var notes = new[] { 0, 4, 7, 12, 16 };
+                    for (var i = 0; i < notes.Length; i++)
+                        Note(data, At(i * 0.11f), 0.16f, Synth.MidiToHz(rootMidi + notes[i]), Wave.Square, 0.003f, 0.12f, 0.2f, 5000f, 0f, sampleRate);
+                    foreach (var chord in new[] { 0, 4, 7, 12 })
+                        Note(data, At(0.6f), 1.2f, Synth.MidiToHz(rootMidi + chord), Wave.Saw, 0.02f, 0.9f, 0.12f, 2600f, 0.05f, sampleRate);
+                    Kick(data, At(0.6f), sampleRate, 0.7f);
+                    break;
+                }
+                case StingerKind.Lose:
+                {
+                    var notes = new[] { 12, 8, 7, 3, 0 };
+                    for (var i = 0; i < notes.Length; i++)
+                        Note(data, At(i * 0.24f), 0.3f, Synth.MidiToHz(rootMidi - 12 + notes[i]), Wave.Saw, 0.01f, 0.25f, 0.2f, 1500f, 0f, sampleRate);
+                    foreach (var chord in new[] { 0, 3, 7 })
+                        Note(data, At(1.25f), 1.1f, Synth.MidiToHz(rootMidi - 24 + chord), Wave.Saw, 0.05f, 0.9f, 0.14f, 700f, -0.06f, sampleRate);
+                    break;
+                }
+                case StingerKind.LevelUp:
+                {
+                    var notes = new[] { 0, 7, 12, 19, 24 };
+                    for (var i = 0; i < notes.Length; i++)
+                        Note(data, At(i * 0.08f), 0.12f, Synth.MidiToHz(rootMidi + notes[i]), Wave.Triangle, 0.002f, 0.2f, 0.24f, 8000f, 0f, sampleRate);
+                    for (var i = 0; i < 10; i++)
+                        Note(data, At(0.45f + i * 0.05f), 0.04f, Synth.MidiToHz(rootMidi + 24 + random.Range(0, 5) * 3), Wave.Sine, 0.001f, 0.15f,
+                            0.07f, 12000f, 0f, sampleRate);
+                    break;
+                }
+                default:
+                {
+                    foreach (var cluster in new[] { 0, 1, 6, 12 })
+                        Note(data, 0, 2.4f, Synth.MidiToHz(rootMidi - 24 + cluster), Wave.Saw, 0.9f, 1.2f, 0.15f, 520f, 0.09f, sampleRate);
+                    var filter = new StateFilter();
+                    var swell = At(1.6f);
+                    for (var i = 0; i < swell; i++)
+                    {
+                        var u = i / (float)swell;
+                        data[i] += filter.Low(random.Signed(), 200f + 5000f * u * u, 0.3f, sampleRate) * u * u * 0.25f;
+                    }
+                    Kick(data, swell, sampleRate, 1f);
+                    Snare(data, swell, sampleRate, 0.5f, ref random);
+                    break;
+                }
+            }
+
+            Synth.Echo(data, sampleRate, 0.27f, 0.45f, 0.3f, false);
+            Synth.Finish(data, sampleRate);
+            Synth.Normalize(data, 0.8f);
+            return data;
+        }
+
+        // ─── ambience ────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A looping background bed made from filtered noise. The end is crossfaded into the start, so it loops
+        /// without a seam; 8 to 30 seconds keeps the repeat from being noticed.
+        /// </summary>
+        public static float[] RenderAmbience(AmbienceKind kind, float seconds = 12f, int seed = 1, int sampleRate = Synth.SampleRate)
+        {
+            seconds = Mathf.Clamp(seconds, 2f, 60f);
+            var fade = Mathf.Min(1.5f, seconds * 0.25f);
+            var total = (int)(seconds * sampleRate);
+            var overlap = (int)(fade * sampleRate);
+            var raw = new float[total + overlap];
+            var random = new SynthRandom(seed);
+            var low = new StateFilter();
+            var high = new StateFilter();
+            var brown = 0f;
+            double humA = 0, humB = 0;
+            var crackle = 0f;
+
+            for (var i = 0; i < raw.Length; i++)
+            {
+                var t = i / (float)sampleRate;
+                var white = random.Signed();
+                brown = Mathf.Clamp(brown + white * 0.02f, -1f, 1f);
+                float v;
+                switch (kind)
+                {
+                    case AmbienceKind.Wind:
+                    {
+                        var gust = 0.5f + 0.5f * Mathf.Sin(Tau * 0.11f * t) * Mathf.Sin(Tau * 0.037f * t + 1.3f);
+                        v = low.Band(white, 280f + 620f * gust, 0.55f, sampleRate) * (0.35f + 0.65f * gust) * 1.6f;
+                        break;
+                    }
+                    case AmbienceKind.Rain:
+                    {
+                        v = high.High(white, 2500f, 0f, sampleRate) * 0.22f;
+                        if (random.Chance(0.0009f)) crackle = random.Range(0.3f, 0.8f);
+                        v += low.Low(white, 6000f, 0.2f, sampleRate) * crackle;
+                        crackle *= 0.995f;
+                        break;
+                    }
+                    case AmbienceKind.Hum:
+                    {
+                        humA += 55.0 / sampleRate;
+                        humB += 55.4 / sampleRate;
+                        var saws = (float)(2.0 * (humA - Math.Floor(humA)) - 1.0 + 2.0 * (humB - Math.Floor(humB)) - 1.0) * 0.5f;
+                        v = low.Low(saws, 320f, 0.2f, sampleRate) * (0.8f + 0.2f * Mathf.Sin(Tau * 0.2f * t)) * 0.5f + brown * 0.08f;
+                        break;
+                    }
+                    case AmbienceKind.Fire:
+                    {
+                        if (random.Chance(0.0016f)) crackle = random.Range(0.4f, 1f);
+                        v = low.Low(brown, 900f, 0.1f, sampleRate) * 0.9f + high.High(white, 1800f, 0f, sampleRate) * crackle * 0.5f;
+                        crackle *= 0.985f;
+                        break;
+                    }
+                    default:
+                        v = low.Low(brown, 400f, 0f, sampleRate) * 0.5f;
+                        break;
+                }
+                raw[i] = v;
+            }
+
+            // The tail that runs past the end fades out over the start fading in: equal power, so the level holds.
+            var data = new float[total];
+            Array.Copy(raw, data, total);
+            for (var i = 0; i < overlap; i++)
+            {
+                var u = i / (float)overlap;
+                data[i] = data[i] * Mathf.Sin(u * Mathf.PI * 0.5f) + raw[total + i] * Mathf.Cos(u * Mathf.PI * 0.5f);
+            }
+            Synth.Finish(data, sampleRate, false);
+            Synth.Normalize(data, kind == AmbienceKind.Room ? 0.2f : 0.5f);
+            return data;
+        }
+    }
+}

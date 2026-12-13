@@ -1,0 +1,119 @@
+// Shield / forcefield / barrier dome, for VfxGeometry.EnergyDome (U = around, V = base to apex). A Fresnel rim,
+// drifting caustic ridges, and a glowing seam painted where the surface comes close to the scene behind it — read
+// from the camera depth texture when _VfxHasDepth is 1 (VfxKit sets it), with the base band of the mesh as the
+// fallback. Universal Render Pipeline. Save as VfxEnergyDome.shader.
+Shader "Game/VFX/Energy Dome"
+{
+    Properties
+    {
+        [NoScaleOffset] _NoiseTex ("Noise Atlas", 2D) = "gray" {}
+        _VfxTime ("Effect Time", Float) = 0
+        _Opacity ("Opacity", Range(0, 1)) = 1
+        _FresnelPower ("Fresnel Power", Range(0.5, 8)) = 2.4
+        _ContactWidth ("Contact Rim Width (m)", Range(0.01, 3)) = 0.65
+        _HdrBoost ("HDR Boost", Range(0, 6)) = 1.5
+        _ColorBase ("Dark Backing", Color) = (0.043, 0.29, 0.41, 1)
+        _ColorRim ("Rim", Color) = (0.14, 0.91, 0.83, 1)
+        _ColorHot ("Hot Seam", Color) = (0.94, 1, 0.97, 1)
+    }
+    SubShader
+    {
+        Tags { "RenderPipeline" = "UniversalPipeline" "RenderType" = "Transparent" "Queue" = "Transparent" "IgnoreProjector" = "True" }
+        Pass
+        {
+            Name "Vfx"
+            Blend SrcAlpha OneMinusSrcAlpha
+            ZWrite Off
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex Vert
+            #pragma fragment Frag
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
+
+            TEXTURE2D(_NoiseTex); SAMPLER(sampler_NoiseTex);
+
+            CBUFFER_START(UnityPerMaterial)
+                float _VfxTime;
+                float _Opacity;
+                float _FresnelPower;
+                float _ContactWidth;
+                float _HdrBoost;
+                float4 _ColorBase;
+                float4 _ColorRim;
+                float4 _ColorHot;
+            CBUFFER_END
+
+            // Set for every effect at once by VfxKit: 1 when the pipeline makes a depth texture and the tier allows it.
+            float _VfxHasDepth;
+
+            // Metres between this pixel of the effect and the opaque scene behind it; 99 when depth is not sampled.
+            float VfxSceneDepthDiff(float4 positionCS, float eyeDepth)
+            {
+                float raw = SampleSceneDepth(GetNormalizedScreenSpaceUV(positionCS));
+                float sceneEye = (unity_OrthoParams.w == 0.0) ? LinearEyeDepth(raw, _ZBufferParams) : LinearDepthToEyeDepth(raw);
+                return lerp(99.0, max(0.0, sceneEye - eyeDepth), step(0.5, _VfxHasDepth));
+            }
+
+            struct Attributes
+            {
+                float4 positionOS : POSITION;
+                float3 normalOS : NORMAL;
+                float2 uv : TEXCOORD0;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float2 uv : TEXCOORD0;
+                float3 normalWS : TEXCOORD1;
+                float3 viewDirWS : TEXCOORD2;
+                float eyeDepth : TEXCOORD3;
+                UNITY_VERTEX_OUTPUT_STEREO
+            };
+
+            Varyings Vert(Attributes input)
+            {
+                Varyings output;
+                UNITY_SETUP_INSTANCE_ID(input);
+                UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(output);
+                float3 positionWS = TransformObjectToWorld(input.positionOS.xyz);
+                output.positionCS = TransformWorldToHClip(positionWS);
+                output.uv = input.uv;
+                output.normalWS = TransformObjectToWorldNormal(input.normalOS);
+                output.viewDirWS = GetWorldSpaceViewDir(positionWS);
+                output.eyeDepth = -TransformWorldToView(positionWS).z;
+                return output;
+            }
+
+            float4 Frag(Varyings input) : SV_Target
+            {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+                // A zero-length vector must never reach normalize().
+                float3 n = normalize(input.normalWS + float3(1e-5, 1e-5, 1e-5));
+                float3 v = normalize(input.viewDirWS + float3(1e-5, 1e-5, 1e-5));
+                float ndotv = saturate(abs(dot(n, v)));
+                float fresnel = pow(max(0.0001, 1.0 - ndotv), _FresnelPower);
+
+                float4 n1 = SAMPLE_TEXTURE2D(_NoiseTex, sampler_NoiseTex, float2(input.uv.x * 3.0 - _VfxTime * 0.25, input.uv.y * 2.0 + _VfxTime * 0.18));
+                float caustics = smoothstep(0.45, 0.92, n1.a);
+
+                float depthDiff = VfxSceneDepthDiff(input.positionCS, input.eyeDepth);
+                float contactRim = (1.0 - smoothstep(0.0, max(0.01, _ContactWidth), depthDiff)) * step(0.5, _VfxHasDepth);
+                float baseRim = (1.0 - smoothstep(0.0, 0.12, input.uv.y)) * 0.55;
+                float seam = max(contactRim, baseRim);
+
+                float3 col = lerp(_ColorBase.rgb, _ColorRim.rgb * 1.25, saturate(fresnel + caustics * 0.45));
+                col += _ColorHot.rgb * (seam * 1.35 + fresnel * caustics * 0.65) * _HdrBoost;
+
+                float alpha = saturate((0.18 + fresnel * 0.68 + caustics * 0.22 + seam * 0.7) * _Opacity);
+                clip(alpha - 0.01);
+                return float4(col, alpha);
+            }
+            ENDHLSL
+        }
+    }
+    Fallback Off
+}

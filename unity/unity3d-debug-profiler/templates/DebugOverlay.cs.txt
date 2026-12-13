@@ -1,0 +1,219 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace Game.Diagnostics
+{
+    /// <summary>
+    /// A developer's readout in the corner of the screen: frame rate and frame time, Unity's render counters,
+    /// garbage, memory, time scale, plus any lines the game adds with <see cref="AddLine"/> (state, entity counts).
+    /// Toggled with a key (F3 by default) or a four-finger tap. It is debug UI, kept apart from the player's UI:
+    /// with <see cref="developmentOnly"/> on it removes itself from a release build.
+    ///
+    /// Drawn with IMGUI, which itself allocates a little every frame it is shown: hide it while measuring garbage.
+    /// </summary>
+    public class DebugOverlay : MonoBehaviour
+    {
+        public enum ToggleKey
+        {
+            F1,
+            F2,
+            F3,
+            F4,
+            BackQuote,
+        }
+
+        public ToggleKey toggleKey = ToggleKey.F3;
+        public bool visibleAtStart;
+
+        [Tooltip("Only in the Editor and in Development builds; a release build destroys this component at start.")]
+        public bool developmentOnly = true;
+
+        [Tooltip("Four fingers down toggles it on a touch screen.")]
+        public bool fourFingerTap = true;
+
+        [Range(0.1f, 2f)] public float refreshSeconds = 0.25f;
+        [Range(10, 32)] public int fontSize = 14;
+
+        static readonly List<Func<string>> Lines = new List<Func<string>>();
+
+        /// <summary>Adds a line the game supplies, read each refresh: DebugOverlay.AddLine(() =&gt; "state: " + state).</summary>
+        public static void AddLine(Func<string> line)
+        {
+            if (line != null && !Lines.Contains(line)) Lines.Add(line);
+        }
+
+        public static void RemoveLine(Func<string> line)
+        {
+            Lines.Remove(line);
+        }
+
+        // Play tests run with domain reload off: statics outlive a run unless they are reset here.
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics()
+        {
+            Lines.Clear();
+        }
+
+        public bool Visible { get; private set; }
+
+        readonly StringBuilder text = new StringBuilder(512);
+        readonly GUIContent content = new GUIContent();
+        PerfCounters counters;
+        GUIStyle style;
+        Vector2 size;
+        bool measure;
+        float clock, worstMs;
+        int frames;
+        bool fourDown;
+
+        void Awake()
+        {
+            if (developmentOnly && !Application.isEditor && !Debug.isDebugBuild)
+            {
+                Destroy(this);
+                return;
+            }
+            Visible = visibleAtStart;
+        }
+
+        void OnEnable()
+        {
+            counters = new PerfCounters();
+            counters.Start();
+        }
+
+        void OnDisable()
+        {
+            if (counters != null) counters.Dispose();
+        }
+
+        public void SetVisible(bool visible)
+        {
+            Visible = visible;
+        }
+
+        void Update()
+        {
+            if (TogglePressed()) Visible = !Visible;
+            var dt = Time.unscaledDeltaTime;
+            clock += dt;
+            frames++;
+            worstMs = Mathf.Max(worstMs, dt * 1000f);
+            if (clock < refreshSeconds) return;
+            if (Visible) Rebuild(clock / frames * 1000f);
+            clock = 0f;
+            frames = 0;
+            worstMs = 0f;
+        }
+
+        void Rebuild(float averageMs)
+        {
+            var inv = CultureInfo.InvariantCulture;
+            text.Length = 0;
+            text.Append((1000f / Mathf.Max(0.0001f, averageMs)).ToString("0", inv)).Append(" fps   ")
+                .Append(averageMs.ToString("0.0", inv)).Append(" ms avg   ").Append(worstMs.ToString("0.0", inv)).Append(" ms worst\n");
+            if (counters != null && counters.HasRenderCounters)
+                text.Append("draw calls ").Append(counters.DrawCalls).Append("   batches ").Append(counters.Batches < 0 ? "n/a" : counters.Batches.ToString(inv))
+                    .Append("   set-pass ").Append(counters.SetPassCalls).Append('\n')
+                    .Append("triangles ").Append(counters.Triangles).Append("   vertices ").Append(counters.Vertices)
+                    .Append("   shadow casters ").Append(counters.ShadowCasters).Append('\n');
+            if (counters != null)
+                text.Append("garbage ").Append(counters.GcAllocatedInFrame).Append(" B/frame   managed ")
+                    .Append(PerfCounters.Megabytes(counters.GcUsedMemory)).Append(" MB   used ")
+                    .Append(PerfCounters.Megabytes(counters.UsedMemory)).Append(" MB\n")
+                    .Append("objects ").Append(counters.GameObjects).Append("   materials ").Append(counters.Materials)
+                    .Append("   textures ").Append(counters.Textures).Append("   meshes ").Append(counters.Meshes).Append('\n');
+            text.Append("time scale ").Append(Time.timeScale.ToString("0.##", inv)).Append("   ")
+                .Append(Screen.width).Append('x').Append(Screen.height).Append("   ").Append(SceneManager.GetActiveScene().name);
+            for (var i = 0; i < Lines.Count; i++)
+            {
+                string line;
+                try
+                {
+                    line = Lines[i]();
+                }
+                catch (Exception e)
+                {
+                    line = "(" + e.GetType().Name + " in a debug line)";
+                }
+                if (!string.IsNullOrEmpty(line)) text.Append('\n').Append(line);
+            }
+            content.text = text.ToString();
+            measure = true;
+        }
+
+        void OnGUI()
+        {
+            if (!Visible || string.IsNullOrEmpty(content.text)) return;
+            if (style == null || style.fontSize != fontSize)
+            {
+                style = new GUIStyle(GUI.skin.label) { fontSize = fontSize, richText = false, wordWrap = false };
+                style.normal.textColor = Color.white;
+                measure = true;
+            }
+            if (measure)
+            {
+                size = style.CalcSize(content);
+                measure = false;
+            }
+            var safe = Screen.safeArea;
+            var box = new Rect(safe.xMin + 8f, Screen.height - safe.yMax + 8f, size.x + 16f, size.y + 12f);
+            var colour = GUI.color;
+            GUI.color = new Color(0f, 0f, 0f, 0.72f);
+            GUI.DrawTexture(box, Texture2D.whiteTexture);
+            GUI.color = colour;
+            GUI.Label(new Rect(box.x + 8f, box.y + 6f, size.x, size.y), content, style);
+        }
+
+        bool TogglePressed()
+        {
+            var four = false;
+            var key = false;
+#if ENABLE_INPUT_SYSTEM
+            var keyboard = UnityEngine.InputSystem.Keyboard.current;
+            if (keyboard != null)
+            {
+                UnityEngine.InputSystem.Key code;
+                switch (toggleKey)
+                {
+                    case ToggleKey.F1: code = UnityEngine.InputSystem.Key.F1; break;
+                    case ToggleKey.F2: code = UnityEngine.InputSystem.Key.F2; break;
+                    case ToggleKey.F4: code = UnityEngine.InputSystem.Key.F4; break;
+                    case ToggleKey.BackQuote: code = UnityEngine.InputSystem.Key.Backquote; break;
+                    default: code = UnityEngine.InputSystem.Key.F3; break;
+                }
+                key = keyboard[code].wasPressedThisFrame;
+            }
+            var screen = fourFingerTap ? UnityEngine.InputSystem.Touchscreen.current : null;
+            if (screen != null)
+            {
+                var down = 0;
+                var touches = screen.touches;
+                for (var i = 0; i < touches.Count; i++)
+                    if (touches[i].press.isPressed)
+                        down++;
+                four = down >= 4;
+            }
+#elif ENABLE_LEGACY_INPUT_MANAGER
+            KeyCode code;
+            switch (toggleKey)
+            {
+                case ToggleKey.F1: code = KeyCode.F1; break;
+                case ToggleKey.F2: code = KeyCode.F2; break;
+                case ToggleKey.F4: code = KeyCode.F4; break;
+                case ToggleKey.BackQuote: code = KeyCode.BackQuote; break;
+                default: code = KeyCode.F3; break;
+            }
+            key = Input.GetKeyDown(code);
+            four = fourFingerTap && Input.touchCount >= 4;
+#endif
+            var tapped = four && !fourDown;
+            fourDown = four;
+            return key || tapped;
+        }
+    }
+}

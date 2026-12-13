@@ -1,0 +1,6 @@
+{
+  "name": "Unity 3D Game UI Designer",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "Designing a Unity game's interface: \"make a HUD\", health bar, score, \"add a main menu\", pause, win and lose screens, settings, touch controls and joysticks, controller navigation, safe areas, text that fits, layouts for phones and wide screens. Not for 3D rendering, shaders or VFX.",
+  "version": "1.0.0"
+}

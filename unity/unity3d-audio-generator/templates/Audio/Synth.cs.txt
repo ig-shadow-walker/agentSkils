@@ -1,0 +1,535 @@
+using System;
+using UnityEngine;
+
+namespace Game.Audio
+{
+    public enum Wave { Sine, Square, Saw, Triangle, Noise }
+
+    /// <summary>
+    /// One synthesized sound, as numbers: an oscillator, where its pitch goes, how loud it is over time, and how it is
+    /// filtered. The same recipe and seed always give the same samples.
+    /// </summary>
+    [Serializable]
+    public class SfxRecipe
+    {
+        public string name = "sfx";
+        public Wave wave = Wave.Square;
+
+        [Tooltip("Total length in seconds.")]
+        public float seconds = 0.3f;
+
+        [Header("Pitch")]
+        public float startHz = 440f;
+
+        [Tooltip("Where the pitch slides to by the end. Equal to startHz for a steady pitch.")]
+        public float endHz = 440f;
+
+        [Tooltip("1 slides evenly; below 1 gets there early, above 1 late.")]
+        public float slideCurve = 1f;
+
+        [Tooltip("Semitones the pitch jumps every arpSeconds (0 = no arpeggio). Negative jumps down.")]
+        public float arpSemitones;
+        public float arpSeconds;
+
+        [Tooltip("How many jumps before the pitch stays put. 0 = keep jumping.")]
+        public int arpSteps;
+
+        public float vibratoHz;
+        public float vibratoSemitones;
+
+        [Header("Loudness over time")]
+        public float attack = 0.004f;
+        public float decay = 0.08f;
+
+        [Tooltip("Level held after the decay, 0–1.")]
+        [Range(0f, 1f)] public float sustain = 0.4f;
+        public float release = 0.1f;
+
+        [Tooltip("Extra level on the very start that falls away over the decay: the thump of an impact.")]
+        [Range(0f, 2f)] public float punch;
+
+        public float tremoloHz;
+        [Range(0f, 1f)] public float tremoloDepth;
+
+        [Header("Tone")]
+        [Tooltip("Square wave only: the share of each cycle spent high.")]
+        [Range(0.05f, 0.95f)] public float duty = 0.5f;
+
+        [Tooltip("Duty change per second.")]
+        public float dutySweep;
+
+        [Tooltip("White noise mixed into the oscillator, 0–1.")]
+        [Range(0f, 1f)] public float noiseMix;
+
+        [Tooltip("A sine one octave down mixed in, 0–1: weight for explosions and thumps.")]
+        [Range(0f, 1f)] public float subMix;
+
+        [Tooltip("Low-pass cutoff at the start and at the end. 20000 = open.")]
+        public float lowpassStartHz = 20000f;
+        public float lowpassEndHz = 20000f;
+        [Range(0f, 0.95f)] public float resonance;
+
+        [Tooltip("High-pass cutoff. 0 = off. Takes rumble out of small sounds.")]
+        public float highpassHz;
+
+        [Tooltip("Soft clipping, 0–1: grit and density.")]
+        [Range(0f, 1f)] public float drive;
+
+        [Tooltip("Sample-and-hold rate in Hz for a crunchy, low-fi sound. 0 = off.")]
+        public float crushHz;
+
+        [Header("Level")]
+        [Tooltip("The peak of the finished sound: 0.7 is a normal effect, 0.3 a UI tick, 0.9 the loudest thing in the game.")]
+        [Range(0f, 1f)] public float volume = 0.7f;
+
+        public SfxRecipe Clone() => (SfxRecipe)MemberwiseClone();
+
+        /// <summary>A sibling of this sound: pitch, length and tone nudged by up to <paramref name="amount"/> (0–1).</summary>
+        public SfxRecipe Varied(ref SynthRandom random, float amount = 0.5f)
+        {
+            var copy = Clone();
+            var pitch = Mathf.Pow(2f, random.Range(-1f, 1f) * amount / 12f * 2f); // up to ±2 semitones at amount 1
+            copy.startHz *= pitch;
+            copy.endHz *= pitch;
+            copy.seconds *= 1f + random.Range(-0.12f, 0.12f) * amount;
+            copy.lowpassStartHz *= 1f + random.Range(-0.2f, 0.2f) * amount;
+            copy.lowpassEndHz *= 1f + random.Range(-0.2f, 0.2f) * amount;
+            copy.decay *= 1f + random.Range(-0.2f, 0.2f) * amount;
+            return copy;
+        }
+    }
+
+    /// <summary>A small seeded generator, so a sound's noise is the same on every machine and every run.</summary>
+    public struct SynthRandom
+    {
+        uint state;
+
+        public SynthRandom(int seed)
+        {
+            state = (uint)seed * 747796405u + 2891336453u;
+            if (state == 0) state = 0x9E3779B9u;
+        }
+
+        public uint NextUInt()
+        {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            return state;
+        }
+
+        /// <summary>0 up to, not including, 1.</summary>
+        public float Next() => (NextUInt() >> 8) * (1f / 16777216f);
+
+        /// <summary>-1 to 1: one sample of white noise.</summary>
+        public float Signed() => Next() * 2f - 1f;
+
+        public float Range(float min, float max) => min + (max - min) * Next();
+
+        public int Range(int min, int maxExclusive) => maxExclusive <= min ? min : min + (int)(NextUInt() % (uint)(maxExclusive - min));
+
+        public bool Chance(float probability) => Next() < probability;
+    }
+
+    /// <summary>What a buffer of samples measures as.</summary>
+    public struct AudioStats
+    {
+        public float peak;
+        public float rms;
+        public float dc;
+
+        /// <summary>Share of samples at full scale: above a fraction of a percent the sound is clipping.</summary>
+        public float clippedShare;
+        public float seconds;
+
+        public float PeakDb => peak > 0f ? 20f * Mathf.Log10(peak) : -120f;
+        public float RmsDb => rms > 0f ? 20f * Mathf.Log10(rms) : -120f;
+    }
+
+    /// <summary>A two-pole filter that stays stable while its cutoff moves every sample.</summary>
+    public struct StateFilter
+    {
+        float ic1, ic2;
+
+        public float Low(float input, float cutoffHz, float resonance, int sampleRate) => Step(input, cutoffHz, resonance, sampleRate, 0);
+        public float High(float input, float cutoffHz, float resonance, int sampleRate) => Step(input, cutoffHz, resonance, sampleRate, 1);
+        public float Band(float input, float cutoffHz, float resonance, int sampleRate) => Step(input, cutoffHz, resonance, sampleRate, 2);
+
+        float Step(float input, float cutoffHz, float resonance, int sampleRate, int kind)
+        {
+            var g = Mathf.Tan(Mathf.PI * Mathf.Clamp(cutoffHz, 10f, sampleRate * 0.45f) / sampleRate);
+            var k = 2f - 2f * Mathf.Clamp(resonance, 0f, 0.98f);
+            var a1 = 1f / (1f + g * (g + k));
+            var a2 = g * a1;
+            var a3 = g * a2;
+            var v3 = input - ic2;
+            var v1 = a1 * ic1 + a2 * v3;
+            var v2 = ic2 + a2 * ic1 + a3 * v3;
+            ic1 = 2f * v1 - ic1;
+            ic2 = 2f * v2 - ic2;
+            return kind == 0 ? v2 : kind == 1 ? input - k * v1 - v2 : v1;
+        }
+    }
+
+    /// <summary>
+    /// Sound made from arithmetic: oscillators, envelopes, noise and filters rendered into sample buffers, with no
+    /// audio files and no service behind it. Good at retro and synthetic sounds — blips, zaps, thumps, whooshes, alarms
+    /// — and plain at anything that needs a recording: voices, real instruments, realistic foley.
+    /// </summary>
+    public static class Synth
+    {
+        public const int SampleRate = 44100;
+        const float Tau = Mathf.PI * 2f;
+
+        /// <summary>The recipe as mono samples, -1 to 1.</summary>
+        public static float[] Render(SfxRecipe recipe, int seed = 1, int sampleRate = SampleRate)
+        {
+            var count = Mathf.Max(64, Mathf.RoundToInt(Mathf.Clamp(recipe.seconds, 0.01f, 30f) * sampleRate));
+            var data = new float[count];
+            var random = new SynthRandom(seed);
+            var lowpass = new StateFilter();
+            var highpass = new StateFilter();
+            double phase = 0, subPhase = 0;
+            var seconds = count / (float)sampleRate;
+            var startHz = Mathf.Max(1f, recipe.startHz);
+            var endHz = Mathf.Max(1f, recipe.endHz);
+            var filtered = recipe.lowpassStartHz < 19000f || recipe.lowpassEndHz < 19000f;
+            var driveGain = 1f + recipe.drive * 5f;
+            var driveNorm = 1f / (float)Math.Tanh(driveGain);
+            var held = 0f;
+            var holdCounter = 0f;
+
+            for (var i = 0; i < count; i++)
+            {
+                var t = i / (float)sampleRate;
+                var u = t / seconds;
+
+                // Pitch: slide, arpeggio, vibrato.
+                var hz = startHz * Mathf.Pow(endHz / startHz, Mathf.Pow(u, Mathf.Max(0.05f, recipe.slideCurve)));
+                if (recipe.arpSeconds > 0f && recipe.arpSemitones != 0f)
+                {
+                    var step = Mathf.FloorToInt(t / recipe.arpSeconds);
+                    if (recipe.arpSteps > 0) step = Mathf.Min(step, recipe.arpSteps);
+                    hz *= Mathf.Pow(2f, recipe.arpSemitones * step / 12f);
+                }
+                if (recipe.vibratoHz > 0f && recipe.vibratoSemitones != 0f)
+                    hz *= Mathf.Pow(2f, recipe.vibratoSemitones / 12f * Mathf.Sin(Tau * recipe.vibratoHz * t));
+                hz = Mathf.Min(hz, sampleRate * 0.45f);
+
+                var dt = hz / sampleRate;
+                phase += dt;
+                phase -= Math.Floor(phase);
+                subPhase += dt * 0.5;
+                subPhase -= Math.Floor(subPhase);
+                var p = (float)phase;
+
+                var noise = random.Signed();
+                float v;
+                switch (recipe.wave)
+                {
+                    case Wave.Sine:
+                        v = Mathf.Sin(Tau * p);
+                        break;
+                    case Wave.Saw:
+                        v = 2f * p - 1f - Blep(p, dt);
+                        break;
+                    case Wave.Triangle:
+                        v = 4f * Mathf.Abs(p - 0.5f) - 1f;
+                        break;
+                    case Wave.Noise:
+                        v = noise;
+                        break;
+                    default:
+                        var duty = Mathf.Clamp(recipe.duty + recipe.dutySweep * t, 0.05f, 0.95f);
+                        v = (p < duty ? 1f : -1f) + Blep(p, dt) - Blep(Frac(p + 1f - duty), dt);
+                        break;
+                }
+                if (recipe.noiseMix > 0f) v = Mathf.Lerp(v, noise, recipe.noiseMix);
+                if (recipe.subMix > 0f) v += recipe.subMix * Mathf.Sin(Tau * (float)subPhase);
+
+                if (filtered)
+                {
+                    var cutoff = Mathf.Max(20f, recipe.lowpassStartHz) * Mathf.Pow(Mathf.Max(20f, recipe.lowpassEndHz) / Mathf.Max(20f, recipe.lowpassStartHz), u);
+                    v = lowpass.Low(v, cutoff, recipe.resonance, sampleRate);
+                }
+                if (recipe.highpassHz > 0f) v = highpass.High(v, recipe.highpassHz, 0f, sampleRate);
+                if (recipe.drive > 0f) v = (float)Math.Tanh(v * driveGain) * driveNorm;
+
+                if (recipe.crushHz > 0f)
+                {
+                    holdCounter += recipe.crushHz / sampleRate;
+                    if (holdCounter >= 1f || i == 0)
+                    {
+                        holdCounter -= Mathf.Floor(holdCounter);
+                        held = v;
+                    }
+                    v = held;
+                }
+
+                var level = Envelope(t, seconds, recipe.attack, recipe.decay, recipe.sustain, recipe.release);
+                if (recipe.punch > 0f) level *= 1f + recipe.punch * Mathf.Clamp01(1f - t / Mathf.Max(0.005f, recipe.decay));
+                if (recipe.tremoloHz > 0f && recipe.tremoloDepth > 0f)
+                    level *= 1f - recipe.tremoloDepth * (0.5f + 0.5f * Mathf.Sin(Tau * recipe.tremoloHz * t));
+                data[i] = v * level;
+            }
+
+            // Filters and noise change the level in ways a recipe cannot predict, so the finished sound is scaled to
+            // the peak the recipe asks for: every sound is exactly as loud as its volume says.
+            Finish(data, sampleRate);
+            Normalize(data, Mathf.Clamp(recipe.volume, 0.02f, 0.98f));
+            return data;
+        }
+
+        /// <summary>Attack, decay to the sustain level, hold, and a release that ends exactly at the end.</summary>
+        public static float Envelope(float t, float seconds, float attack, float decay, float sustain, float release)
+        {
+            attack = Mathf.Max(0.0005f, attack);
+            release = Mathf.Clamp(release, 0.001f, seconds);
+            float level;
+            if (t < attack) level = t / attack;
+            else if (t < attack + decay) level = Mathf.Lerp(1f, sustain, (t - attack) / Mathf.Max(0.0005f, decay));
+            else level = sustain;
+            var left = seconds - t;
+            if (left < release) level *= Mathf.Clamp01(left / release);
+            return level;
+        }
+
+        /// <summary>Rounds the corner of a saw or square edge, which takes most of the digital harshness out.</summary>
+        static float Blep(float p, float dt)
+        {
+            if (dt <= 0f) return 0f;
+            if (p < dt)
+            {
+                var x = p / dt;
+                return x + x - x * x - 1f;
+            }
+            if (p > 1f - dt)
+            {
+                var x = (p - 1f) / dt;
+                return x * x + x + x + 1f;
+            }
+            return 0f;
+        }
+
+        static float Frac(float x) => x - Mathf.Floor(x);
+
+        /// <summary>Takes out any constant offset, keeps the peak under full scale, and closes the last samples to zero.</summary>
+        public static void Finish(float[] data, int sampleRate, bool closeEnd = true)
+        {
+            if (data.Length == 0) return;
+            double sum = 0;
+            for (var i = 0; i < data.Length; i++) sum += data[i];
+            var mean = (float)(sum / data.Length);
+            var peak = 0f;
+            for (var i = 0; i < data.Length; i++)
+            {
+                data[i] -= mean;
+                if (float.IsNaN(data[i]) || float.IsInfinity(data[i])) data[i] = 0f;
+                var a = Mathf.Abs(data[i]);
+                if (a > peak) peak = a;
+            }
+            if (peak > 0.98f)
+            {
+                var scale = 0.98f / peak;
+                for (var i = 0; i < data.Length; i++) data[i] *= scale;
+            }
+            if (!closeEnd) return;
+            var fade = Mathf.Min(data.Length / 2, sampleRate / 200); // 5 ms
+            for (var i = 0; i < fade; i++) data[data.Length - 1 - i] *= i / (float)fade;
+        }
+
+        /// <summary>Scales the buffer so its peak is <paramref name="peak"/> (0.89 is about -1 dB).</summary>
+        public static void Normalize(float[] data, float peak = 0.89f)
+        {
+            var current = 0f;
+            for (var i = 0; i < data.Length; i++) current = Mathf.Max(current, Mathf.Abs(data[i]));
+            if (current < 1e-6f) return;
+            var scale = peak / current;
+            for (var i = 0; i < data.Length; i++) data[i] *= scale;
+        }
+
+        /// <summary>
+        /// An echo: each repeat <paramref name="feedback"/> as loud as the one before. With <paramref name="wrap"/> the
+        /// repeats run round the end of the buffer into its start, which keeps a loop seamless.
+        /// </summary>
+        public static void Echo(float[] data, int sampleRate, float delaySeconds, float feedback, float mix, bool wrap)
+        {
+            var delay = Mathf.Max(1, Mathf.RoundToInt(delaySeconds * sampleRate));
+            if (delay >= data.Length) return;
+            var dry = (float[])data.Clone();
+            var gain = mix;
+            for (var repeat = 1; repeat <= 6 && gain > 0.01f; repeat++)
+            {
+                var offset = delay * repeat;
+                for (var i = 0; i < dry.Length; i++)
+                {
+                    var at = i + offset;
+                    if (at >= data.Length)
+                    {
+                        if (!wrap) break;
+                        at %= data.Length;
+                    }
+                    data[at] += dry[i] * gain;
+                }
+                gain *= feedback;
+            }
+        }
+
+        public static AudioStats Measure(float[] data, int channels = 1, int sampleRate = SampleRate)
+        {
+            var stats = new AudioStats();
+            if (data == null || data.Length == 0) return stats;
+            double sum = 0, squares = 0;
+            var clipped = 0;
+            for (var i = 0; i < data.Length; i++)
+            {
+                var v = data[i];
+                var a = Mathf.Abs(v);
+                if (a > stats.peak) stats.peak = a;
+                if (a >= 0.999f) clipped++;
+                sum += v;
+                squares += v * v;
+            }
+            stats.dc = (float)(sum / data.Length);
+            stats.rms = (float)Math.Sqrt(squares / data.Length);
+            stats.clippedShare = clipped / (float)data.Length;
+            stats.seconds = data.Length / (float)Mathf.Max(1, channels) / sampleRate;
+            return stats;
+        }
+
+        /// <summary>Samples as an AudioClip that lives in memory (not an asset; the baker writes assets).</summary>
+        public static AudioClip ToClip(string name, float[] samples, int sampleRate = SampleRate, int channels = 1)
+        {
+            var clip = AudioClip.Create(name, samples.Length / Mathf.Max(1, channels), Mathf.Max(1, channels), sampleRate, false);
+            clip.SetData(samples, 0);
+            return clip;
+        }
+
+        public static AudioClip Clip(SfxRecipe recipe, int seed = 1) => ToClip(recipe.name, Render(recipe, seed));
+
+        public static float MidiToHz(float midi) => 440f * Mathf.Pow(2f, (midi - 69f) / 12f);
+    }
+
+    public enum SfxPreset
+    {
+        Jump, Land, Dash, Footstep, Pickup, Coin, PowerUp, Checkpoint, Hit, Hurt, Shoot, Laser, Explosion, Shield,
+        Whoosh, Alarm, Fail, UiHover, UiClick, UiConfirm, UiCancel,
+    }
+
+    /// <summary>Starting recipes for the sounds most games need. Copy one and change its numbers to fit the game.</summary>
+    public static class SfxPresets
+    {
+        public static SfxRecipe Get(SfxPreset preset)
+        {
+            switch (preset)
+            {
+                case SfxPreset.Jump:
+                    return new SfxRecipe { name = "jump", wave = Wave.Square, seconds = 0.22f, startHz = 300f, endHz = 640f, slideCurve = 0.6f,
+                        attack = 0.002f, decay = 0.06f, sustain = 0.5f, release = 0.1f, duty = 0.4f, lowpassStartHz = 7000f, lowpassEndHz = 9000f, volume = 0.55f };
+                case SfxPreset.Land:
+                    return new SfxRecipe { name = "land", wave = Wave.Sine, seconds = 0.16f, startHz = 150f, endHz = 55f, slideCurve = 0.5f,
+                        attack = 0.001f, decay = 0.07f, sustain = 0.15f, release = 0.07f, punch = 0.6f, noiseMix = 0.35f,
+                        lowpassStartHz = 1800f, lowpassEndHz = 400f, volume = 0.7f };
+                case SfxPreset.Dash:
+                    return new SfxRecipe { name = "dash", wave = Wave.Saw, seconds = 0.2f, startHz = 220f, endHz = 900f, slideCurve = 0.7f,
+                        attack = 0.01f, decay = 0.08f, sustain = 0.5f, release = 0.1f, noiseMix = 0.55f,
+                        lowpassStartHz = 1800f, lowpassEndHz = 7000f, highpassHz = 150f, volume = 0.5f };
+                case SfxPreset.Footstep:
+                    return new SfxRecipe { name = "footstep", wave = Wave.Noise, seconds = 0.07f, attack = 0.001f, decay = 0.03f, sustain = 0.1f,
+                        release = 0.03f, lowpassStartHz = 900f, lowpassEndHz = 300f, highpassHz = 80f, volume = 0.35f };
+                case SfxPreset.Pickup:
+                    return new SfxRecipe { name = "pickup", wave = Wave.Triangle, seconds = 0.2f, startHz = 880f, endHz = 880f,
+                        arpSemitones = 7f, arpSeconds = 0.06f, arpSteps = 1, attack = 0.002f, decay = 0.1f, sustain = 0.3f, release = 0.08f, volume = 0.6f };
+                case SfxPreset.Coin:
+                    return new SfxRecipe { name = "coin", wave = Wave.Square, seconds = 0.3f, startHz = 988f, endHz = 988f,
+                        arpSemitones = 5f, arpSeconds = 0.07f, arpSteps = 1, attack = 0.001f, decay = 0.2f, sustain = 0.15f, release = 0.1f,
+                        duty = 0.5f, lowpassStartHz = 9000f, lowpassEndHz = 6000f, volume = 0.45f };
+                case SfxPreset.PowerUp:
+                    return new SfxRecipe { name = "power-up", wave = Wave.Square, seconds = 0.6f, startHz = 330f, endHz = 440f,
+                        arpSemitones = 4f, arpSeconds = 0.08f, arpSteps = 5, vibratoHz = 8f, vibratoSemitones = 0.3f,
+                        attack = 0.005f, decay = 0.1f, sustain = 0.7f, release = 0.2f, duty = 0.35f, dutySweep = 0.4f,
+                        lowpassStartHz = 5000f, lowpassEndHz = 10000f, volume = 0.5f };
+                case SfxPreset.Checkpoint:
+                    return new SfxRecipe { name = "checkpoint", wave = Wave.Triangle, seconds = 0.55f, startHz = 523.25f, endHz = 523.25f,
+                        arpSemitones = 4f, arpSeconds = 0.09f, arpSteps = 3, attack = 0.003f, decay = 0.12f, sustain = 0.6f, release = 0.25f, volume = 0.6f };
+                case SfxPreset.Hit:
+                    return new SfxRecipe { name = "hit", wave = Wave.Saw, seconds = 0.13f, startHz = 240f, endHz = 90f, slideCurve = 0.5f,
+                        attack = 0.001f, decay = 0.05f, sustain = 0.2f, release = 0.06f, punch = 0.8f, noiseMix = 0.6f, drive = 0.5f,
+                        lowpassStartHz = 5000f, lowpassEndHz = 900f, volume = 0.7f };
+                case SfxPreset.Hurt:
+                    return new SfxRecipe { name = "hurt", wave = Wave.Saw, seconds = 0.26f, startHz = 440f, endHz = 150f, slideCurve = 0.8f,
+                        vibratoHz = 22f, vibratoSemitones = 0.6f, attack = 0.002f, decay = 0.1f, sustain = 0.4f, release = 0.12f,
+                        drive = 0.3f, lowpassStartHz = 3200f, lowpassEndHz = 1200f, volume = 0.6f };
+                case SfxPreset.Shoot:
+                    return new SfxRecipe { name = "shoot", wave = Wave.Square, seconds = 0.15f, startHz = 900f, endHz = 120f, slideCurve = 0.45f,
+                        attack = 0.001f, decay = 0.05f, sustain = 0.2f, release = 0.08f, punch = 0.5f, noiseMix = 0.45f, drive = 0.4f,
+                        lowpassStartHz = 8000f, lowpassEndHz = 1500f, highpassHz = 90f, volume = 0.6f };
+                case SfxPreset.Laser:
+                    return new SfxRecipe { name = "laser", wave = Wave.Saw, seconds = 0.2f, startHz = 1500f, endHz = 240f, slideCurve = 0.55f,
+                        attack = 0.001f, decay = 0.08f, sustain = 0.35f, release = 0.09f, resonance = 0.4f,
+                        lowpassStartHz = 9000f, lowpassEndHz = 2500f, volume = 0.5f };
+                case SfxPreset.Explosion:
+                    return new SfxRecipe { name = "explosion", wave = Wave.Noise, seconds = 0.95f, startHz = 170f, endHz = 60f, slideCurve = 0.6f,
+                        attack = 0.001f, decay = 0.3f, sustain = 0.3f, release = 0.55f, punch = 0.9f, subMix = 0.8f, drive = 0.6f,
+                        lowpassStartHz = 4200f, lowpassEndHz = 180f, crushHz = 9000f, volume = 0.8f };
+                case SfxPreset.Shield:
+                    return new SfxRecipe { name = "shield", wave = Wave.Sine, seconds = 0.42f, startHz = 520f, endHz = 780f, slideCurve = 0.7f,
+                        attack = 0.01f, decay = 0.15f, sustain = 0.5f, release = 0.2f, tremoloHz = 30f, tremoloDepth = 0.6f, subMix = 0.25f, volume = 0.55f };
+                case SfxPreset.Whoosh:
+                    return new SfxRecipe { name = "whoosh", wave = Wave.Noise, seconds = 0.38f, attack = 0.16f, decay = 0.05f, sustain = 0.9f, release = 0.2f,
+                        lowpassStartHz = 350f, lowpassEndHz = 5200f, resonance = 0.45f, highpassHz = 200f, volume = 0.5f };
+                case SfxPreset.Alarm:
+                    return new SfxRecipe { name = "alarm", wave = Wave.Square, seconds = 1f, startHz = 740f, endHz = 740f,
+                        vibratoHz = 3f, vibratoSemitones = 3f, attack = 0.01f, decay = 0.02f, sustain = 0.95f, release = 0.02f,
+                        duty = 0.5f, lowpassStartHz = 4500f, lowpassEndHz = 4500f, volume = 0.4f };
+                case SfxPreset.Fail:
+                    return new SfxRecipe { name = "fail", wave = Wave.Saw, seconds = 0.55f, startHz = 320f, endHz = 80f, slideCurve = 1.2f,
+                        vibratoHz = 7f, vibratoSemitones = 0.4f, attack = 0.005f, decay = 0.15f, sustain = 0.6f, release = 0.25f,
+                        lowpassStartHz = 2600f, lowpassEndHz = 700f, volume = 0.6f };
+                case SfxPreset.UiHover:
+                    return new SfxRecipe { name = "ui-hover", wave = Wave.Sine, seconds = 0.035f, startHz = 1600f, endHz = 1750f,
+                        attack = 0.002f, decay = 0.015f, sustain = 0.2f, release = 0.015f, volume = 0.22f };
+                case SfxPreset.UiClick:
+                    return new SfxRecipe { name = "ui-click", wave = Wave.Triangle, seconds = 0.05f, startHz = 1250f, endHz = 900f,
+                        attack = 0.001f, decay = 0.02f, sustain = 0.15f, release = 0.02f, noiseMix = 0.08f, volume = 0.35f };
+                case SfxPreset.UiConfirm:
+                    return new SfxRecipe { name = "ui-confirm", wave = Wave.Triangle, seconds = 0.16f, startHz = 660f, endHz = 660f,
+                        arpSemitones = 7f, arpSeconds = 0.06f, arpSteps = 1, attack = 0.002f, decay = 0.06f, sustain = 0.4f, release = 0.08f, volume = 0.38f };
+                default: // UiCancel
+                    return new SfxRecipe { name = "ui-cancel", wave = Wave.Triangle, seconds = 0.16f, startHz = 520f, endHz = 520f,
+                        arpSemitones = -5f, arpSeconds = 0.06f, arpSteps = 1, attack = 0.002f, decay = 0.06f, sustain = 0.4f, release = 0.08f, volume = 0.36f };
+            }
+        }
+
+        /// <summary>
+        /// The same sound, higher or lower and longer or shorter: <paramref name="pitch"/> 2 is an octave up,
+        /// <paramref name="length"/> 1.5 half as long again. The quickest way to fit a preset to a game: a heavy
+        /// character's jump is pitch 0.7, a small pickup is pitch 1.4 and length 0.7.
+        /// </summary>
+        public static SfxRecipe Tuned(SfxRecipe recipe, float pitch = 1f, float length = 1f)
+        {
+            var copy = recipe.Clone();
+            pitch = Mathf.Clamp(pitch <= 0f ? 1f : pitch, 0.25f, 4f);
+            length = Mathf.Clamp(length <= 0f ? 1f : length, 0.25f, 4f);
+            copy.startHz *= pitch;
+            copy.endHz *= pitch;
+            copy.seconds *= length;
+            copy.attack *= length;
+            copy.decay *= length;
+            copy.release *= length;
+            copy.arpSeconds *= length;
+            return copy;
+        }
+
+        /// <summary>
+        /// Variant <paramref name="index"/> of a sound. Variant 0 is the recipe as written; the others are siblings
+        /// nudged in pitch, length and tone. The same seed and index always give the same samples, on every machine.
+        /// </summary>
+        public static float[] RenderVariant(SfxRecipe recipe, int seed, int index, float variation = 0.5f, int sampleRate = Synth.SampleRate)
+        {
+            if (index <= 0) return Synth.Render(recipe, seed, sampleRate);
+            var random = new SynthRandom(seed * 7919 + index * 104729);
+            return Synth.Render(recipe.Varied(ref random, variation), seed + index, sampleRate);
+        }
+    }
+}

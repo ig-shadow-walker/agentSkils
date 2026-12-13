@@ -1,0 +1,403 @@
+using System.Collections.Generic;
+using System.Linq;
+using UnityEditor;
+using UnityEditor.Build;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.Profiling;
+using UnityEngine.Rendering;
+using UnityEngine.SceneManagement;
+
+namespace Game.Diagnostics.Authoring
+{
+    /// <summary>
+    /// Tools ▸ Game ▸ Diagnostics ▸ Audit Open Scenes: reads the open scenes and the project settings for the things
+    /// that most often turn out to be the bug, and writes one report to the Console — a line per subject, each
+    /// starting with "[SceneAudit]", problems as warnings. Nothing is changed.
+    ///
+    /// One short line per subject on purpose: a long single message is cut when the Console is read back.
+    /// </summary>
+    public static class SceneAudit
+    {
+        const string Tag = "[SceneAudit]";
+        const int BigTexture = 2048;
+        const float FarFromOrigin = 5000f;
+
+        static int problems;
+        static int number;
+
+        [MenuItem("Tools/Game/Diagnostics/Audit Open Scenes")]
+        public static void Run()
+        {
+            problems = 0;
+            number = 0;
+            var objects = new List<GameObject>();
+            var sceneNames = new List<string>();
+            for (var i = 0; i < SceneManager.sceneCount; i++)
+            {
+                var scene = SceneManager.GetSceneAt(i);
+                if (!scene.isLoaded) continue;
+                sceneNames.Add(string.IsNullOrEmpty(scene.name) ? "(unsaved scene)" : scene.name);
+                foreach (var root in scene.GetRootGameObjects())
+                    objects.AddRange(root.GetComponentsInChildren<Transform>(true).Select(t => t.gameObject));
+            }
+
+            var pipeline = GraphicsSettings.currentRenderPipeline;
+            var pipelineName = pipeline == null ? "Built-in" : pipeline.GetType().Name.Contains("Universal") ? "URP" : pipeline.GetType().Name.Contains("HD") ? "HDRP" : pipeline.GetType().Name;
+            Note($"Scenes: {string.Join(", ", sceneNames)} — {objects.Count} objects, {objects.Count(o => o.activeInHierarchy)} active. " +
+                 $"Pipeline {pipelineName}; colour space {PlayerSettings.colorSpace}; input: {InputBackend}.");
+
+            Project();
+            MissingScripts(objects);
+            Materials(objects, pipelineName);
+            Meshes(objects);
+            Textures(objects);
+            Physics(objects);
+            Lights(objects);
+            Cameras(objects);
+            Audio(objects);
+            Ui(objects);
+            Placement(objects);
+
+            if (problems == 0) Debug.Log($"{Tag} Done: no problems found in {number} checks.");
+            else Debug.LogWarning($"{Tag} Done: {problems} problem(s) in {number} checks. Read the warnings above; each names the objects.");
+        }
+
+        // ─── project ─────────────────────────────────────────────────────────────
+
+        static string InputBackend
+        {
+            get
+            {
+#if ENABLE_INPUT_SYSTEM && ENABLE_LEGACY_INPUT_MANAGER
+                return "both (Input System and Input Manager)";
+#elif ENABLE_INPUT_SYSTEM
+                return "Input System package only (UnityEngine.Input throws)";
+#else
+                return "old Input Manager only (the Input System's devices are null)";
+#endif
+            }
+        }
+
+        static void Project()
+        {
+            // Scenes that are open but not in the build list play in the Editor and are missing from a build.
+            var listed = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToList();
+            var missing = new List<string>();
+            for (var i = 0; i < SceneManager.sceneCount; i++)
+            {
+                var scene = SceneManager.GetSceneAt(i);
+                if (scene.isLoaded && !string.IsNullOrEmpty(scene.path) && !listed.Contains(scene.path)) missing.Add(scene.name);
+            }
+            if (missing.Count > 0) Problem($"Build Settings: {Some(missing)} not in the build's scene list ({listed.Count} listed). It plays here and is absent from a build; SceneManager.LoadScene by name fails there.");
+            else Note($"Build Settings: {listed.Count} scene(s) listed, the open ones included.");
+
+            var target = NamedBuildTarget.FromBuildTargetGroup(BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget));
+            var stripping = PlayerSettings.GetManagedStrippingLevel(target);
+            var backend = PlayerSettings.GetScriptingBackend(target);
+            var line = $"Build: target {EditorUserBuildSettings.activeBuildTarget}, {backend}, managed stripping {stripping}.";
+            if (stripping == ManagedStrippingLevel.High || stripping == ManagedStrippingLevel.Medium)
+                line += " Code reached only by reflection, by name or from JSON can be stripped from a build: keep it with [Preserve] or a link.xml.";
+            Note(line);
+
+            var noReload = EditorSettings.enterPlayModeOptionsEnabled && (EditorSettings.enterPlayModeOptions & EnterPlayModeOptions.DisableDomainReload) != 0;
+            Note(noReload
+                ? "Enter Play Mode: domain reload is OFF. Static fields and static events keep their values between runs; every one needs a reset in a [RuntimeInitializeOnLoadMethod(SubsystemRegistration)] method."
+                : "Enter Play Mode: domain reload is on. (The agent's play tests still run with it off: static fields and events need a reset method to behave the same there.)");
+        }
+
+        // ─── scripts ─────────────────────────────────────────────────────────────
+
+        static void MissingScripts(List<GameObject> objects)
+        {
+            var bad = objects.Where(o => GameObjectUtility.GetMonoBehavioursWithMissingScriptCount(o) > 0).ToList();
+            if (bad.Count > 0) Problem($"Missing scripts on {bad.Count} object(s): {Paths(bad)}. A script was deleted, renamed without its .meta, or does not compile.");
+            else Note("Missing scripts: none.");
+        }
+
+        // ─── materials ───────────────────────────────────────────────────────────
+
+        static void Materials(List<GameObject> objects, string pipelineName)
+        {
+            var none = new List<GameObject>();
+            var pink = new List<GameObject>();
+            var wrongPipeline = new List<GameObject>();
+            var shaders = new HashSet<string>();
+            var materials = new HashSet<Material>();
+            foreach (var renderer in objects.SelectMany(o => o.GetComponents<Renderer>()))
+            {
+                if (renderer is ParticleSystemRenderer particles && particles.renderMode == ParticleSystemRenderMode.None) continue;
+                var shared = renderer.sharedMaterials;
+                if (shared.Length == 0 || shared.Any(m => m == null))
+                {
+                    none.Add(renderer.gameObject);
+                    continue;
+                }
+                foreach (var material in shared)
+                {
+                    materials.Add(material);
+                    var shader = material.shader;
+                    if (shader == null || shader.name == "Hidden/InternalErrorShader" || !shader.isSupported)
+                    {
+                        pink.Add(renderer.gameObject);
+                        continue;
+                    }
+                    if (WrongPipeline(shader.name, pipelineName))
+                    {
+                        wrongPipeline.Add(renderer.gameObject);
+                        shaders.Add(shader.name);
+                    }
+                }
+            }
+            if (none.Count > 0) Problem($"Renderers with no material or an empty slot (drawn pink): {Paths(none)}.");
+            if (pink.Count > 0) Problem($"Materials whose shader is missing or failed to compile (pink): {Paths(pink)}. Read the shader's errors in the Console.");
+            if (wrongPipeline.Count > 0)
+                Problem($"Materials made for another render pipeline than {pipelineName} (pink): {Paths(wrongPipeline)} — shaders {Some(shaders.ToList())}. Give them this pipeline's Lit shader, or convert them (Window ▸ Rendering ▸ Render Pipeline Converter for URP).");
+            if (none.Count + pink.Count + wrongPipeline.Count == 0) Note($"Materials: {materials.Count} in use, none missing, pink or from another pipeline.");
+        }
+
+        static bool WrongPipeline(string shader, string pipeline)
+        {
+            var builtIn = shader == "Standard" || shader == "Standard (Specular setup)" || shader.StartsWith("Legacy Shaders/") ||
+                          shader.StartsWith("Mobile/") || shader.StartsWith("Nature/") || shader == "Autodesk Interactive";
+            var urp = shader.StartsWith("Universal Render Pipeline/");
+            var hdrp = shader.StartsWith("HDRP/");
+            switch (pipeline)
+            {
+                case "Built-in": return urp || hdrp || shader.StartsWith("Shader Graphs/");
+                case "URP": return builtIn || hdrp;
+                case "HDRP": return builtIn || urp;
+                default: return false;
+            }
+        }
+
+        // ─── geometry ────────────────────────────────────────────────────────────
+
+        static void Meshes(List<GameObject> objects)
+        {
+            var empty = new List<GameObject>();
+            var weights = new Dictionary<Mesh, long>();
+            long triangles = 0;
+            var renderers = 0;
+            foreach (var go in objects)
+            {
+                if (!go.activeInHierarchy) continue;
+                Mesh mesh = null;
+                var filter = go.GetComponent<MeshFilter>();
+                var skinned = go.GetComponent<SkinnedMeshRenderer>();
+                if (filter != null && go.GetComponent<MeshRenderer>() != null) mesh = filter.sharedMesh;
+                else if (skinned != null) mesh = skinned.sharedMesh;
+                else continue;
+                renderers++;
+                if (mesh == null)
+                {
+                    empty.Add(go);
+                    continue;
+                }
+                long count = 0;
+                for (var sub = 0; sub < mesh.subMeshCount; sub++) count += mesh.GetIndexCount(sub) / 3;
+                triangles += count;
+                weights[mesh] = count;
+            }
+            if (empty.Count > 0) Problem($"Mesh renderers with no mesh (draw nothing): {Paths(empty)}.");
+            var heavy = weights.OrderByDescending(w => w.Value).Take(3).Select(w => $"{w.Key.name} {w.Value:N0}");
+            Note($"Geometry: {renderers} active mesh renderers, {triangles:N0} triangles in the scene (before culling), {weights.Count} different meshes. Heaviest: {string.Join(", ", heavy)}.");
+        }
+
+        static void Textures(List<GameObject> objects)
+        {
+            var seen = new HashSet<Texture>();
+            foreach (var material in objects.SelectMany(o => o.GetComponents<Renderer>()).SelectMany(r => r.sharedMaterials).Where(m => m != null).Distinct())
+                foreach (var id in material.GetTexturePropertyNameIDs())
+                {
+                    var texture = material.GetTexture(id);
+                    if (texture != null) seen.Add(texture);
+                }
+            long bytes = 0;
+            var big = new List<string>();
+            var flat = new List<string>();
+            foreach (var texture in seen)
+            {
+                bytes += Profiler.GetRuntimeMemorySizeLong(texture);
+                if (texture.width > BigTexture || texture.height > BigTexture) big.Add($"{texture.name} {texture.width}×{texture.height}");
+                if (texture is Texture2D && texture.mipmapCount <= 1 && texture.width >= 256) flat.Add(texture.name);
+            }
+            var line = $"Textures: {seen.Count} on scene materials, about {bytes / 1048576f:0.0} MB.";
+            if (big.Count > 0) line += $" Larger than {BigTexture}: {Some(big)} — lower Max Size in the import settings unless it fills the screen.";
+            if (flat.Count > 0) line += $" No mipmaps (shimmer at a distance, more memory traffic): {Some(flat)}.";
+            if (big.Count > 0) Problem(line);
+            else Note(line);
+        }
+
+        // ─── physics ─────────────────────────────────────────────────────────────
+
+        static void Physics(List<GameObject> objects)
+        {
+            var skewed = new List<GameObject>();
+            var concave = new List<GameObject>();
+            var bodiless = new List<GameObject>();
+            var colliders = 0;
+            foreach (var collider in objects.SelectMany(o => o.GetComponents<Collider>()))
+            {
+                colliders++;
+                var s = collider.transform.lossyScale;
+                var uneven = Mathf.Abs(s.x - s.y) > 0.01f * Mathf.Abs(s.x) + 0.001f || Mathf.Abs(s.y - s.z) > 0.01f * Mathf.Abs(s.y) + 0.001f;
+                var flipped = s.x < 0f || s.y < 0f || s.z < 0f;
+                if ((uneven && (collider is SphereCollider || collider is CapsuleCollider)) || flipped) skewed.Add(collider.gameObject);
+                if (collider is MeshCollider mesh && !mesh.convex)
+                {
+                    var body = collider.attachedRigidbody;
+                    if (body != null && !body.isKinematic) concave.Add(collider.gameObject);
+                }
+            }
+            var bodies = objects.SelectMany(o => o.GetComponents<Rigidbody>()).ToList();
+            foreach (var body in bodies)
+                if (body.GetComponentsInChildren<Collider>(true).Length == 0)
+                    bodiless.Add(body.gameObject);
+            var discrete = bodies.Count(b => !b.isKinematic && b.collisionDetectionMode == CollisionDetectionMode.Discrete);
+            var unsmoothed = bodies.Count(b => !b.isKinematic && b.interpolation == RigidbodyInterpolation.None);
+
+            if (skewed.Count > 0) Problem($"Sphere or capsule colliders under an uneven or negative scale (the shape no longer matches what is drawn): {Paths(skewed)}. Scale a child for the look and keep the collider's object at a uniform scale.");
+            if (concave.Count > 0) Problem($"Moving Rigidbodies with a non-convex MeshCollider (not supported; they fall through things): {Paths(concave)}. Tick Convex or use primitive colliders.");
+            if (bodiless.Count > 0) Problem($"Rigidbodies with no collider (they fall through everything): {Paths(bodiless)}.");
+            Note($"Physics: {colliders} colliders, {bodies.Count} Rigidbodies; {discrete} moving bodies use Discrete collision (fast ones tunnel through thin colliders: use Continuous Dynamic on those only), " +
+                 $"{unsmoothed} have Interpolate off (a body the camera follows looks jittery without it). Fixed timestep {Time.fixedDeltaTime:0.####} s.");
+        }
+
+        // ─── lights, cameras, audio ──────────────────────────────────────────────
+
+        static void Lights(List<GameObject> objects)
+        {
+            var lights = objects.Where(o => o.activeInHierarchy).SelectMany(o => o.GetComponents<Light>()).Where(l => l.enabled).ToList();
+            var shadowed = lights.Count(l => l.shadows != LightShadows.None);
+            var casters = objects.Where(o => o.activeInHierarchy).SelectMany(o => o.GetComponents<Renderer>())
+                .Count(r => r.enabled && r.shadowCastingMode != ShadowCastingMode.Off);
+            var line = $"Lights: {lights.Count} enabled ({lights.Count(l => l.type == LightType.Directional)} directional, {lights.Count(l => l.type == LightType.Point)} point, " +
+                       $"{lights.Count(l => l.type == LightType.Spot)} spot); {shadowed} cast shadows; {casters} renderers cast shadows.";
+            if (lights.Count == 0) Problem(line + " No light: lit materials render black unless the scene has ambient or baked lighting.");
+            else if (shadowed > 2) Problem(line + " More than two shadow-casting lights: each one redraws its casters. Keep shadows on the key light and one more at most.");
+            else Note(line);
+        }
+
+        static void Cameras(List<GameObject> objects)
+        {
+            var cameras = objects.Where(o => o.activeInHierarchy).SelectMany(o => o.GetComponents<Camera>()).Where(c => c.enabled).ToList();
+            var main = cameras.Count(c => c.CompareTag("MainCamera"));
+            var issues = new List<string>();
+            if (cameras.Count == 0) issues.Add("no enabled camera: the Game view shows nothing");
+            if (cameras.Count > 0 && main == 0) issues.Add("none is tagged MainCamera, so Camera.main is null");
+            if (main > 1) issues.Add($"{main} are tagged MainCamera, so Camera.main is whichever Unity finds first");
+            foreach (var camera in cameras)
+            {
+                if (camera.nearClipPlane < 0.02f || camera.farClipPlane / Mathf.Max(0.0001f, camera.nearClipPlane) > 100000f)
+                    issues.Add($"{camera.name} has near {camera.nearClipPlane} / far {camera.farClipPlane}: too wide a range makes distant surfaces flicker (raise near first)");
+                var p = camera.transform.position;
+                if (float.IsNaN(p.x) || float.IsNaN(p.y) || float.IsNaN(p.z)) issues.Add($"{camera.name}'s position is not a number");
+            }
+            var line = $"Cameras: {cameras.Count} enabled, {main} tagged MainCamera.";
+            if (issues.Count > 0) Problem(line + " " + string.Join("; ", issues) + ".");
+            else Note(line);
+        }
+
+        static void Audio(List<GameObject> objects)
+        {
+            var listeners = objects.Where(o => o.activeInHierarchy).SelectMany(o => o.GetComponents<AudioListener>()).Count(l => l.enabled);
+            var sources = objects.SelectMany(o => o.GetComponents<AudioSource>()).ToList();
+            var silent = sources.Where(s => s.playOnAwake && s.clip == null).Select(s => s.gameObject).ToList();
+            var line = $"Audio: {listeners} AudioListener(s), {sources.Count} AudioSources.";
+            if (listeners != 1) Problem(line + (listeners == 0 ? " No listener: nothing is heard." : " More than one listener: Unity warns every frame and uses one."));
+            else if (silent.Count > 0) Problem(line + $" Play On Awake with no clip: {Paths(silent)}.");
+            else Note(line);
+        }
+
+        // ─── interface ───────────────────────────────────────────────────────────
+
+        static void Ui(List<GameObject> objects)
+        {
+            var canvases = objects.SelectMany(o => o.GetComponents<Canvas>()).Count(c => c.isRootCanvas);
+            var systems = objects.Where(o => o.activeInHierarchy).SelectMany(o => o.GetComponents<EventSystem>()).ToList();
+            var line = $"UI: {canvases} root canvas(es), {systems.Count} EventSystem(s).";
+            if (canvases == 0)
+            {
+                Note(line);
+                return;
+            }
+            if (systems.Count == 0)
+            {
+                Problem(line + " A Canvas with no EventSystem: buttons do not respond.");
+                return;
+            }
+            if (systems.Count > 1) line += " More than one EventSystem: only one is used, and Unity warns.";
+            var module = systems[0].GetComponent<BaseInputModule>();
+            var name = module != null ? module.GetType().Name : "none";
+            line += $" Input module: {name}.";
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+            var wrong = name != "InputSystemUIInputModule";
+            if (wrong) line += " Only the Input System is active: the EventSystem needs InputSystemUIInputModule, or the UI is dead and StandaloneInputModule throws every frame.";
+#elif ENABLE_LEGACY_INPUT_MANAGER && !ENABLE_INPUT_SYSTEM
+            var wrong = name != "StandaloneInputModule";
+            if (wrong) line += " Only the old Input Manager is active: the EventSystem needs StandaloneInputModule.";
+#else
+            var wrong = module == null;
+#endif
+            if (wrong || systems.Count > 1) Problem(line);
+            else Note(line);
+        }
+
+        // ─── placement ───────────────────────────────────────────────────────────
+
+        static void Placement(List<GameObject> objects)
+        {
+            var far = objects.Where(o => o.transform.position.sqrMagnitude > FarFromOrigin * FarFromOrigin).ToList();
+            var broken = objects.Where(o =>
+            {
+                var p = o.transform.position;
+                var s = o.transform.localScale;
+                return float.IsNaN(p.x) || float.IsNaN(p.y) || float.IsNaN(p.z) || float.IsInfinity(p.x) || float.IsInfinity(p.y) || float.IsInfinity(p.z) ||
+                       float.IsNaN(s.x) || float.IsNaN(s.y) || float.IsNaN(s.z);
+            }).ToList();
+            var flat = objects.Where(o => o.GetComponent<Renderer>() != null &&
+                                          (o.transform.lossyScale.x == 0f || o.transform.lossyScale.y == 0f || o.transform.lossyScale.z == 0f)).ToList();
+            if (broken.Count > 0) Problem($"Transforms that are not a number: {Paths(broken)}.");
+            if (far.Count > 0) Problem($"Objects more than {FarFromOrigin:0} units from the origin (floats lose precision: jitter, shaky shadows): {Paths(far)}.");
+            if (flat.Count > 0) Problem($"Renderers scaled to zero on an axis (invisible): {Paths(flat)}.");
+            if (broken.Count + far.Count + flat.Count == 0) Note("Placement: nothing far from the origin, scaled to zero or not a number.");
+        }
+
+        // ─── output ──────────────────────────────────────────────────────────────
+
+        static void Note(string text)
+        {
+            number++;
+            Debug.Log($"{Tag} {number:00} {text}");
+        }
+
+        static void Problem(string text)
+        {
+            number++;
+            problems++;
+            Debug.LogWarning($"{Tag} {number:00} PROBLEM {text}");
+        }
+
+        static string Paths(List<GameObject> objects)
+        {
+            var distinct = objects.Distinct().ToList();
+            return Some(distinct.Select(Path).ToList());
+        }
+
+        static string Some(List<string> items)
+        {
+            var shown = items.Take(3);
+            return string.Join(", ", shown) + (items.Count > 3 ? $" and {items.Count - 3} more" : "");
+        }
+
+        /// <summary>The object's path, cut from the front when long: the Console is read back in short lines.</summary>
+        static string Path(GameObject go)
+        {
+            var path = go.name;
+            for (var parent = go.transform.parent; parent != null; parent = parent.parent) path = parent.name + "/" + path;
+            return path.Length > 64 ? "…" + path.Substring(path.Length - 63) : path;
+        }
+    }
+}

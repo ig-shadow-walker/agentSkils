@@ -1,0 +1,73 @@
+using UnityEngine;
+
+namespace Game.UI
+{
+    /// <summary>What a colour means on screen. One meaning, one colour, in the HUD and in every menu.</summary>
+    public enum UiRole
+    {
+        Neutral,
+        Danger,
+        Reward,
+        Shield,
+        Boost,
+        Objective,
+        Disabled,
+    }
+
+    /// <summary>
+    /// The interface's colours in one asset: neutral surfaces and text, and a small status palette. Create one with
+    /// Assets ▸ Create ▸ Game UI ▸ Theme, set it from the game's art direction, and give it to HudView and the menus.
+    /// </summary>
+    [CreateAssetMenu(menuName = "Game UI/Theme", fileName = "UiTheme")]
+    public class UiTheme : ScriptableObject
+    {
+        [Header("Surfaces")]
+        public Color panel = new Color(0.04f, 0.055f, 0.086f, 0.82f);
+        public Color panelEdge = new Color(1f, 1f, 1f, 0.16f);
+        public Color scrim = new Color(0f, 0f, 0f, 0.62f);
+        [Tooltip("The empty part of a meter.")]
+        public Color track = new Color(1f, 1f, 1f, 0.12f);
+
+        [Header("Text")]
+        public Color text = new Color(0.94f, 0.96f, 0.98f, 1f);
+        public Color textMuted = new Color(0.94f, 0.96f, 0.98f, 0.62f);
+
+        [Header("Status: one colour per meaning")]
+        public Color danger = new Color(1f, 0.30f, 0.26f, 1f);
+        public Color reward = new Color(1f, 0.80f, 0.26f, 1f);
+        public Color shield = new Color(0.33f, 0.80f, 1f, 1f);
+        public Color boost = new Color(1f, 0.56f, 0.20f, 1f);
+        public Color objective = new Color(0.62f, 0.94f, 0.56f, 1f);
+        public Color disabled = new Color(0.55f, 0.58f, 0.62f, 0.55f);
+
+        public Color For(UiRole role)
+        {
+            switch (role)
+            {
+                case UiRole.Danger: return danger;
+                case UiRole.Reward: return reward;
+                case UiRole.Shield: return shield;
+                case UiRole.Boost: return boost;
+                case UiRole.Objective: return objective;
+                case UiRole.Disabled: return disabled;
+                default: return text;
+            }
+        }
+
+        /// <summary>The colour for a role from <paramref name="theme"/>, or the built-in one when no theme is set.</summary>
+        public static Color Of(UiTheme theme, UiRole role)
+        {
+            if (theme != null) return theme.For(role);
+            switch (role)
+            {
+                case UiRole.Danger: return new Color(1f, 0.30f, 0.26f, 1f);
+                case UiRole.Reward: return new Color(1f, 0.80f, 0.26f, 1f);
+                case UiRole.Shield: return new Color(0.33f, 0.80f, 1f, 1f);
+                case UiRole.Boost: return new Color(1f, 0.56f, 0.20f, 1f);
+                case UiRole.Objective: return new Color(0.62f, 0.94f, 0.56f, 1f);
+                case UiRole.Disabled: return new Color(0.55f, 0.58f, 0.62f, 0.55f);
+                default: return new Color(0.94f, 0.96f, 0.98f, 1f);
+            }
+        }
+    }
+}

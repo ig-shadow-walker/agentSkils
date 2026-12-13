@@ -1,0 +1,6 @@
+{
+  "name": "Unity 3D AAA Graphics Builder",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "Turns prototype visuals into premium graphics: art direction, procedural hero and world models, material kits, lighting, shadows, post-processing, shaders, LOD and instancing, render budgets and a 10-category visual scorecard. For \"make it look AAA\", \"it looks basic\", \"improve the lighting\".",
+  "version": "1.0.0"
+}

@@ -1,0 +1,94 @@
+using UnityEngine;
+
+namespace Game.UI
+{
+    /// <summary>
+    /// Keeps this RectTransform inside the part of the screen a notch, a rounded corner or a home bar does not cover
+    /// (Screen.safeArea). Put it on one stretched child of the Canvas and build the HUD and the touch controls inside
+    /// it; full-bleed art (scrims, vignettes, backgrounds) stays outside, on the Canvas itself.
+    ///
+    /// Recent Unity 6 versions of uGUI have a Safe Area component of their own (UnityEngine.UI.SafeArea); this one
+    /// also runs on Unity 2022.3 and can pretend to have insets, which is how the layout test checks a notch.
+    /// </summary>
+    [RequireComponent(typeof(RectTransform))]
+    public class SafeAreaFitter : MonoBehaviour
+    {
+        [Tooltip("Which edges follow the safe area. Turn one off for a bar that is meant to reach the screen's edge.")]
+        public bool left = true;
+        public bool right = true;
+        public bool top = true;
+        public bool bottom = true;
+
+        static bool simulating;
+        static Rect simulated;
+
+        RectTransform rect;
+        Rect applied = new Rect(-1f, -1f, 0f, 0f);
+
+        /// <summary>
+        /// Pretends the device has these insets, as fractions of the screen (x, y, width, height from the bottom
+        /// left): a layout test's way to check a notch without a phone. <see cref="StopSimulating"/> ends it.
+        /// </summary>
+        public static void Simulate(Rect normalized)
+        {
+            simulating = true;
+            simulated = normalized;
+        }
+
+        public static void StopSimulating()
+        {
+            simulating = false;
+        }
+
+        /// <summary>The safe area as fractions of the screen.</summary>
+        public static Rect Normalized()
+        {
+            if (simulating) return simulated;
+            float w = Screen.width, h = Screen.height;
+            if (w <= 0f || h <= 0f) return new Rect(0f, 0f, 1f, 1f);
+            var safe = Screen.safeArea;
+            return Rect.MinMaxRect(
+                Mathf.Clamp01(safe.xMin / w), Mathf.Clamp01(safe.yMin / h),
+                Mathf.Clamp01(safe.xMax / w), Mathf.Clamp01(safe.yMax / h));
+        }
+
+        /// <summary>The safe area in screen pixels from the bottom left.</summary>
+        public static Rect Pixels()
+        {
+            var n = Normalized();
+            return new Rect(n.x * Screen.width, n.y * Screen.height, n.width * Screen.width, n.height * Screen.height);
+        }
+
+        // Play tests run with domain reload off: statics outlive a run unless they are reset here.
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics()
+        {
+            simulating = false;
+            simulated = new Rect(0f, 0f, 1f, 1f);
+        }
+
+        void OnEnable()
+        {
+            rect = (RectTransform)transform;
+            applied = new Rect(-1f, -1f, 0f, 0f);
+            Apply();
+        }
+
+        // Rotation, a resized window and a folding screen all change the safe area while the game runs.
+        void Update()
+        {
+            Apply();
+        }
+
+        void Apply()
+        {
+            var area = Normalized();
+            if (area == applied) return;
+            applied = area;
+            rect.anchorMin = new Vector2(left ? area.xMin : 0f, bottom ? area.yMin : 0f);
+            rect.anchorMax = new Vector2(right ? area.xMax : 1f, top ? area.yMax : 1f);
+            rect.offsetMin = Vector2.zero;
+            rect.offsetMax = Vector2.zero;
+        }
+    }
+}

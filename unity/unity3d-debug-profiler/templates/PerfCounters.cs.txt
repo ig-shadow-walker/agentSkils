@@ -1,0 +1,130 @@
+using System;
+using System.Collections.Generic;
+using Unity.Profiling;
+using Unity.Profiling.LowLevel.Unsafe;
+
+namespace Game.Diagnostics
+{
+    /// <summary>
+    /// Unity's own frame counters, read through ProfilerRecorder: no Profiler window needed, almost free to read,
+    /// and the same numbers the Profiler and the Game view's Stats panel show. Start() once, read the properties
+    /// each frame (they are the last finished frame's values), Dispose() when done.
+    ///
+    /// The render counters exist in the Editor and in Development builds only; in a release build they read -1.
+    /// In the Editor they count every camera drawn that frame, an open Scene view included. Which counters exist
+    /// changes between Unity versions (Unity 6000.6 has no batch total): a missing one reads -1, never a 0 that
+    /// looks like a measurement.
+    /// </summary>
+    public sealed class PerfCounters : IDisposable
+    {
+        ProfilerRecorder drawCalls, batches, setPass, triangles, vertices, shadowCasters;
+        ProfilerRecorder gcAllocated, usedMemory, reservedMemory, gcUsed, textureMemory, meshMemory;
+        ProfilerRecorder gameObjects, materials, textures, meshes;
+        ProfilerRecorder mainThread;
+
+        public bool Running { get; private set; }
+
+        public void Start()
+        {
+            if (Running) return;
+            Running = true;
+            // A recorder started on a name this Editor does not have still reads 0, so ask what exists first — by
+            // category too: other categories reuse the names (UI Toolkit has a "Batches Count" of its own).
+            var known = new HashSet<string>();
+            var handles = new List<ProfilerRecorderHandle>();
+            ProfilerRecorderHandle.GetAvailable(handles);
+            foreach (var handle in handles)
+            {
+                var description = ProfilerRecorderHandle.GetDescription(handle);
+                known.Add(description.Category.Name + "/" + description.Name);
+            }
+
+            drawCalls = Begin(known, ProfilerCategory.Render, "Draw Calls Count");
+            batches = Begin(known, ProfilerCategory.Render, "Total Batches Count", "Batches Count");
+            setPass = Begin(known, ProfilerCategory.Render, "SetPass Calls Count");
+            triangles = Begin(known, ProfilerCategory.Render, "Triangles Count");
+            vertices = Begin(known, ProfilerCategory.Render, "Vertices Count");
+            shadowCasters = Begin(known, ProfilerCategory.Render, "Shadow Casters Count");
+            gcAllocated = Begin(known, ProfilerCategory.Memory, "GC Allocated In Frame");
+            usedMemory = Begin(known, ProfilerCategory.Memory, "Total Used Memory");
+            reservedMemory = Begin(known, ProfilerCategory.Memory, "Total Reserved Memory");
+            gcUsed = Begin(known, ProfilerCategory.Memory, "GC Used Memory");
+            textureMemory = Begin(known, ProfilerCategory.Memory, "Texture Memory");
+            meshMemory = Begin(known, ProfilerCategory.Memory, "Mesh Memory");
+            gameObjects = Begin(known, ProfilerCategory.Memory, "Game Object Count");
+            materials = Begin(known, ProfilerCategory.Memory, "Material Count");
+            textures = Begin(known, ProfilerCategory.Memory, "Texture Count");
+            meshes = Begin(known, ProfilerCategory.Memory, "Mesh Count");
+            mainThread = Begin(known, ProfilerCategory.Internal, "Main Thread");
+        }
+
+        /// <summary>The first of the names this Editor or player has; nothing (it reads -1) when it has none of them.</summary>
+        static ProfilerRecorder Begin(HashSet<string> known, ProfilerCategory category, params string[] names)
+        {
+            foreach (var name in names)
+                if (known.Contains(category.Name + "/" + name))
+                    return ProfilerRecorder.StartNew(category, name);
+            return default;
+        }
+
+        public void Dispose()
+        {
+            if (!Running) return;
+            Running = false;
+            End(ref drawCalls);
+            End(ref batches);
+            End(ref setPass);
+            End(ref triangles);
+            End(ref vertices);
+            End(ref shadowCasters);
+            End(ref gcAllocated);
+            End(ref usedMemory);
+            End(ref reservedMemory);
+            End(ref gcUsed);
+            End(ref textureMemory);
+            End(ref meshMemory);
+            End(ref gameObjects);
+            End(ref materials);
+            End(ref textures);
+            End(ref meshes);
+            End(ref mainThread);
+        }
+
+        static void End(ref ProfilerRecorder recorder)
+        {
+            if (recorder.Valid) recorder.Dispose();
+            recorder = default;
+        }
+
+        /// <summary>-1 when the counter does not exist here (a release build, or a Unity version without it).</summary>
+        static long Read(ProfilerRecorder recorder) => recorder.Valid ? recorder.LastValue : -1;
+
+        public bool HasRenderCounters => drawCalls.Valid;
+
+        public long DrawCalls => Read(drawCalls);
+        public long Batches => Read(batches);
+        public long SetPassCalls => Read(setPass);
+        public long Triangles => Read(triangles);
+        public long Vertices => Read(vertices);
+        public long ShadowCasters => Read(shadowCasters);
+
+        /// <summary>Managed bytes allocated during the last frame. Anything above 0 in steady play feeds the garbage collector.</summary>
+        public long GcAllocatedInFrame => Read(gcAllocated);
+
+        public long UsedMemory => Read(usedMemory);
+        public long ReservedMemory => Read(reservedMemory);
+        public long GcUsedMemory => Read(gcUsed);
+        public long TextureMemory => Read(textureMemory);
+        public long MeshMemory => Read(meshMemory);
+
+        public long GameObjects => Read(gameObjects);
+        public long Materials => Read(materials);
+        public long Textures => Read(textures);
+        public long Meshes => Read(meshes);
+
+        /// <summary>The main thread's time for the last frame, in milliseconds; -1 when unknown.</summary>
+        public float MainThreadMs => mainThread.Valid ? mainThread.LastValue / 1000000f : -1f;
+
+        public static string Megabytes(long bytes) => bytes < 0 ? "n/a" : (bytes / 1048576f).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+    }
+}

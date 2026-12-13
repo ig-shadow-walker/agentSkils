@@ -1,0 +1,164 @@
+// Emitter sigils and targeting reticles drawn from signed distance functions on one quad — no texture, razor sharp at
+// any size. _Style: 0 hex accelerator · 1 clockwork dial · 2 arcane star · 3 waveform ring · 4 void corona ·
+// 5 right-angled cyber reticle. Additive. Universal Render Pipeline. Save as VfxSdfSigil.shader.
+Shader "Game/VFX/SDF Sigil"
+{
+    Properties
+    {
+        _VfxTime ("Effect Time", Float) = 0
+        _Intensity ("Intensity", Range(0, 4)) = 1
+        _Style ("Style (0-5)", Float) = 0
+        _SpinDir ("Spin Direction", Float) = 1
+        _CoreColor ("Core", Color) = (1, 0.96, 0.86, 1)
+        _PrimaryColor ("Primary", Color) = (0.14, 0.91, 0.82, 1)
+        _SecondaryColor ("Secondary", Color) = (0.41, 0.6, 1, 1)
+    }
+    SubShader
+    {
+        Tags { "RenderPipeline" = "UniversalPipeline" "RenderType" = "Transparent" "Queue" = "Transparent" "IgnoreProjector" = "True" }
+        Pass
+        {
+            Name "Vfx"
+            Blend SrcAlpha One
+            ZWrite Off
+            Cull Off
+
+            HLSLPROGRAM
+            #pragma vertex Vert
+            #pragma fragment Frag
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+
+            CBUFFER_START(UnityPerMaterial)
+                float _VfxTime;
+                float _Intensity;
+                float _Style;
+                float _SpinDir;
+                float4 _CoreColor;
+                float4 _PrimaryColor;
+                float4 _SecondaryColor;
+            CBUFFER_END
+
+            struct Attributes
+            {
+                float4 positionOS : POSITION;
+                float2 uv : TEXCOORD0;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;
+                float2 uv : TEXCOORD0;
+                UNITY_VERTEX_OUTPUT_STEREO
+            };
+
+            Varyings Vert(Attributes input)
+            {
+                Varyings output;
+                UNITY_SETUP_INSTANCE_ID(input);
+                UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(output);
+                output.positionCS = TransformObjectToHClip(input.positionOS.xyz);
+                output.uv = input.uv;
+                return output;
+            }
+
+            // atan2(0, 0) is undefined; the nudge keeps the centre pixel a number.
+            float VfxAngle(float2 p)
+            {
+                return atan2(p.y, p.x + 1e-6);
+            }
+
+            float VfxSdPolygon(float2 p, float r, float sides)
+            {
+                float a = VfxAngle(p);
+                float seg = 6.2831853 / sides;
+                return cos(floor(0.5 + a / seg) * seg - a) * length(p) - r;
+            }
+
+            // A glowing line from a distance: x * x, never pow(abs(d), 2), which is slower and can return NaN at 0.
+            float VfxGlowLine(float d, float sharpness)
+            {
+                float x = d * sharpness;
+                return exp(-(x * x));
+            }
+
+            float4 Frag(Varyings input) : SV_Target
+            {
+                float2 p = (input.uv - 0.5) * 2.0;
+                float r = length(p);
+                clip(1.02 - r);
+
+                float a0 = VfxAngle(p);
+                float rot1 = _VfxTime * 2.0 * _SpinDir;
+                float rot2 = -_VfxTime * 2.9 * _SpinDir;
+                float2 p1 = float2(p.x * cos(rot1) - p.y * sin(rot1), p.x * sin(rot1) + p.y * cos(rot1));
+                float2 p2 = float2(p.x * cos(rot2) - p.y * sin(rot2), p.x * sin(rot2) + p.y * cos(rot2));
+
+                float stroke = 0.0;
+                float accent = 0.0;
+
+                if (_Style < 0.5)
+                {
+                    // 0: hexagonal accelerator / prism ring
+                    stroke = VfxGlowLine(abs(VfxSdPolygon(p1, 0.72, 6.0)), 26.0) * 1.1 +
+                             VfxGlowLine(abs(VfxSdPolygon(p2, 0.48, 6.0)), 30.0) * 0.85 +
+                             VfxGlowLine(r - 0.88, 28.0) * 0.7;
+                    accent = smoothstep(0.92, 0.99, cos(VfxAngle(p1) * 6.0)) *
+                             smoothstep(0.46, 0.52, r) * (1.0 - smoothstep(0.84, 0.92, r)) * 1.2;
+                }
+                else if (_Style < 1.5)
+                {
+                    // 1: clockwork / astrolabe dial
+                    float teeth = smoothstep(0.45, 0.75, cos(VfxAngle(p1) * 12.0)) *
+                                  smoothstep(0.78, 0.82, r) * (1.0 - smoothstep(0.90, 0.94, r));
+                    stroke = VfxGlowLine(r - 0.82, 32.0) + VfxGlowLine(r - 0.60, 34.0) * 0.85 + teeth * 0.95;
+                    accent = (exp(-abs(p2.x) * 38.0) + exp(-abs(p2.y) * 38.0)) * (1.0 - smoothstep(0.42, 0.58, r));
+                }
+                else if (_Style < 2.5)
+                {
+                    // 2: interlocking arcane star / runic seal
+                    stroke = (VfxGlowLine(abs(VfxSdPolygon(p1, 0.64, 3.0)), 28.0) +
+                              VfxGlowLine(abs(VfxSdPolygon(-p1, 0.64, 3.0)), 28.0)) * 0.95 +
+                             VfxGlowLine(r - 0.86, 30.0) * 0.9;
+                    float a2 = VfxAngle(p2);
+                    accent = smoothstep(0.70, 0.95, sin(a2 * 16.0) * cos(a2 * 5.0)) *
+                             smoothstep(0.68, 0.74, r) * (1.0 - smoothstep(0.80, 0.85, r)) * 1.15;
+                }
+                else if (_Style < 3.5)
+                {
+                    // 3: high-voltage harmonic waveform ring
+                    float waveR = 0.68 + 0.10 * sin(a0 * 8.0 + _VfxTime * 8.0 * _SpinDir);
+                    stroke = VfxGlowLine(r - waveR, 28.0) * 1.2 + VfxGlowLine(r - 0.88, 30.0) * 0.65;
+                    accent = VfxGlowLine(r - 0.36, 26.0) * (0.5 + 0.5 * cos(a0 * 12.0 - _VfxTime * 10.0));
+                }
+                else if (_Style < 4.5)
+                {
+                    // 4: void eclipse corona ring
+                    float corona = VfxGlowLine(r - 0.64, 18.0) * (0.75 + 0.35 * sin(a0 * 5.0 + _VfxTime * 5.0));
+                    stroke = corona * 1.25 + VfxGlowLine(r - 0.88, 24.0) * 0.6;
+                    accent = VfxGlowLine(r - 0.52, 26.0) * 1.1;
+                }
+                else
+                {
+                    // 5: right-angled cyber reticle
+                    float2 ap = abs(p);
+                    float boxOuter = max(ap.x, ap.y);
+                    float cornerMask = step(0.45, min(ap.x, ap.y));
+                    stroke = VfxGlowLine(boxOuter - 0.78, 30.0) * (0.35 + 0.85 * cornerMask) +
+                             VfxGlowLine(boxOuter - 0.44, 32.0) * 0.7;
+                    accent = (exp(-abs(p.x) * 42.0) + exp(-abs(p.y) * 42.0)) *
+                             smoothstep(0.24, 0.30, r) * (1.0 - smoothstep(0.82, 0.88, r));
+                }
+
+                float edgeFade = 1.0 - smoothstep(0.92, 1.0, r);
+                float3 col = _PrimaryColor.rgb * stroke * 1.2 + _SecondaryColor.rgb * accent * 1.3 +
+                             _CoreColor.rgb * max(stroke, accent) * 0.45;
+                float alpha = saturate((stroke + accent) * edgeFade * _Intensity);
+                clip(alpha - 0.01);
+                return float4(min(col * _Intensity, float3(6.0, 6.0, 6.0)), alpha);
+            }
+            ENDHLSL
+        }
+    }
+    Fallback Off
+}
