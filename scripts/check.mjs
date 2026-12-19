@@ -5,7 +5,7 @@
 //
 // No build step and nothing generated: the server reads the platform folders straight from GitHub.
 //
-// A platform folder holds skills (`unity/save-system/`) and SETS of skills that belong together
+// A platform folder holds skills (`unity/my-skill/`) and SETS of skills that belong together
 // (`unity/majid-manzarpour-vfx/` with a set.json and one folder per skill inside). A skill's folder name is its id
 // across the whole platform, in a set or not, so no two may share one.
 

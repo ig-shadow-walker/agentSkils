@@ -1,6 +1,0 @@
-{
-  "name": "Save System",
-  "author": "Zetta 3D",
-  "description": "Saving and loading game state: a save/load system with slots, autosave and versioned JSON files, for \"add saving\", \"save and load the game\", \"remember progress between sessions\", \"save slots\".",
-  "version": "1.0.0"
-}
