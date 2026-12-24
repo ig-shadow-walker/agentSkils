@@ -1,0 +1,6 @@
+{
+  "name": "Z3D three.js project",
+  "author": "Zetta 3D",
+  "description": "How a three.js game made with z3d is laid out and run - the Vite + TypeScript project, z3d's runtime in src/z3d (Game, systems and the clock, input actions, seeded random numbers, components, state and data-z3d elements z3d's tools see), and z3d's commands for it (run, check, shot, query, describe…",
+  "version": "0.1.0"
+}

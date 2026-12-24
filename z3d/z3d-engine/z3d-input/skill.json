@@ -1,0 +1,6 @@
+{
+  "name": "Z3D input",
+  "author": "Zetta 3D",
+  "description": "Player input in z3d games - actions declared in z3d.toml's [input] (keys, mouse, gamepad buttons and sticks, touch controls), local players, contexts, hold/tap/double-tap/chords, rebinding and button prompts, read with Res<Actions>.",
+  "version": "0.1.0"
+}

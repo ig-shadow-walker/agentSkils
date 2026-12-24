@@ -1,0 +1,6 @@
+{
+  "name": "Z3D three.js QA",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "Proving a three.js game made with z3d works the way a player meets it, finding what's wrong and shipping it to the web: playtests on a paused clock, pictures at every target size, motion sequences, web builds. For \"test it\", \"ship it\".",
+  "version": "1.0.0"
+}

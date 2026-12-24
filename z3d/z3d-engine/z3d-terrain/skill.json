@@ -1,0 +1,6 @@
+{
+  "name": "Z3D terrain",
+  "author": "Zetta 3D",
+  "description": "Terrain in z3d games - big landscapes from heightmap regions (a port of Terrain3D), made with z3d terrain new, generated from a recipe (noise, islands, mountains, rivers, roads, craters, terraces, erosion, texturing rules, scattered grass and rocks), seen from above with z3d terrain map, sculpted…",
+  "version": "0.1.0"
+}

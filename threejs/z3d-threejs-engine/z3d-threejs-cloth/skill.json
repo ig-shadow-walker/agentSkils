@@ -1,0 +1,6 @@
+{
+  "name": "Z3D three.js cloth",
+  "author": "Zetta 3D",
+  "description": "Cloth in a three.js game made with z3d - z3d's cloth (src/z3d/cloth, on Jolt's cloth in the game's physics or on z3d's own solver on the CPU or the graphics card, the same .cloth.toml files, behaviour and commands as Z3D's engine) with Cloth.add on a model's mesh, pin rules (bones, an edge, vertex…",
+  "version": "0.1.0"
+}

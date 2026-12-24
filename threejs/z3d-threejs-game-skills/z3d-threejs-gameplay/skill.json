@@ -1,0 +1,6 @@
+{
+  "name": "Z3D three.js Gameplay",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "Designing and building a three.js game's play with z3d: the design brief, a core loop proved through real input, levels and encounters, systems with game.each, movement, camera follow, collisions and game feel. For \"make it fun\", \"add enemies\".",
+  "version": "1.0.0"
+}

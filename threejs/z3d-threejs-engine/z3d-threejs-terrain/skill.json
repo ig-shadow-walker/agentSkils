@@ -1,0 +1,6 @@
+{
+  "name": "Z3D three.js terrain",
+  "author": "Zetta 3D",
+  "description": "Big landscapes in a three.js game made with z3d - z3d's terrain (src/z3d/terrain, a port of Terrain3D and of the Z3D engine's terrain) loading the same terrain files as Z3D games (terrain.toml and each region's height, control and colour maps), made with z3d terrain new and generated from a recipe…",
+  "version": "0.1.0"
+}

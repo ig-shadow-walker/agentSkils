@@ -1,0 +1,6 @@
+{
+  "name": "Z3D AAA UI",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "A Z3D game's interface at a premium bar: HUD hierarchy and zones, every state (playing, paused, settings, fail, win, loading), menus, touch controls, safe areas and text that fits at every size. For \"better UI\", \"add menus\".",
+  "version": "1.0.0"
+}

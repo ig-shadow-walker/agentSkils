@@ -1,0 +1,6 @@
+{
+  "name": "Z3D particles",
+  "author": "Zetta 3D",
+  "description": "Particle effects in z3d games - .fx.toml effect files, the starter presets (fire, smoke, sparks, explosion, dust, rain, snow, magic, hit), the Particles component, CPU vs GPU effects, 2D and 3D, bursts, one-shots, collisions, trails, sub-effects, the particle budget, z3d fx and expect_particles.",
+  "version": "0.1.0"
+}

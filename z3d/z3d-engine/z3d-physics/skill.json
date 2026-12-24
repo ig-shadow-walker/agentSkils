@@ -1,0 +1,6 @@
+{
+  "name": "Z3D physics",
+  "author": "Zetta 3D",
+  "description": "Physics in z3d games - z3d.toml's [physics] (Jolt or PhysX in 3D, Rapier in 2D), rigid bodies, colliders, sensors and trigger zones, collision layers, joints (hinges, sliders, ropes), the character controller, ray and shape casts, collision messages, and z3d physics to look into and push a running…",
+  "version": "0.1.0"
+}

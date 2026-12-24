@@ -25,6 +25,14 @@ unity/
     unity3d-game-director/
     unity3d-gameplay-systems/
     …
+z3d/                  for Z3D engine games: z3d's own skills (z3d-engine) and craft sets, installed by z3d
+  z3d-engine/                        z3d's own skills, matched to its version (tag z3d-v<version>)
+  z3d-aaa-game-skills/               the craft set every new Z3D game gets
+  z3d-concept-art/                   designing assets before making them
+threejs/              for three.js games made with z3d, installed the same way
+  z3d-threejs-engine/                z3d's own skills for three.js games
+  z3d-threejs-game-skills/           the craft set every new three.js game gets
+  z3d-concept-art/
 unreal/               not served yet
 blender/              not served yet
 _template/            copy this to start a skill
@@ -32,6 +40,31 @@ _template/            copy this to start a skill
 
 The skill's folder name is its id, for example `unity3d-vfx`. Use 2–48 lowercase letters, digits, `-` or `_`,
 starting with a letter. Folders starting with `_` are skipped.
+
+## z3d and three.js skills
+
+`z3d/` and `threejs/` hold every skill z3d puts in a game:
+
+- **z3d's own skills**, the `z3d-engine` and `z3d-threejs-engine` sets: how to use each part of z3d
+  (`z3d-render`, `z3d-physics`, `z3d-threejs-cloth`, …) and making assets with Zetta 3D, Meshy or Tripo.
+  Every game gets them, and they describe one z3d version: a released z3d reads them from this repository's tag
+  `z3d-v<version>` (`z3d release` prints the tag command), and from `main` when there's no tag yet. Change them
+  together with the engine, and tag at each release. `z3d skills search` and `add` leave these sets out.
+- **Game-making craft and anyone's sets**, read from `main`. `z3d new` adds the platform's default sets to every new
+  game (`z3d-aaa-game-skills` or `z3d-threejs-game-skills`, and `z3d-concept-art`). `z3d skills search [words]`
+  lists the rest, `z3d skills add <id>` adds a skill or a whole set to a game (into `.agents/skills/` and
+  `.claude/skills/`), `z3d skills update` takes newer versions.
+
+A skill in both folders (`z3d-zetta`, `z3d-meshy`, `z3d-tripo`, the concept skills) must be the same in both.
+Skill ids must not clash with z3d's own or start `z3d-pack-` (packs' skills): z3d refuses them.
+
+These skills name z3d commands and APIs. The engine's skill tests check all of them, and their three.js samples
+compile, when this checkout sits beside the engine's (`../Z3D-Engine`): run
+`cargo test -p z3d_cli --bin z3d skills_check` there before pushing a change. Skills here may carry `.jpg` and
+`.png` pictures (a reference look); the Zetta server serves text files only.
+
+The SKILL.md keeps its own frontmatter (`name`, `description`), which coding agents read; skill.json is for the
+catalog. z3d adds its version and a hash to the SKILL.md it writes, so an edit in a game shows.
 
 ## Sets
 

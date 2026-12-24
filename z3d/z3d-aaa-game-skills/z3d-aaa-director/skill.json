@@ -1,0 +1,6 @@
+{
+  "name": "Z3D AAA Director",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "Start here to build, upgrade, polish or finish a whole Z3D game at a premium bar: sets the bar, runs the work in phases (loop, art, effects, interface, debugging, proof) through the other skills. For \"make it AAA\", \"polish it\", \"make it less basic\".",
+  "version": "1.0.0"
+}

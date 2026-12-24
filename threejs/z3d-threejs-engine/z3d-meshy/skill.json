@@ -1,0 +1,6 @@
+{
+  "name": "Meshy assets",
+  "author": "Zetta 3D",
+  "description": "Making a game's 3D models with Meshy (meshy.ai) from inside a z3d game, with the person's own Meshy API key (z3d connect meshy, z3d meshy) - text to 3D (preview, then refine), image and multi-image to 3D, remesh to a polygon budget or quads, retexture, rigging check, rigging, preset animations and…",
+  "version": "0.1.0"
+}

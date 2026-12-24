@@ -1,0 +1,6 @@
+{
+  "name": "Z3D testing",
+  "author": "Zetta 3D",
+  "description": "Proving a z3d game works: playtests (TOML files of steps with every step kind), repeatable runs (--twice, seeds, the paused clock, z3d pause/step/press), pictures with z3d shot and looking at them, frame times with z3d profile, and z3d check in a work loop.",
+  "version": "0.1.0"
+}

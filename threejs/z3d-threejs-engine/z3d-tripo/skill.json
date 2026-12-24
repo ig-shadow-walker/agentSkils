@@ -1,0 +1,6 @@
+{
+  "name": "Tripo assets",
+  "author": "Zetta 3D",
+  "description": "Making a game's 3D models with Tripo (tripo3d.ai) from inside a z3d game, with the person's own Tripo API key and credits (z3d connect tripo, z3d tripo) - text, a picture or several views to a 3D model (H series: H3.5 by default, H3.1, H3.0.",
+  "version": "0.1.0"
+}

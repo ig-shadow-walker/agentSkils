@@ -1,0 +1,6 @@
+{
+  "name": "Z3D AAA VFX",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "Effects that read like a studio's in Z3D: hits, abilities, spells, weapon fire, explosions, shields, portals and weather, with five-beat timing, a distinct shape per effect and layered particles. For \"better effects\", \"juicier hits\".",
+  "version": "1.0.0"
+}

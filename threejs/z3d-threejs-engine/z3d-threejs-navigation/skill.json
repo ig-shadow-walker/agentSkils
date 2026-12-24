@@ -1,0 +1,6 @@
+{
+  "name": "Z3D three.js navigation",
+  "author": "Zetta 3D",
+  "description": "Pathfinding in a three.js game made with z3d - z3d's navigation (src/z3d/navigation, Recast and Detour in WebAssembly, the same settings, components and commands as Z3D's engine) baking a navmesh at runtime in tiles from meshes marked NavSurface and a terrain's ground, agents (NavAgent) that walk…",
+  "version": "0.1.0"
+}

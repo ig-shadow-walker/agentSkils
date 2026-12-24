@@ -1,0 +1,6 @@
+{
+  "name": "Z3D cloth",
+  "author": "Zetta 3D",
+  "description": "Cloth in z3d 3D games - .cloth.toml files, the Cloth component on a model's mesh, pin rules (bones, an edge, vertex colours), colliders fitted to the wearer's body, cloth that keeps off itself, a detailed mesh riding a coarser simulated one, the Wind, the cpu and gpu solvers, sleeping far from the…",
+  "version": "0.1.0"
+}

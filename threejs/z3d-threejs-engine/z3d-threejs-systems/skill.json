@@ -1,0 +1,6 @@
+{
+  "name": "Z3D three.js systems",
+  "author": "Zetta 3D",
+  "description": "Building a three.js game's features (made with z3d) as reusable systems - a mechanic or rule set (telekinesis, health and damage, doors and keys, pickups, inventory, interaction, spawners, checkpoints, abilities, dialogue) designed once with a clear contract (the components that use it, the events…",
+  "version": "0.1.0"
+}

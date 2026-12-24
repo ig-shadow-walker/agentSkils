@@ -1,0 +1,6 @@
+{
+  "name": "Z3D saves",
+  "author": "Zetta 3D",
+  "description": "Save games in z3d - marking entities with Saved, saving the game's own data with save_resource, save_game and load_game from code, slots, autosave, labels, playtime and old saves, and checking them with z3d save, z3d load, z3d saves and playtest save/load steps.",
+  "version": "0.1.0"
+}

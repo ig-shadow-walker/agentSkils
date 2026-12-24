@@ -1,0 +1,6 @@
+{
+  "name": "Z3D AAA Design",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "Designing a Z3D game that plays well: the design brief, a core loop proved through real input, levels and encounters, difficulty and pacing, fun tests and game feel (hitstop, shake, squash and stretch). For \"make it fun\", \"it feels flat\".",
+  "version": "1.0.0"
+}

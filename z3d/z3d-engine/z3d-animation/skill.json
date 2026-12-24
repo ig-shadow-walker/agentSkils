@@ -1,0 +1,6 @@
+{
+  "name": "Z3D animation",
+  "author": "Zetta 3D",
+  "description": "Animation in z3d games - .anim.toml state machines (states, transitions, params, blend spaces, layers, clip events), the Animator component, glTF model clips, 2D sprite sheets, tweens on any field (doors, coins, UI fades), IK (LookAt, Reach), root motion, retargeting, and z3d anim.",
+  "version": "0.1.0"
+}

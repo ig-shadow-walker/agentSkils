@@ -1,0 +1,6 @@
+{
+  "name": "Z3D render",
+  "author": "Zetta 3D",
+  "description": "How z3d games look and how fast they run - z3d.toml's [render] (the look: built-in pixel, hd2d, toon, realistic, or the game's own look files in assets/looks/ with image effects like outlines, colour grading, vignette, film grain, palette, CRT, and their own WGSL effect and surface shaders)…",
+  "version": "0.1.0"
+}

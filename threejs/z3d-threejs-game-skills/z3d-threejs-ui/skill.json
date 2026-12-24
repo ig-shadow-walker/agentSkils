@@ -1,0 +1,6 @@
+{
+  "name": "Z3D three.js UI",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "A three.js game's interface with z3d: HTML and CSS over the canvas, data-z3d elements z3d's tools read and click, HUD hierarchy, every state (playing, paused, settings, fail, win, loading), menus and touch controls. For \"better UI\".",
+  "version": "1.0.0"
+}

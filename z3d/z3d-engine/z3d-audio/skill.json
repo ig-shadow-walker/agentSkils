@@ -1,0 +1,6 @@
+{
+  "name": "Z3D audio",
+  "author": "Zetta 3D",
+  "description": "Sound in z3d games - the Sound component in scene files, the Audio param in code (one-shots, 3D sounds, music with crossfades), mixer buses with volumes, ducking and effects in z3d.toml's [audio], players' volume settings, and checking it all with z3d audio and expect_sound.",
+  "version": "0.1.0"
+}

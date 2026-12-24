@@ -1,0 +1,6 @@
+{
+  "name": "Z3D three.js VFX",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "Effects that read like a studio's in a three.js game made with z3d: hits, abilities, spells, weapon fire, explosions, shields, portals, beams and trails, with z3d's VFX kit (src/z3d/vfx). For \"better effects\", \"juicier hits\".",
+  "version": "1.0.0"
+}

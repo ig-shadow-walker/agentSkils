@@ -15,8 +15,11 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
-/** The platform folders. Only `unity` is served so far; the others are checked the same way. */
-const PLATFORMS = ['unity', 'unreal', 'blender'];
+/**
+ * The platform folders. The Zetta server serves `unity`; `z3d` (Z3D engine games) and `threejs` (three.js games
+ * made with z3d) are installed by z3d itself (`z3d skills add`); the others are checked the same way.
+ */
+const PLATFORMS = ['unity', 'z3d', 'threejs', 'unreal', 'blender'];
 
 // Keep in step with the server's checks.
 const LIMITS = {
@@ -32,6 +35,10 @@ const LIMITS = {
 /** Plain-text files only, at most four folders deep. Code goes in as .txt (Template.cs.txt). */
 const TEXT_FILE =
   /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/){0,3}[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.(?:md|txt|json|ya?ml)$/;
+/** Pictures a skill shows (a reference look, a scorecard): z3d and three.js skills only, which z3d
+ * installs into games. The Zetta server serves text files only. */
+const PICTURE_FILE = /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/){0,3}[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.(?:jpg|png)$/;
+const PICTURE_PLATFORMS = ['z3d', 'threejs'];
 const FIELDS = ['name', 'author', 'description', 'version'];
 
 const errors = [];
@@ -102,7 +109,8 @@ function checkSkill(platform, folder, set) {
   const seen = new Set();
   let total = 0;
   for (const file of files) {
-    if (!TEXT_FILE.test(file))
+    const picture = PICTURE_PLATFORMS.includes(platform) && PICTURE_FILE.test(file);
+    if (!TEXT_FILE.test(file) && !picture)
       fail(`${file}: only .md .txt .json .yaml .yml files, at most four folders deep, with plain names (put code in as .txt).`);
     const lower = file.toLowerCase();
     if (seen.has(lower)) fail(`${file}: another file has the same name but for upper/lower case.`);
@@ -111,7 +119,7 @@ function checkSkill(platform, folder, set) {
     if (bytes > LIMITS.file) fail(`${file}: ${bytes} bytes; at most ${LIMITS.file}.`);
     total += bytes;
     const content = readFileSync(join(dir, file));
-    if (new TextDecoder('utf-8', { fatal: false }).decode(content).includes('�'))
+    if (!picture && new TextDecoder('utf-8', { fatal: false }).decode(content).includes('�'))
       fail(`${file}: not UTF-8 text.`);
   }
   if (total > LIMITS.skill) fail(`${total} bytes in all; at most ${LIMITS.skill}.`);

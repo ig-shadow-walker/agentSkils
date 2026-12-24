@@ -1,0 +1,6 @@
+{
+  "name": "Z3D three.js render",
+  "author": "Zetta 3D",
+  "description": "How a three.js game made with z3d looks and how fast it draws - WebGPURenderer with its WebGL2 fallback, materials and TSL node materials, lighting, shadows and environment light, loading glTF models, instancing, post-processing with RenderPipeline (bloom and the like), tone mapping, budgets and…",
+  "version": "0.1.0"
+}

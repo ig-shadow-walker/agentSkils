@@ -1,0 +1,6 @@
+{
+  "name": "Z3D export",
+  "author": "Zetta 3D",
+  "description": "Exporting and shipping z3d games - z3d build for macOS, iOS, Android, Windows, Linux and the web (WebAssembly, WebGPU), running on the iOS Simulator and Android phones or emulator (z3d run --target), z3d doctor, z3d setup and the platform licenses a person accepts, the app's name, identifier, icon…",
+  "version": "0.1.0"
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Z3D UI",
+  "author": "Zetta 3D",
+  "description": "Interface in z3d games with Bevy UI - HUDs, menus, buttons, text and images written in scene files or spawned in code, the game's fonts and fallbacks in z3d.toml's [text], phones' safe area, and checking it with z3d shot and z3d text.",
+  "version": "0.1.0"
+}

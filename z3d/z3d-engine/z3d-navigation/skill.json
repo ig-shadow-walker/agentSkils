@@ -1,0 +1,6 @@
+{
+  "name": "Z3D navigation",
+  "author": "Zetta 3D",
+  "description": "Navigation in z3d games - z3d.toml's [navigation], navmeshes baked from static colliders, agent kinds, NavAgent walking to points or entities, crowds steering round each other, costly areas (NavArea), moving obstacles (NavObstacle), jumps and ladders (NavLink), paths and reachability from code…",
+  "version": "0.1.0"
+}

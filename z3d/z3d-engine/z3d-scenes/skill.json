@@ -1,0 +1,6 @@
+{
+  "name": "Z3D scenes",
+  "author": "Zetta 3D",
+  "description": "Writing and changing z3d scene files (.bsn): entities, components, children, prefabs and includes, names and addresses, tags, entity references; finding entities with queries and changing them with z3d describe, query, set, spawn, remove, undo and reload.",
+  "version": "0.1.0"
+}

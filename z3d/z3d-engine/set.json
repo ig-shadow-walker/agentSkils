@@ -1,0 +1,6 @@
+{
+  "name": "Z3D engine skills",
+  "author": "Zetta 3D",
+  "description": "How to use each part of Z3D in a native game (scenes, code, physics, rendering, input, audio, interface, saves, animation, effects, terrain, cloth, export) and making assets with Zetta 3D, Meshy or Tripo. z3d adds them to every game, matched to its version.",
+  "version": "0.1.0"
+}

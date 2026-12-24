@@ -1,0 +1,6 @@
+{
+  "name": "Z3D AAA Game Skills",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "A whole-game workflow for Z3D games at a premium bar: a director that runs design, art, effects, interface, debugging and QA in phases, adapted from Majid Manzarpour's threejs-game-skills to z3d's tools.",
+  "version": "1.0.0"
+}

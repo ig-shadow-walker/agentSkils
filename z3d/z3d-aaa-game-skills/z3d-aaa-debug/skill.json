@@ -1,0 +1,6 @@
+{
+  "name": "Z3D AAA Debug",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "Finding and fixing what's wrong in a Z3D game fast: from the symptom (crash, black picture, nothing visible, dead input, odd physics, animation or effects not showing) to the first thing to check. For \"it's broken\", \"nothing shows\".",
+  "version": "1.0.0"
+}

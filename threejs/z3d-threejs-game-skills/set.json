@@ -1,0 +1,6 @@
+{
+  "name": "Z3D three.js Game Skills",
+  "author": "Zetta 3D, after Majid Manzarpour's threejs-game-skills",
+  "description": "A whole-game workflow for three.js web games made with z3d: a director that runs gameplay, effects, interface and QA in phases at any bar, adapted from Majid Manzarpour's threejs-game-skills to z3d's runtime and tools.",
+  "version": "1.0.0"
+}

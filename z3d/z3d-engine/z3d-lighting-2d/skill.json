@@ -1,0 +1,6 @@
+{
+  "name": "Z3D 2D lighting",
+  "author": "Zetta 3D",
+  "description": "2D lighting in z3d games - Lighting2d on a 2D camera, Light2d point lights and cones, soft shadows from 2D colliders and Occluder2d, Glow2d sprites, NormalMap2d sprites, ambient darkness, flicker, the light_2d budget, light_at for stealth, and z3d light to measure and look at it.",
+  "version": "0.1.0"
+}

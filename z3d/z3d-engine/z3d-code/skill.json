@@ -1,0 +1,6 @@
+{
+  "name": "Z3D code",
+  "author": "Zetta 3D",
+  "description": "Writing a z3d game's Rust code in src/lib.rs: Z3dPlugins and the prelude, systems, components that scene files can use (Reflect and #[reflect(Component, Default)]), spawning from code, Random, Tags, SceneEntity, reading z3d.toml settings, and what reloads without a rebuild.",
+  "version": "0.1.0"
+}

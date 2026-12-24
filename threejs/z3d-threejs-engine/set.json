@@ -1,0 +1,6 @@
+{
+  "name": "Z3D three.js engine skills",
+  "author": "Zetta 3D",
+  "description": "How to use z3d in a three.js game (project, systems, rendering, audio, terrain, navigation, physics, cloth) and making assets with Zetta 3D, Meshy or Tripo. z3d adds them to every three.js game, matched to its version.",
+  "version": "0.1.0"
+}

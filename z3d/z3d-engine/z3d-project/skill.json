@@ -1,0 +1,6 @@
+{
+  "name": "Z3D project",
+  "author": "Zetta 3D",
+  "description": "How a z3d game project is laid out (Cargo.toml, z3d.toml, src/lib.rs, assets/, .z3d/) and how to run, check, stop and reload it, including headless background games, --json events, reading errors and z3d doctor.",
+  "version": "0.1.0"
+}

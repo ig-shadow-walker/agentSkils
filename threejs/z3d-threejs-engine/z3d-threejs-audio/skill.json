@@ -1,0 +1,6 @@
+{
+  "name": "Z3D three.js audio",
+  "author": "Zetta 3D",
+  "description": "Sound in a three.js game made with z3d - the Web Audio API with sounds in public/sounds, unlocking audio on the player's first input, buses for music and effects with volumes, one-shots with pitch and volume variety from the game's random numbers, music loops and crossfades, ducking during big…",
+  "version": "0.1.0"
+}

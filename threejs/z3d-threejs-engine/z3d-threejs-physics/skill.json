@@ -1,0 +1,6 @@
+{
+  "name": "Z3D three.js physics",
+  "author": "Zetta 3D",
+  "description": "Physics in a three.js game made with z3d - z3d's physics (src/z3d/physics, Jolt Physics in WebAssembly, the same settings, components and commands as Z3D's engine) with z3d.toml's [physics], rigid bodies, colliders, sensors and trigger zones, collision layers, joints (hinges, sliders, ropes), the…",
+  "version": "0.1.0"
+}
