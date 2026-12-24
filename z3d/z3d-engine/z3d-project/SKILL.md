@@ -16,7 +16,8 @@ or above the current folder.
 - `z3d.toml`: the game's settings. Compiled in with `include_str!`, so a change needs a rebuild
   (z3d does it). Checked before every build.
 - `Cargo.toml`: the crate. z3d keeps `z3d_engine`'s features in step with `z3d.toml` (physics
-  engine, raytracing, navigation, word lists); don't edit those features by hand.
+  engine, raytracing, navigation, word lists); don't edit those features by hand. Nor
+  `z3d_engine`'s version: the game stays on that engine until `z3d engine upgrade` (below).
 - `src/lib.rs`: the game's code, starting at `pub fn main()` marked `#[z3d_engine::main]`.
 - `src/main.rs`: starts the game on computers by calling `lib.rs`'s `main`. Leave it as it is.
 - `assets/`: everything the game loads. `assets/scenes/main.bsn` is the start scene. Every
@@ -93,6 +94,12 @@ Scene files and other assets reload live in both kinds; code and `z3d.toml` need
    for values, or a playtest (`z3d playtest <file>`).
 6. Finish: `z3d stop` ends the running game (windowed or background).
 
+Move to a newer engine: only when the person asks. After `z3d upgrade`, run `z3d engine upgrade` in
+the game's folder. It moves the game, and the packs that have a version for that engine, builds it,
+and puts everything back if it doesn't build, saying whether a pack or the game's code is why.
+Then check the game (steps 1 and 5). `--undo` goes back later; `--keep` stays on the new engine
+despite build errors, to fix the game's code there.
+
 For tools, add `--json`: every command then prints JSON on stdout. `z3d run --json` prints
 events as lines: `build_finished` (with `errors` and `warnings`, each with `file`, `line`,
 `column`, `message`, `notes`), `game_started`, `scene_loaded` and `scene_error` (with `file`,
@@ -105,7 +112,7 @@ foreground. Arguments after `--` go to the game.
 - `z3d check`: z3d.toml valid, code builds, every scene file loads with real components and
   fields, every asset file named exists, every `.anim.toml` and `.fx.toml` reads. Exit 1 on
   any problem. `z3d check --json` gives `ok`, `passed` and `problems` (each with `kind`:
-  settings, build, scene, asset, animation or effect, plus `file`, `line`, `column`).
+  settings, build, pack, scene, asset, animation or effect, plus `file`, `line`, `column`).
 - `z3d doctor`: what this machine is ready for (engine, Rust, this game, each export target),
   with the exact fix for anything missing. It changes nothing. `z3d doctor --json` for tools.
 - `z3d docs <topic>`: the engine's public types and functions with their docs. Topics: engine,
