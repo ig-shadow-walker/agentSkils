@@ -2,5 +2,5 @@
   "name": "Zetta 3D assets",
   "author": "Zetta 3D",
   "description": "Making a game's 3D models, pictures and textures with Zetta 3D from inside a z3d game (z3d connect zetta, z3d zetta) - text, a picture or several views to a 3D model (engines n3, n2.5, n2, np1, np1.5), retopology, parts, UVs, retexturing, rigging and format conversion for games, concept art and…",
-  "version": "0.1.0"
+  "version": "0.1.1"
 }

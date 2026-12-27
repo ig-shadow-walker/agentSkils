@@ -75,6 +75,30 @@ Not sure which body plan? `z3d zetta asset rig-check <id>` looks at the model an
 with a reason (paid plans). Give it 1–4 `--frame <picture>` renders from different angles for a
 better guess.
 
+## Animating a rigged character
+
+`z3d zetta` rigs a model but doesn't animate it. There are two ways to get animations, both paid
+per animation, and both on a model that `z3d zetta refine rig` made:
+
+- **The Zetta 3D command-line tool** (`zetta`, a separate program), if the person has it. Price
+  it first, as with every paid step:
+
+  ```bash
+  zetta refine animate 1236 --animation idle,walk,run --dry-run
+  zetta refine animate 1236 --animation idle,walk,run --max-credits 60
+  ```
+
+- **The website:** the person opens the rigged model in the 3D Animation tab.
+
+Either way a new asset comes back with every animation in it. Bring that one into the game
+(`z3d zetta import <id>`, with the new asset's id) and play its clips: z3d-animation in a Z3D
+game, three.js's own animation mixer in a three.js one.
+
+Which animations a model takes depends on the body it was rigged as: `biped` takes idle, walk,
+run, jump, climb, dive, slash, shoot, hurt, fall and turn; `quadruped`, `hexapod` and `octopod`
+take walk; `serpentine` and `aquatic` take march; `avian` and `others` have none yet. A dressed
+character is animated before it is dressed.
+
 ## Converting
 
 - Free, on this computer: `z3d zetta asset export <source> --format obj`

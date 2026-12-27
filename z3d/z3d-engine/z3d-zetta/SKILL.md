@@ -113,6 +113,9 @@ Recipes by goal (details in the references):
 - A character from views: `z3d zetta generate --view front=<file> --view back=<file> --draw-missing`.
 - Game-ready character: generate, then `z3d zetta refine retopo <id> --faces 8000 --quads`,
   `z3d zetta asset rig-check <id>`, `z3d zetta refine rig <id> --rig-type biped`.
+- Animations for that rigged character (idle, walk, run and more; paid): `z3d zetta` doesn't make
+  them. The Zetta 3D command-line tool does, or the website's 3D Animation tab; then
+  `z3d zetta import <id>` with the new model's id (`references/refining.md`).
 - A different look on the same model: `z3d zetta refine texture <id> --prompt "<material>"`.
 - Parts that move or break separately: `z3d zetta refine segment <id> --smart`.
 - PBR maps for a texture: `z3d zetta asset texture-map <id> --map normal,roughness`.
