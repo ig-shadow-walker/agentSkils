@@ -4,7 +4,8 @@
   "description": "Skills for the Zetta agents: playbooks the agent installs into a project and follows.",
   "type": "module",
   "scripts": {
-    "check": "node scripts/check.mjs"
+    "check": "node scripts/check.mjs",
+    "test": "node --test scripts/tests/ && python3 -B -m unittest discover -s scripts/tests -p 'test_*.py'"
   },
   "engines": {
     "node": ">=20"

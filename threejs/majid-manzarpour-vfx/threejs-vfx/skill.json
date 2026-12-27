@@ -1,0 +1,6 @@
+{
+  "name": "Three.js VFX",
+  "author": "achrefelouafi & Majid Manzarpour, modified by Zetta 3D",
+  "description": "Adds spell and ability effects to a three.js game: pick from one hundred (beams, meteors, ice walls, storms, black holes), copy only those, cast them with one call. Handles bloom, heat haze, camera shake, shadows and aiming.",
+  "version": "1.0.0"
+}

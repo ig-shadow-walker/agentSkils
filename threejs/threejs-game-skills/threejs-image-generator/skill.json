@@ -1,0 +1,6 @@
+{
+  "name": "Three.js Image Generator",
+  "author": "Majid Manzarpour, modified by Zetta 3D",
+  "description": "Makes a game's pictures with the Zetta 3D API, or with Gemini and your own key: concept art, pictures to turn into 3D, textures and their PBR maps, skies, decals, icons and menu art. For \"a seamless texture\", \"concept art\", \"an icon\".",
+  "version": "1.0.0"
+}

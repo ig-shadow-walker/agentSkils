@@ -1,0 +1,6 @@
+{
+  "name": "Three.js AAA VFX Builder",
+  "author": "Majid Manzarpour, modified by Zetta 3D",
+  "description": "How to write your own real-time effects: abilities, weapon fire, slashes, explosions, shields and portals, with soft particles, trails, lightning and impact flashes. For \"an explosion\", \"a sword slash\". Ready-made spells are in Three.js VFX.",
+  "version": "1.0.0"
+}

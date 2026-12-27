@@ -16,8 +16,9 @@ import { fileURLToPath } from 'node:url';
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 /**
- * The platform folders. The Zetta server serves `unity`; `z3d` (Z3D engine games) and `threejs` (three.js games
- * made with z3d) are installed by z3d itself (`z3d skills add`); the others are checked the same way.
+ * The platform folders. The Zetta server serves `unity`. `z3d` (Z3D engine games) is installed by z3d itself
+ * (`z3d skills add`), and so are the skills in `threejs` whose names start with `z3d-`. The other skills in `threejs`
+ * are for any three.js game and need no z3d: people add them to their coding agent with `npx skills add`.
  */
 const PLATFORMS = ['unity', 'z3d', 'threejs', 'unreal', 'blender'];
 
@@ -39,6 +40,13 @@ const TEXT_FILE =
  * installs into games. The Zetta server serves text files only. */
 const PICTURE_FILE = /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/){0,3}[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.(?:jpg|png)$/;
 const PICTURE_PLATFORMS = ['z3d', 'threejs'];
+/** Code a three.js skill brings along: scripts the agent runs, and modules it copies into the game. It has limits of
+ * its own, since a library of effects is far bigger than a playbook. The Zetta server lists such a skill and leaves
+ * the code out of what it sends. */
+const CODE_FILE =
+  /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/){0,5}[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.(?:js|mjs|ts|py|sh|html|css)$/;
+const CODE_PLATFORMS = ['threejs'];
+const CODE_LIMITS = { file: 200_000, skill: 9_000_000, files: 400 };
 const FIELDS = ['name', 'author', 'description', 'version'];
 
 const errors = [];
@@ -105,24 +113,35 @@ function checkSkill(platform, folder, set) {
 
   checkMeta(join(dir, 'skill.json'), (message) => fail(`skill.json ${message}`));
 
-  if (files.length > LIMITS.files) fail(`${files.length} files; at most ${LIMITS.files}.`);
+  const isCode = (file) => CODE_PLATFORMS.includes(platform) && CODE_FILE.test(file);
+  const code = files.filter(isCode).length;
+  if (files.length - code > LIMITS.files) fail(`${files.length - code} files; at most ${LIMITS.files}.`);
+  if (code > CODE_LIMITS.files) fail(`${code} code files; at most ${CODE_LIMITS.files}.`);
   const seen = new Set();
   let total = 0;
+  let codeTotal = 0;
   for (const file of files) {
     const picture = PICTURE_PLATFORMS.includes(platform) && PICTURE_FILE.test(file);
-    if (!TEXT_FILE.test(file) && !picture)
-      fail(`${file}: only .md .txt .json .yaml .yml files, at most four folders deep, with plain names (put code in as .txt).`);
+    if (!TEXT_FILE.test(file) && !picture && !isCode(file))
+      fail(
+        CODE_PLATFORMS.includes(platform)
+          ? `${file}: only .md .txt .json .yaml .yml .jpg .png files at most four folders deep, and .js .mjs .ts .py .sh .html .css files at most six, with plain names.`
+          : `${file}: only .md .txt .json .yaml .yml files, at most four folders deep, with plain names (put code in as .txt).`,
+      );
     const lower = file.toLowerCase();
     if (seen.has(lower)) fail(`${file}: another file has the same name but for upper/lower case.`);
     seen.add(lower);
     const bytes = statSync(join(dir, file)).size;
-    if (bytes > LIMITS.file) fail(`${file}: ${bytes} bytes; at most ${LIMITS.file}.`);
-    total += bytes;
+    const most = isCode(file) ? CODE_LIMITS.file : LIMITS.file;
+    if (bytes > most) fail(`${file}: ${bytes} bytes; at most ${most}.`);
+    if (isCode(file)) codeTotal += bytes;
+    else total += bytes;
     const content = readFileSync(join(dir, file));
     if (!picture && new TextDecoder('utf-8', { fatal: false }).decode(content).includes('�'))
       fail(`${file}: not UTF-8 text.`);
   }
   if (total > LIMITS.skill) fail(`${total} bytes in all; at most ${LIMITS.skill}.`);
+  if (codeTotal > CODE_LIMITS.skill) fail(`${codeTotal} bytes of code; at most ${CODE_LIMITS.skill}.`);
   count++;
 }
 

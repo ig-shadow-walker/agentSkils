@@ -1,0 +1,6 @@
+{
+  "name": "Three.js AAA Graphics Builder",
+  "author": "Majid Manzarpour, modified by Zetta 3D",
+  "description": "Takes a game from prototype looks to premium ones: model and material kits built in code, lighting and shadows, skies, surface shaders, render budgets and a visual scorecard. For \"make it look better\", \"it looks basic\".",
+  "version": "1.0.0"
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Three.js 3D Generator",
+  "author": "Majid Manzarpour, modified by Zetta 3D",
+  "description": "Makes a game's 3D models with the Zetta 3D API: text, a picture or views to a model, clean topology to a budget, parts, textures, rigging, animation and conversion, priced before anything is spent. For \"make a character\", \"a 3D model of\".",
+  "version": "1.0.0"
+}

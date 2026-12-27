@@ -1,0 +1,6 @@
+{
+  "name": "Three.js Gameplay Systems",
+  "author": "Majid Manzarpour, modified by Zetta 3D",
+  "description": "A playable game first: a ready Vite and TypeScript starter, the core loop, levels, enemies, input, camera, collision and physics, scoring and game feel (hit stops, shake). For \"a new three.js game\", \"add enemies\", \"better controls\".",
+  "version": "1.0.0"
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Three.js Game Skills",
+  "author": "Majid Manzarpour, modified by Zetta 3D",
+  "description": "Majid Manzarpour's whole-game workflow for plain three.js browser games, modified by Zetta 3D to make its models and pictures with the Zetta 3D API (Gemini also works for pictures): a director, gameplay, graphics, effects, interface, debugging, QA, and 3D, image and audio assets.",
+  "version": "1.0.0"
+}

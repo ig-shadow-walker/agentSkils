@@ -1,0 +1,6 @@
+{
+  "name": "Three.js Game UI Designer",
+  "author": "Majid Manzarpour, modified by Zetta 3D",
+  "description": "Interfaces for three.js games: HUDs, menus, pause, win and lose screens, settings, touch controls and layouts that fit every screen. For \"design the HUD\", \"add a menu\", \"make it work on phones\".",
+  "version": "1.0.0"
+}

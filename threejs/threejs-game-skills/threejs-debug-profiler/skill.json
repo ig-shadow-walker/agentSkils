@@ -1,0 +1,6 @@
+{
+  "name": "Three.js Debug Profiler",
+  "author": "Majid Manzarpour, modified by Zetta 3D",
+  "description": "Finds and fixes what is broken or slow: blank canvases, render and shader errors, models or sounds that do not load, animation bugs, mobile input, and frame rate, memory and bundle size. For \"black screen\", \"it lags\".",
+  "version": "1.0.0"
+}

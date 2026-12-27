@@ -29,10 +29,12 @@ z3d/                  for Z3D engine games: z3d's own skills (z3d-engine) and cr
   z3d-engine/                        z3d's own skills, matched to its version (tag z3d-v<version>)
   z3d-aaa-game-skills/               the craft set every new Z3D game gets
   z3d-concept-art/                   designing assets before making them
-threejs/              for three.js games made with z3d, installed the same way
-  z3d-threejs-engine/                z3d's own skills for three.js games
-  z3d-threejs-game-skills/           the craft set every new three.js game gets
+threejs/              for three.js games, of two kinds told apart by their names
+  z3d-threejs-engine/                z3d-…: for three.js games made with z3d, installed by z3d
+  z3d-threejs-game-skills/           the craft set every new z3d three.js game gets
   z3d-concept-art/
+  threejs-game-skills/               any other name: for any three.js game, no z3d needed
+  majid-manzarpour-vfx/
 unreal/               not served yet
 blender/              not served yet
 _template/            copy this to start a skill
@@ -41,9 +43,34 @@ _template/            copy this to start a skill
 The skill's folder name is its id, for example `unity3d-vfx`. Use 2–48 lowercase letters, digits, `-` or `_`,
 starting with a letter. Folders starting with `_` are skipped.
 
-## z3d and three.js skills
+## three.js skills
 
-`z3d/` and `threejs/` hold every skill z3d puts in a game:
+Skills in `threejs/` whose names don't start with `z3d-` are for any three.js game, with no connection to z3d. They
+work in any coding agent (Claude Code, Codex, Cursor, …):
+
+```bash
+npx skills add https://github.com/ig-shadow-walker/agentSkils/tree/main/threejs/threejs-game-skills
+npx skills add https://github.com/ig-shadow-walker/agentSkils/tree/main/threejs/majid-manzarpour-vfx
+```
+
+- **`threejs-game-skills`**: ten skills for building a whole game. By Majid Manzarpour
+  ([threejs-game-skills](https://github.com/majidmanzarpour/threejs-game-skills)), modified by Zetta 3D: 3D models come
+  from the Zetta 3D API, and pictures from the Zetta 3D API or Gemini.
+- **`majid-manzarpour-vfx`**: a hundred spell and ability effects. By mohamedachrefelouafi
+  ([LinearAbiltyCastingThreeJS](https://github.com/achrefelouafi/LinearAbiltyCastingThreeJS)) and Majid Manzarpour
+  ([threejs-vfx](https://github.com/majidmanzarpour/threejs-vfx)), modified by Zetta 3D: a script copies the chosen
+  effects into a game, and one call casts them.
+
+Each skill's `LICENSE.txt` has the full credit and what changed. Keep it, and the credit line in `SKILL.md`, when you
+change a skill.
+
+These skills may bring code: scripts the agent runs, and modules it copies into the game. The Zetta server lists the
+skills on the website and never serves their code. A set's or skill's name must not start with `z3d-` unless z3d
+installs it; z3d leaves out the ones that don't.
+
+## z3d skills
+
+`z3d/` and the `z3d-…` folders of `threejs/` hold every skill z3d puts in a game:
 
 - **z3d's own skills**, the `z3d-engine` and `z3d-threejs-engine` sets: how to use each part of z3d
   (`z3d-render`, `z3d-physics`, `z3d-threejs-cloth`, …) and making assets with Zetta 3D, Meshy or Tripo.
@@ -60,8 +87,8 @@ Skill ids must not clash with z3d's own or start `z3d-pack-` (packs' skills): z3
 
 These skills name z3d commands and APIs. The engine's skill tests check all of them, and their three.js samples
 compile, when this checkout sits beside the engine's (`../Z3D-Engine`): run
-`cargo test -p z3d_cli --bin z3d skills_check` there before pushing a change. Skills here may carry `.jpg` and
-`.png` pictures (a reference look); the Zetta server serves text files only.
+`cargo test -p z3d_cli --bin z3d skills_check` there before pushing a change. Skills in `z3d/` and `threejs/` may carry
+`.jpg` and `.png` pictures (a reference look); the Zetta server serves text files only.
 
 The SKILL.md keeps its own frontmatter (`name`, `description`), which coding agents read; skill.json is for the
 catalog. z3d adds its version and a hash to the SKILL.md it writes, so an edit in a game shows.
@@ -129,7 +156,11 @@ Rules, which the server enforces too:
 - **Text files only:** `.md .txt .json .yaml .yml`. Code goes in as `.txt` (`templates/Player.cs.txt`), so the engine
   never compiles a skill. The agent reads it and writes real scripts from it.
 - At most 30 files, 100 KB each and 300 KB per skill, at most four folders deep.
+- In `threejs/`, code too: `.js .mjs .ts .py .sh .html .css`, at most 400 files, 200 KB each and 9 MB per skill, at
+  most six folders deep. It is counted apart from the text.
 - Hidden files (starting with `.`) are ignored.
+
+`npm test` runs the scripts that skills bring along, offline and without spending anything. Run it after changing one.
 
 `npm run check` runs on every push (GitHub Actions). A skill that fails it is left out of the catalog by the server,
 and the other skills still load.

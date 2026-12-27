@@ -1,0 +1,6 @@
+{
+  "name": "Three.js Audio Generator",
+  "author": "Majid Manzarpour, modified by Zetta 3D",
+  "description": "Sound for a three.js game with ElevenLabs and your own key: effects, looping ambience, music, voices, clean-up, and playing it all through Web Audio. For \"add sound effects\", \"music for the menu\".",
+  "version": "1.0.0"
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Three.js QA & Release",
+  "author": "Majid Manzarpour, modified by Zetta 3D",
+  "description": "Tests and ships a three.js game: real browser playtests, screenshots and canvas checks, phone layouts, visual regression, production builds and hosting paths. For \"test my game\", \"get it ready to release\".",
+  "version": "1.0.0"
+}
