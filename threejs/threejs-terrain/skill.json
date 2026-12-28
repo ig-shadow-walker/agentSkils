@@ -1,0 +1,6 @@
+{
+  "name": "Three.js Terrain",
+  "author": "Zetta 3D, ported from Terrain3D",
+  "description": "Big landscapes in a three.js game: mountains, rivers, roads and scattered grass made from a short recipe or a heightmap, drawn in detail up close and far away, with ground heights, clicks and physics.",
+  "version": "1.0.0"
+}

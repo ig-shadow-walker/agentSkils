@@ -319,11 +319,22 @@ Animator { file: "animations/witch.anim.toml" }   // or WorldAssetRoot("models/g
   rather than going through it. Automatic, nothing to set: the arms are read off the skeleton
   by its bones' names (`hand` or `wrist`; the fingers; `foot` or `ankle`, and `head`, for the
   body's middle). Sleeves, and a closed cloak worn over the arms, are left out of it.
+- The cloth lies on the character's real skin, as the pose bends it, and on what's worn under it.
+  Automatic, with a choice of how much work that may be (`SkinContact`): `Full`; `Light`, fewer
+  points and part of it every second frame; `Off`, only the outfit's simple shapes round the body,
+  the cheapest, where skin shows through now and then; or `Automatic`, the default: light on a
+  phone or a tablet, full elsewhere.
+  - The whole game: `app.insert_resource(SkinContact::Light)`.
+  - One character: `Outfit { skin_contact: SkinContact::Off }` on the entity above the model (a
+    crowd in the background, say, with the hero on full).
+  - Either can change while the game runs. The cloth is made again, still, on the body, so do it
+    in a menu or on a cut rather than in the middle of a move.
 - Don't also put `Cloth` on the same garment. Leave the outfit's numbers alone: they're the
   platform's, and the garment moves as it does there.
 - `z3d query "OutfitStatus"` finds dressed models: `state` ("running", "off" when nothing is
   free cloth, "failed" with `error`), garments, meshes, handles and held, vertices tied to the
-  handles' triangles, solids, and `metre` (scene units in a metre).
+  handles' triangles, solids, `metre` (scene units in a metre), `skin_contact` (what `Automatic`
+  came to) and `skin` (the points the skin is known by; 0 when it's off).
 
 ## Gotchas
 

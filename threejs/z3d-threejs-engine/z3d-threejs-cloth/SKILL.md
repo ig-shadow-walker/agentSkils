@@ -404,13 +404,23 @@ export async function setup(game: Game) {
   rather than going through it. Automatic, nothing to set: the arms are read off the skeleton
   by its bones' names (`hand` or `wrist`; the fingers; `foot` or `ankle`, and `head`, for the
   body's middle). Sleeves, and a closed cloak worn over the arms, are left out of it.
+- The cloth lies on the character's real skin, as the pose bends it, and on what's worn under it.
+  Automatic, with a choice of how much work that may be: `"full"`; `"light"`, fewer points and
+  part of it every second frame; `"off"`, only the outfit's simple shapes round the body, the
+  cheapest, where skin shows through now and then; or `"automatic"`, the default: light where the
+  game is played with a finger, full elsewhere.
+  - The whole game: `Game.create(canvas, { ..., skinContact: "light" })`.
+  - One model, before adding it: `model.userData.Outfit = { skin_contact: "off" }` (a crowd in the
+    background, say, with the hero on full).
+  - While it runs: `outfit.skinContact = "full"`. The cloth is made again, still, on the body, so
+    do it in a menu or on a cut rather than in the middle of a move.
 - Don't also `Cloth.add` the same garment. Leave the outfit's numbers alone: they're the
   platform's, and the garment moves as it does there.
 - A walk played on the spot: set `outfit.travel` (a Vector3, how far the character has really
   moved) so the cloth still trails. `outfit.enabled = false` holds it on the body;
   `outfit.remove()` takes it off.
-- `z3d query "Outfit"` finds dressed models; `z3d describe <address>` shows `Outfit` (its file
-  and garments) and `OutfitStatus` (each cloth part's handles, held and free, and how far its
+- `z3d query "Outfit"` finds dressed models; `z3d describe <address>` shows `Outfit` (its file,
+  garments and `skin_contact`) and `OutfitStatus` (each cloth part's handles, held and free, and how far its
   free cloth hangs from the body in metres: `swing`, `swing_most`).
 
 ## Gotchas

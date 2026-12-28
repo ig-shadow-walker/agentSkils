@@ -35,6 +35,7 @@ threejs/              for three.js games, of two kinds told apart by their names
   z3d-concept-art/
   threejs-game-skills/               any other name: for any three.js game, no z3d needed
   majid-manzarpour-vfx/
+  threejs-terrain/                   a skill on its own
 unreal/               not served yet
 blender/              not served yet
 _template/            copy this to start a skill
@@ -51,6 +52,7 @@ work in any coding agent (Claude Code, Codex, Cursor, …):
 ```bash
 npx skills add https://github.com/ig-shadow-walker/agentSkils/tree/main/threejs/threejs-game-skills
 npx skills add https://github.com/ig-shadow-walker/agentSkils/tree/main/threejs/majid-manzarpour-vfx
+npx skills add https://github.com/ig-shadow-walker/agentSkils/tree/main/threejs/threejs-terrain
 ```
 
 - **`threejs-game-skills`**: ten skills for building a whole game. By Majid Manzarpour
@@ -60,6 +62,9 @@ npx skills add https://github.com/ig-shadow-walker/agentSkils/tree/main/threejs/
   ([LinearAbiltyCastingThreeJS](https://github.com/achrefelouafi/LinearAbiltyCastingThreeJS)) and Majid Manzarpour
   ([threejs-vfx](https://github.com/majidmanzarpour/threejs-vfx)), modified by Zetta 3D: a script copies the chosen
   effects into a game, and one call casts them.
+- **`threejs-terrain`**: big landscapes from a recipe or a heightmap, with ground textures, scattered grass and rocks,
+  and ground for physics. A port of [Terrain3D](https://github.com/TokisanGames/Terrain3D) by Cory Petkovsek, Roope
+  Palmroos and contributors, by Zetta 3D: scripts make the terrain's files and copy its code into a game.
 
 Each skill's `LICENSE.txt` has the full credit and what changed. Keep it, and the credit line in `SKILL.md`, when you
 change a skill.
@@ -172,3 +177,8 @@ and the other skills still load.
 - **Steps, not essays.** Look first, build, check, tell the user, like `unity3d-vfx`.
 - **Check it works.** Say how the agent proves the result (a play test, the console, a capture).
 - **No secrets, no personal data.** Everything here is public and served to every user.
+
+## License
+
+MIT (see `LICENSE`). Skills adapted from other people's work also keep their credit and licence, in the skill's
+`LICENSE.txt` or, for the z3d craft sets, the director skill's `references/license.md`.
