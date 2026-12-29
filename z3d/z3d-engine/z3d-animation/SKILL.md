@@ -31,7 +31,8 @@ after the animation. All of them can be written in scene files.
   `[x, y]` points.
 - 3D clips are the glTF's animation names. `clips = ["animations/dance.glb"]` adds another
   file's (as `dance/<name>` or `<name>`), retargeted when its skeleton differs (`[retarget]`
-  maps bone names). The Animator spawns the model itself.
+  maps bone names). The Animator spawns the model itself. The model needs no clips of its own, and
+  a clip file changed while the game runs shows at once. To make clips: the `z3d-animate` skill.
 - 2D: `[sheet]` cuts `image` into `frame = [w, h]` cells, numbered from 0 row by row. Each
   `[clips.<name>]` needs `frames` and `fps`. The Animator adds the `Sprite`. Sprites don't
   blend: the clip with the most weight shows.

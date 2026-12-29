@@ -1,0 +1,6 @@
+{
+  "name": "Z3D making animations",
+  "author": "Zetta 3D",
+  "description": "Making animations for characters with z3d animate, in Z3D and three.js games - moves posed from words or pictures, FBX and GLB motion made to fit another skeleton, planted feet, weapons, fingers and faces, finding and fixing bad skin weights, and an editor window for people.",
+  "version": "0.2.1"
+}
